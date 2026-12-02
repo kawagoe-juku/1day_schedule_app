@@ -276,7 +276,10 @@ export function createTravel(
     // 近ければ、経路を探さず徒歩の概算にする（車・自転車は、乗り物を置いていけないので対象外）
     const onFoot = request.mode === 'train' || request.mode === 'walk';
     if (onFoot && distance <= NEARBY_METERS) return rough('walk', distance, false);
-    if (request.offline) return rough(request.mode, distance, true);
+    if (request.offline) {
+      const walkable = request.mode === 'train' && distance <= WALKABLE_METERS;
+      return rough(walkable ? 'walk' : request.mode, distance, true);
+    }
     if (request.mode !== 'train') {
       return (await byRoad(request, request.mode)) ?? rough(request.mode, distance, true);
     }

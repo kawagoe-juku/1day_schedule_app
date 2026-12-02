@@ -112,8 +112,8 @@ export interface ComposeInput {
   shoppingTime?: string;
   preparationMinutes: number;
   priority: Priority;
-  /** 取り直しに使える時間が残っているか。false なら、取り直しは概算で行う */
-  canRetry?: () => boolean;
+  /** 取り直しに使える時間（ミリ秒）。この間に終わらなければ、取り直しは概算で行う */
+  retryMs?: () => number;
 }
 
 export interface ComposedItem {
@@ -156,6 +156,8 @@ export const MODE_LABEL: Record<Mode, string> = {
 };
 /** 立寄りの滞在時間（分） */
 const dwellOf = (category: string) => (category === 'restaurant' ? 60 : 30);
+/** 立寄りを外せば間に合うかを見積もるときの、便を待つ分の余裕（分） */
+const WAIT_MINUTES = 15;
 /** 用事の開始より、どれだけ前に着くか（分） */
 const marginOf = (input: ComposeInput) => (input.priority === 'on_time' ? 10 : 5);
 
@@ -188,8 +190,6 @@ interface Point {
 interface Segment {
   /** 出発地と到着地（取り直しの指定に使う） */
   base: string;
-  /** 中身が同じなら同じ値（取り直しの要否の判定に使う） */
-  key: string;
   points: Point[];
   /** 時刻に合わせて探す「主な移動」の番号。それ以外は、近くの移動（徒歩など） */
   main: number;
@@ -219,6 +219,8 @@ interface State {
   dropped: Set<string>;
   /** 立寄りごとの、使う店の番号 */
   pick: Map<string, number>;
+  /** 用事の前に寄れず、後に回した立寄り */
+  later: Set<string>;
   /** 「出られる時刻にすぐ出る」に切り替えた区間（base） */
   hurry: Set<string>;
   notes: string[];
@@ -270,6 +272,7 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
           : [];
       })
       .sort((a, b) => distanceMeters(a.location, near) - distanceMeters(b.location, near));
+  const whenOf = (stop: ComposeStop) => (state.later.has(stop.id) ? 'after' : stop.when);
   /** 置く場所が、その用事（自宅なら、自宅または計画に無い用事）か */
   const anchored = (stop: ComposeStop, visit?: Visit) =>
     visit ? visit.ids.includes(stop.anchor) : !visited.has(stop.anchor);
@@ -289,14 +292,14 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
       : side(
           (s) =>
             anchored(s, from) &&
-            (from ? s.when === 'after' : first && (shopping || s.when === 'before')),
+            (from ? whenOf(s) === 'after' : first && (shopping || whenOf(s) === 'before')),
           from?.location ?? input.home,
         );
     const far =
       hurry || shopping
         ? []
         : side(
-            (s) => anchored(s, to) && (to ? s.when === 'before' : last && s.when === 'after'),
+            (s) => anchored(s, to) && (to ? whenOf(s) === 'before' : last && whenOf(s) === 'after'),
             to?.location ?? input.home,
           ).reverse();
     const point = (v?: Visit): Point =>
@@ -307,12 +310,8 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
         ? { arriveBy: add(to.errand.start, -marginOf(input)) }
         : { departAt: from ? from.end : shoppingStart };
     const points = [point(from), ...near, ...far, point(to)];
-    const when = time.arriveBy
-      ? `A${time.arriveBy.toISOString()}`
-      : `D${time.departAt?.toISOString()}`;
     segments.push({
       base,
-      key: [base, ...points.map((p) => p.store?.placeId ?? p.id), when].join('|'),
       points,
       // 買い物だけの外出は、すべて近くの移動
       main: shopping ? -1 : near.length,
@@ -335,7 +334,7 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
 }
 
 /** 区間の移動を取得し、時刻を置く。到着の指定があれば逆算、出発の指定があれば順に計算する */
-async function route(seg: Segment, mode: Mode, travel: Travel, offline: boolean): Promise<Routed> {
+async function route(seg: Segment, mode: Mode, travel: Travel): Promise<Routed> {
   const { points } = seg;
   const count = points.length - 1;
   const request = (i: number, time: Pick<TravelRequest, 'arriveBy' | 'departAt'> = {}) =>
@@ -343,7 +342,6 @@ async function route(seg: Segment, mode: Mode, travel: Travel, offline: boolean)
       from: points[i]!.location,
       to: points[i + 1]!.location,
       mode: i === seg.main || mode !== 'train' ? mode : 'walk',
-      offline,
       ...time,
     });
   // 近くの移動は時刻によらないので、先にまとめて取得する
@@ -392,12 +390,14 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
     const { seg } = r;
     const next = routed[index + 1];
 
-    // 逆算した出発が、出られる時刻（自宅なら現在、用事ならその終了）より前：
-    // 出られる時刻に出る経路に切り替え、立寄りを外す。取り直したあとも残れば注意
+    // 逆算した出発が、出られる時刻（自宅なら現在、用事ならその終了）より前：立寄りを外す。
+    // 主な移動だけでも（便を待つ分の余裕を見て）間に合わないなら、出られる時刻に出る経路に切り替える。
+    // 取り直したあとも残れば注意
     const earliest = seg.source?.end ?? input.now;
     if (seg.arriveBy && r.start < earliest) {
       if (fix) {
-        state.hurry.add(seg.base);
+        const direct = add(seg.arriveBy, -(r.legs[seg.main]?.minutes ?? 0) - WAIT_MINUTES);
+        if (seg.points.every((p) => !p.stop) || direct < earliest) state.hurry.add(seg.base);
         drop(seg.points, seg.source ? '移動の時間が足りない' : '出発までの時間が足りない');
         changed = true;
         return;
@@ -433,7 +433,21 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
         return;
       }
       const current = state.pick.get(point.id) ?? 0;
-      const replacement = point.stop.options.findIndex((o, k) => k > current && open(o));
+      let replacement = point.stop.options.findIndex((o, k) => k > current && open(o));
+      if (replacement < 0 && (seg.source || seg.target) && point.stop.when === 'before') {
+        // 用事の前には開いていない店：その用事の後（自宅の近くなら、帰宅の前）に開いていれば、後に回す
+        const visit = seg.target?.ids.includes(point.stop.anchor) ? seg.target : undefined;
+        const after = visit?.end ?? add(routed.at(-1)!.end, -point.dwell);
+        replacement = point.stop.options.findIndex(
+          (o) => isOpenDuring(o, after, add(after, point.dwell)) === true,
+        );
+        if (replacement >= 0) {
+          state.later.add(point.id);
+          state.notes.push(
+            `「${point.stop.options[replacement]!.name}」は、用事の前には営業していないため、後に寄る計画にしました`,
+          );
+        }
+      }
       if (replacement < 0) return drop([point], '到着する時刻に営業していない');
       state.pick.set(point.id, replacement);
       changed = true;
@@ -555,15 +569,48 @@ function toItems(routed: Routed[], input: ComposeInput, places: Places): Compose
     .map(({ item }) => item);
 }
 
-/** 買い物だけの外出の出発：指定の時刻。無ければ（過ぎていれば）、今日は「現在＋準備時間」、明日は 10:00 */
+/**
+ * 買い物だけの外出の出発：指定の時刻。無ければ（過ぎていれば）、今日は「現在＋準備時間」、明日は 10:00。
+ * 指定の無いとき、その時刻が用事（買い物だけの計画では、すべて自宅で迎える）の最中なら、用事が終わってからにする
+ * （指定の時刻は、用事と重なっていてもそのまま使い、重なりの注意を出す）
+ */
 export function shoppingStartOf(
-  input: Pick<ComposeInput, 'now' | 'date' | 'shoppingTime' | 'preparationMinutes'>,
+  input: Pick<ComposeInput, 'now' | 'date' | 'shoppingTime' | 'preparationMinutes'> & {
+    errands: readonly { start: Date; end: Date }[];
+  },
 ): Date {
   const given = input.shoppingTime && new Date(atJst(input.date, input.shoppingTime));
   if (given && given >= input.now) return given;
-  return jstDate(input.now) === input.date
-    ? add(input.now, input.preparationMinutes)
-    : new Date(atJst(input.date, '10:00'));
+  let start =
+    jstDate(input.now) === input.date
+      ? add(input.now, input.preparationMinutes)
+      : new Date(atJst(input.date, '10:00'));
+  for (const errand of [...input.errands].sort(byStart)) {
+    if (errand.start <= start && start < errand.end) start = errand.end;
+  }
+  return start;
+}
+
+/** ms のうちに work が終わらなければ、fallback の結果を使う */
+async function within<T extends object>(
+  ms: number,
+  work: () => Promise<T>,
+  fallback: () => Promise<T>,
+): Promise<T> {
+  if (ms <= 0) return fallback();
+  const running = work();
+  if (ms === Infinity) return running;
+  // 打ち切ったあとに失敗しても、未処理の例外にしない（結果は捨てる）
+  running.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  try {
+    return (await Promise.race([running, late])) ?? (await fallback());
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function composePlan(input: ComposeInput, travel: Travel): Promise<Composed> {
@@ -571,6 +618,7 @@ export async function composePlan(input: ComposeInput, travel: Travel): Promise<
     homeBetween: new Set(input.homeBetween),
     dropped: new Set(input.stops.filter((s) => s.options.length === 0).map((s) => s.id)),
     pick: new Map(),
+    later: new Set(),
     hurry: new Set(),
     notes: [],
   };
@@ -578,19 +626,30 @@ export async function composePlan(input: ComposeInput, travel: Travel): Promise<
 
   const shoppingStart = shoppingStartOf(input);
 
+  // 同じ移動は1回だけ取得する（取り直しで変わらなかった移動は、前の結果を使う）
+  const asked = new Map<string, Promise<Leg>>();
+  const got = new Map<string, Leg>();
+  const once: Travel = (request) => {
+    const key = JSON.stringify(request);
+    const leg = asked.get(key) ?? travel(request).then((l) => (got.set(key, l), l));
+    asked.set(key, leg);
+    return leg;
+  };
+  /** 取得済みの移動はそのまま使い、残りは外部 API を呼ばずに概算で置く */
+  const rough: Travel = async (request) =>
+    got.get(JSON.stringify(request)) ?? travel({ ...request, offline: true });
+  const routeAll = (by: Travel) => Promise.all(plan.segments.map((s) => route(s, input.mode, by)));
+
   let plan = outline(input, state, shoppingStart);
-  let routed = await Promise.all(plan.segments.map((s) => route(s, input.mode, travel, false)));
+  let routed = await routeAll(once);
   let result = review(routed, input, state, true);
   if (result.changed) {
-    // 取り直しは1巡だけ。中身の変わった区間だけを取り直す（時間が残っていなければ、概算で）
-    const done = new Map(routed.map((r) => [r.seg.key, r]));
-    const offline = input.canRetry?.() === false;
+    // 取り直しは1巡だけ。残り時間のうちに終わらなければ、概算に切り替える
     plan = outline(input, state, shoppingStart);
-    routed = await Promise.all(
-      plan.segments.map(async (seg) => {
-        const same = done.get(seg.key);
-        return same ? { ...same, seg } : route(seg, input.mode, travel, offline);
-      }),
+    routed = await within(
+      input.retryMs?.() ?? Infinity,
+      () => routeAll(once),
+      () => routeAll(rough),
     );
     result = review(routed, input, state, false);
   }

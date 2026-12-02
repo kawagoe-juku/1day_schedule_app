@@ -4,7 +4,9 @@ import {
   applyRevision,
   applySelection,
   assume,
+  assumptionsOf,
   createDraft,
+  eventPlace,
   needsSelection,
   nextPending,
   reconcile,
@@ -177,6 +179,19 @@ describe('createDraft', () => {
     expect(draft.errands[0]?.title).toHaveLength(40);
     expect(draft.errands[0]?.title).not.toContain('example');
     expect(draft.errands[0]?.title).not.toContain('\u0000');
+  });
+});
+
+describe('eventPlace（予定の場所）', () => {
+  it('オンライン会議（URL・サービス名）と空の場所は、場所なしにする', () => {
+    for (const place of ['https://zoom.us/j/123', 'Google Meet', 'オンライン', '', undefined]) {
+      expect(eventPlace(place)).toBeUndefined();
+    }
+  });
+
+  it('通常の場所は、そのまま使う。100 文字で切る', () => {
+    expect(eventPlace('新宿駅')).toBe('新宿駅');
+    expect(eventPlace('あ'.repeat(120))).toBe('あ'.repeat(100));
   });
 });
 
@@ -385,11 +400,11 @@ describe('確認質問', () => {
     });
     expect(draft.errands[0]).toMatchObject({ place: '品川駅', start: at('15:00') });
     expect(draft.errands[0]?.spot).toBeUndefined();
-    // 開始が終了より後になったら、終了は聞き直す
-    expect(draft.errands[0]?.end).toBeUndefined();
+    // 開始だけが変わったら、所要時間（13:00〜14:30 の 90 分）を保つ
+    expect(draft.errands[0]?.end).toBe(at('16:30'));
   });
 
-  it('開始だけを答えたとき、AI が元の終了を写して返しても、翌日の終了にしない', () => {
+  it('開始だけを答えたとき、AI が元の終了を写して返しても、所要時間を保つ', () => {
     const draft = resolved(draftOf(intent({ errands: [errand({ endTime: '14:00' })] })));
     applyPatch(draft, 'e1', {
       place: null,
@@ -398,7 +413,7 @@ describe('確認質問', () => {
       endTime: '14:00',
     });
     expect(draft.errands[0]?.start).toBe(at('16:00'));
-    expect(draft.errands[0]?.end).toBeUndefined();
+    expect(draft.errands[0]?.end).toBe(at('17:00'));
     // 終了も答えたときは、そのまま使う（日をまたぐ指定は翌日）
     applyPatch(draft, 'e1', {
       place: null,
@@ -477,7 +492,7 @@ describe('確認質問', () => {
     const warnings = assume(draft, new Map(), new Date(at('23:40')), HOME);
     expect(draft.errands[0]).toMatchObject({ selected: false });
     expect(warnings).toEqual([
-      '「待ち合わせ」は、今日のうちに始められないため、計画から外しました',
+      '「待ち合わせ」は、その日のうちに始められないため、計画から外しました',
     ]);
     expect(draft.assumptions).toEqual([]);
   });
@@ -500,7 +515,7 @@ describe('確認質問', () => {
       end: at('12:30'),
       assumed: ['place', 'start', 'end'],
     });
-    expect(draft.assumptions).toEqual([
+    expect(assumptionsOf(draft)).toEqual([
       '「歯医者」の場所を「さくら歯科」と仮定しました',
       '「歯医者」の開始を 11:30 と仮定しました',
       '「歯医者」の所要時間を 60 分と仮定しました',
@@ -576,6 +591,14 @@ describe('reconcile（設定の変更での見直し）', () => {
     expect(draft.errands[0]?.spot).toBeUndefined();
   });
 
+  it('落ちた予定についての仮定の文は、出さない（残った用事の仮定は出す）', () => {
+    const draft = build();
+    for (const e of draft.errands) if (e.ref === 'c2' || e.ref === 'r3') e.assumed = ['end'];
+    expect(assumptionsOf(draft)).toHaveLength(2);
+    reconcile(draft, settings(false, ['r3']));
+    expect(assumptionsOf(draft)).toEqual(['「予定r3」の所要時間を 60 分と仮定しました']);
+  });
+
   it('使える予定は、そのまま残す', () => {
     const draft = build();
     reconcile(draft, settings(true, ['r3', 'r4']));
@@ -594,6 +617,12 @@ describe('reconcile（設定の変更での見直し）', () => {
 });
 
 describe('applyRevision（修正の反映）', () => {
+  it('移動手段が null で返ってきたら、いまの手段のままにする', () => {
+    const draft = draftOf(intent({ mode: 'car', stops: [] }));
+    applyRevision(draft, intent({ mode: null, errands: [], stops: [] }));
+    expect(draft.mode).toBe('car');
+  });
+
   it('5件を超えたら、開始の早い順に5件を残し、注意に入れる', () => {
     const draft = draftOf(intent({ stops: [] }));
     const added = ['09:00', '10:00', '11:00', '12:00', '15:00'].map((startTime, index) =>
@@ -635,11 +664,47 @@ describe('applyRevision（修正の反映）', () => {
     expect(draft.errands[0]?.original).toMatchObject({ start: at('13:00') });
   });
 
-  it('件名を変えたら、仮定の文の件名も変える（$& などを置換の記号として読まない）', () => {
-    const draft = draftOf(intent({ stops: [] }));
-    draft.assumptions = ['「待ち合わせ」の所要時間を 60 分と仮定しました'];
-    applyRevision(draft, intent({ errands: [errand({ id: 'e1', title: "$&と$'" })], stops: [] }));
-    expect(draft.assumptions).toEqual(["「$&と$'」の所要時間を 60 分と仮定しました"]);
+  it('仮定の文は、用事のいまの値から作る（件名を変えたら、文の件名も変わる）', () => {
+    const draft = draftOf(intent({ errands: [errand({ endTime: '14:00' })], stops: [] }));
+    draft.errands[0]!.assumed = ['end'];
+    const renamed = errand({ id: 'e1', title: "$&と$'", endTime: '14:00' });
+    applyRevision(draft, intent({ errands: [renamed], stops: [] }));
+    expect(assumptionsOf(draft)).toEqual(["「$&と$'」の所要時間を 60 分と仮定しました"]);
+  });
+
+  it('時刻の無い用事を複数足したら、仮定の開始は、前の用事が終わってからにする', () => {
+    const draft = resolved(
+      draftOf(
+        intent({
+          errands: [
+            errand({ title: '郵便局', startTime: null }),
+            errand({ title: '銀行', startTime: null }),
+          ],
+          stops: [],
+        }),
+      ),
+    );
+    assume(draft, new Map(), NOW, HOME);
+    expect(draft.errands.map((e) => [e.start, e.end])).toEqual([
+      [at('11:00'), at('12:00')],
+      [at('12:00'), at('13:00')],
+    ]);
+  });
+
+  it('時刻を変えて空きが3時間より短くなったら、「いったん帰宅する」を外す', () => {
+    const draft = draftOf(
+      intent({
+        errands: [
+          errand({ startTime: '10:00', endTime: '11:00' }),
+          errand({ title: '会食', startTime: '15:00', endTime: '16:00' }),
+        ],
+        stops: [],
+      }),
+    );
+    draft.homeBetween = ['e1'];
+    const moved = errand({ id: 'e2', title: '会食', startTime: '11:30', endTime: '12:30' });
+    applyRevision(draft, intent({ errands: [moved], stops: [] }));
+    expect(draft.homeBetween).toEqual([]);
   });
 
   it('取りやめた用事は、仮定の文・帰宅の指定からも消す。予定の件名は書き換えない', () => {

@@ -7,13 +7,26 @@ import { z } from 'zod';
 import { aiText, type AiCall } from './ai.js';
 import { matchesTemplate, SLOT_IDS, SLOTS } from './slots.js';
 
+/** 時刻（HH:mm）。「9:00」「24:00」は「09:00」「00:00」に直し、空文字は null にする。それ以外の形は受け入れない */
 const time = z
   .string()
-  .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
-  .nullable();
+  .nullable()
+  .transform((value) => value?.replace(/^(\d):/, '0$1:').replace(/^24:/, '00:') || null)
+  .pipe(
+    z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+      .nullable(),
+  );
 
 /** 用事・立寄り・候補の ID（e1・s2・c3 など）。AI が書いた値でも、この形でなければ受け入れない */
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
+/** 無くてもよい ID（空文字は null として扱う） */
+const optionalId = z
+  .string()
+  .nullable()
+  .transform((value) => value || null)
+  .pipe(id.nullable());
 /** AI が書く文字列で、空でもよい項目。URL などを取り除いた結果が空なら null にする */
 const optionalText = (maxLength: number) =>
   aiText(maxLength)
@@ -39,9 +52,9 @@ const assumptions = z
 
 const Errand = z.object({
   /** 修正のとき、下書きにある用事ならその ID */
-  id: id.nullable(),
+  id: optionalId,
   /** 同じ予定（カレンダー・ルーティン）の ID */
-  sameAs: id.nullable(),
+  sameAs: optionalId,
   title: aiText(40).transform((value) => value || '用事'),
   kind: z.enum(['meal', 'party', 'other']),
   place: optionalText(100),
@@ -52,7 +65,7 @@ const Errand = z.object({
 });
 
 const Stop = z.object({
-  id: id.nullable(),
+  id: optionalId,
   category: z.enum(Object.keys(STORE_LABEL) as [StoreCategory, ...StoreCategory[]]),
   /** 店のチェーン名の指定（「マツキヨで」など）。無ければ null */
   chain: optionalText(40),
@@ -64,8 +77,9 @@ const Stop = z.object({
 /** 読み取り・修正の出力 */
 export const Interpretation = z.object({
   rejected: z.boolean(),
-  date: z.enum(['today', 'tomorrow', 'other']),
-  mode: z.enum(['train', 'walk', 'bicycle', 'car']),
+  // null なら、新規は今日・電車、修正はいまの計画のまま
+  date: z.enum(['today', 'tomorrow', 'other']).nullable(),
+  mode: z.enum(['train', 'walk', 'bicycle', 'car']).nullable(),
   // 計画に入れるのは 5 件まで。修正で 5 件を超えたことを注意に出せるよう、多めに受け取る
   errands: z.array(Errand).transform((list) => list.slice(0, 10)),
   stops: z.array(Stop).transform((list) => list.slice(0, 10)),
@@ -142,16 +156,17 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - errands に入れるのは、text に書かれた用事だけです。events（その日にすでに入っている予定）は参考の情報で、errands には入れません。text の用事が events のどれかと同じ予定のときだけ、その用事の sameAs に events の id を入れます。
 - id は、current が無いときは必ず null にします。
 - shoppingTime：用事が無く買い物だけで、出かける時刻が書かれているときだけ入れます。
-- title は 40 文字以内、place は 100 文字以内。stops は 10 件まで、errands は 5 件まで。
-- rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は空にします）。
+- 時刻は HH:mm（24時間制。24時は 00:00）。
+- title は 40 文字以内、place は 100 文字以内。stops と errands は、それぞれ 10 件まで。
+- rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。
 - assumptions：日付・時刻・場所のあいまいな表現（「夕方」「いつもの店」など）を解釈したときだけ、どう解釈したかを書きます。それ以外は空にします。買い物の内容・品目名・店の種類の選び方は書きません。
 
 # 修正のとき（current があるとき）
-- text は、いまの計画（current）への修正指示です。current の用事・立寄りのうち、残すものは id を付けて返します。
-- 取りやめるものは、removedIds に id を入れます。新しく加わるものは id を null にします。
-- 指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類）は current の値をそのまま返します。
+- text は、いまの計画（current）への修正指示です。指示で変える用事・立寄りだけを、id を付けて返します。変えないものは返しません（そのまま残ります）。
+- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類）は current の値をそのまま入れます。
+- 取りやめるものは、removedIds に id を入れます（errands・stops には入れません）。新しく加わるものは、id を null にして返します。
 - date と mode は、指示で変えるとき以外は current の値をそのまま返します。shoppingTime は、指示で出かける時刻を変えるときだけ入れます。
-- current.purchaseItems は、いま買う予定の品目です。修正を反映した品目を items に入れます。`;
+- current.purchaseItems は、いま買う予定の品目です。品目が変わる立寄りだけを返し、items には、修正を反映したあとの品目をすべて入れます。品目が無くなる立寄りは、removedIds に入れます。`;
 
 const PATCH_SYSTEM = `あなたは、外出の計画を作るための「読み取り係」です。<data> の errand（用事）について、question（確認の質問）への answer（利用者の回答）から分かったことを、submit_patch で提出します。
 
@@ -181,7 +196,7 @@ export const interpretCall = (data: InterpretInput): AiCall<Interpretation> => (
     description: '入力文から読み取った用事と買い物を提出する',
   },
   schema: Interpretation,
-  // 用事5件・立寄り10件・品目が多い入力でも、途中で切れない大きさ
+  // 用事・立寄りと品目が多い入力でも、途中で切れない大きさ
   maxTokens: 1500,
   timeoutMs: 3500,
 });

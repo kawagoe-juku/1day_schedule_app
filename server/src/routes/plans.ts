@@ -173,25 +173,42 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
     return { userId: request.user.sub, startedAt: Date.now() };
   };
 
+  const timeout = () => new ExternalApiError('agent', 'deadline', 'timeout');
+  /** 期限までに終わらなければ、時間切れにする（外部 API も DB の待ちも、同じ期限で打ち切る） */
+  async function before<T>({ startedAt }: ReturnType<typeof enter>, work: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    // 打ち切ったあとに失敗しても、未処理の例外にしない（結果は捨てる）
+    work.catch(() => {});
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(timeout()), startedAt + deadlineMs - Date.now());
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
    * 生成・回答の共通部分。外部 API を呼ぶ処理（work）に期限を掛け、間に合えば保存して返す。
    * 入口で1日の上限を確かめ、達していれば外部 API を呼ばずに 429 にする
    */
   async function generate(
-    { userId, startedAt }: ReturnType<typeof enter>,
+    entry: ReturnType<typeof enter>,
     /** 回答・修正・削除で更新する計画。新規なら、入力文 */
     source: Plan | string,
     work: (planner: PlannerDeps, ctx: Awaited<ReturnType<typeof loadContext>>) => Promise<Outcome>,
     /** 生成回数に数えない（項目の削除） */
     free = false,
   ) {
+    const { userId, startedAt } = entry;
     const existing = typeof source === 'string' ? undefined : source;
     const inputText = existing?.inputText ?? (source as string);
     const { db, ai, maps, repos } = dependencies();
     const time = now();
     const retryAfterSeconds = Math.ceil((nextReset(time) - time.getTime()) / 1000);
-    const timeout = () => new ExternalApiError('agent', 'deadline', 'timeout');
-    let timer: NodeJS.Timeout | undefined;
     const run = (async () => {
       const used = free ? 0 : await repos.generationQuotas.getUsedCount(userId, jstDate(time));
       if (used >= DAILY_LIMIT) {
@@ -203,7 +220,8 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
       if (!ctx.home) throw conflict('HOME_NOT_SET', '自宅の住所を設定してください');
       return work(
         {
-          ai,
+          // 利用量の記録に、利用者の ID を付ける
+          ai: { callTool: (call) => ai.callTool({ ...call, userId }) },
           maps,
           travel: (options) => createTravel({ googleMaps: maps, navitime: opts.navitime }, options),
           now,
@@ -212,19 +230,7 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
         ctx,
       );
     })();
-    // 打ち切ったあとに失敗しても、未処理の例外にしない（結果は捨てる）
-    run.catch(() => {});
-    let outcome: Outcome;
-    try {
-      outcome = await Promise.race([
-        run,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(timeout()), startedAt + deadlineMs - Date.now());
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+    const outcome = await before(entry, run);
     // 期限の確認。ここを過ぎたら、保存の完了を待って成功を返す
     if (Date.now() - startedAt > deadlineMs - CHECKPOINT_MARGIN_MS) throw timeout();
     const saved = await savePlan(db, {
@@ -241,8 +247,12 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
   }
 
   /** 自分の計画を、状態を確かめて読む（404 → 状態の違い → 対象日を過ぎた、の順） */
-  async function findPlan(userId: string, planId: number, status: 'clarifying' | 'completed') {
-    const plan = await dependencies().repos.plans.findById(userId, planId);
+  async function findPlan(
+    entry: ReturnType<typeof enter>,
+    planId: number,
+    status: 'clarifying' | 'completed',
+  ) {
+    const plan = await before(entry, dependencies().repos.plans.findById(entry.userId, planId));
     if (!plan) throw new AppError(404, 'NOT_FOUND', '対象が見つかりません');
     const draft = plan.draft as Draft | null;
     if (plan.status !== status || !draft || (status === 'clarifying' && !draft.pending)) {
@@ -303,7 +313,7 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
     const entry = enter(request);
     const { planId } = parseInput(PlanId, request.params);
     const { token, ...answer } = parseInput(ClarifyRequest, request.body);
-    const plan = await findPlan(entry.userId, planId, 'clarifying');
+    const plan = await findPlan(entry, planId, 'clarifying');
     if (token !== (plan.draft as Draft).rev)
       throw conflict('TOKEN_MISMATCH', '回答する確認が、最新のものと違います');
     return generate(entry, plan, (planner, ctx) => answerPlan(planner, ctx, plan, answer));
@@ -313,15 +323,15 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
     const entry = enter(request);
     const { planId } = parseInput(PlanId, request.params);
     const revision = parseInput(ReviseRequest, request.body);
-    const plan = await findPlan(entry.userId, planId, 'completed');
+    const plan = await findPlan(entry, planId, 'completed');
     return generate(entry, plan, (planner, ctx) => revisePlan(planner, ctx, plan, revision));
   });
 
   app.delete('/agent/plans/:planId/items/:itemId', async (request) => {
     const entry = enter(request);
     const { planId, itemId } = parseInput(ItemId, request.params);
-    const plan = await findPlan(entry.userId, planId, 'completed');
-    const items = await dependencies().repos.planItems.listByPlan(plan.id);
+    const plan = await findPlan(entry, planId, 'completed');
+    const items = await before(entry, dependencies().repos.planItems.listByPlan(plan.id));
     const item = items.find((i) => i.id === itemId);
     if (!item) throw new AppError(404, 'NOT_FOUND', '対象が見つかりません');
     return generate(
