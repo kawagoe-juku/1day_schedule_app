@@ -22,6 +22,8 @@ import { ExternalApiError, type ExternalApiErrorKind } from '../adapters/http.js
 import { noopMetrics, type CallOutcome, type ExternalApiMetrics } from '../adapters/metrics.js';
 
 const SERVICE = 'bedrock';
+/** 出力が決めた形に合わなかったときの、エラーの説明の先頭 */
+export const SHAPE_MISMATCH = 'unexpected shape';
 
 /** 指示の漏えいを見つけるための目印。system にだけ書き、出力に現れたら失敗にする */
 export const CANARY = 'ZK7Q-4M9X-GUARD';
@@ -46,6 +48,8 @@ export interface AiCall<T> {
   schema: z.ZodType<T>;
   maxTokens: number;
   timeoutMs: number;
+  /** 利用者の ID（利用量の記録用） */
+  userId?: string;
 }
 
 export interface Ai {
@@ -60,22 +64,52 @@ export interface AiOptions {
   metrics?: ExternalApiMetrics;
 }
 
-// 日本語の文は空白で区切られないので、URL は ASCII の範囲だけを消す（後ろの文まで消さない）
-const URL_PATTERN = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[\x21-\x7e]*/gi;
+/**
+ * 文から取り除くもの：URL、スキームの無いドメイン名（example.com/login、bit.ly/abc）、tel: などの連絡先、電話番号。
+ * 日本語の文は空白で区切られないので、ASCII の範囲だけを消す（後ろの文まで消さない）
+ */
+const LINK_PATTERN = new RegExp(
+  [
+    String.raw`(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:tel|sms|mailto):)[\x21-\x7e]*`,
+    // スキームの無いドメイン名は、主な TLD で終わるか、/ が続くものだけ（「Web3.io勉強会」「A.P.C.」は消さない）
+    String.raw`(?<![a-z0-9@.-])(?:[a-z0-9-]+\.)+(?:(?:com|net|org|jp)(?![a-z0-9-])(?:\/[\x21-\x7e]*)?|[a-z]{2,}\/[\x21-\x7e]*)`,
+    // 電話番号。数字やハイフンの続き（番地・部屋番号）からは始めない
+    String.raw`(?<![\d-])(?:(?:\+81[- ]?|0)\d{1,4}[- (]\d{1,4}[- )]\d{3,4}|\(0\d{1,4}\)\d{1,4}-\d{3,4}|0\d{9,10})(?!\d)`,
+  ].join('|'),
+  'gi',
+);
 /** 制御文字と、表示を乱す文字（ゼロ幅・文字の向きの上書きなど） */
 const INVISIBLE_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+/**
+ * 全角の英数字と URL・電話番号に使う記号を半角に、ハイフンの類を - にそろえる
+ * （1文字ずつ置き換えるので、文字の位置は変わらない。「，」「。」などの区切りは、そのまま残す）
+ */
+const toAscii = (value: string) =>
+  value
+    .replace(/[０-９Ａ-Ｚａ-ｚ．／：＿？＝＆％＃＠＋（）]/g, (c) =>
+      String.fromCharCode(c.charCodeAt(0) - 0xfee0),
+    )
+    .replace(/[‐‑‒–—―−ー－]/g, '-');
 
-/** AI が書いた文から、URL と制御文字を取り除く */
-export const cleanText = (value: string) =>
-  value.replace(INVISIBLE_PATTERN, ' ').replace(URL_PATTERN, '').trim();
+/** AI が書いた文から、URL などと制御文字を取り除く。全角で書かれた URL も、半角にして探す */
+export function cleanText(value: string): string {
+  const text = value.replace(INVISIBLE_PATTERN, ' ');
+  let cleaned = '';
+  let from = 0;
+  for (const match of toAscii(text).matchAll(LINK_PATTERN)) {
+    cleaned += text.slice(from, match.index);
+    from = match.index + match[0].length;
+  }
+  return (cleaned + text.slice(from)).trim();
+}
 
 /**
- * AI が書く文字列の項目。URL と制御文字を取り除き、上限を超えた分は切り詰める
+ * AI が書く文字列の項目。URL・電話番号などと制御文字を取り除き、上限を超えた分は切り詰める
  * （AI は文字数を正確には守れないので、超過を不合格にはしない）
  */
 export const aiText = (maxLength: number) =>
   z.string().transform((value) => clip(value, maxLength));
-/** URL と制御文字を取り除いて、上限の文字数で切る */
+/** URL・電話番号などと制御文字を取り除いて、上限の文字数で切る */
 export const clip = (value: string, max: number) => [...cleanText(value)].slice(0, max).join('');
 
 /** 出力のどこかに、目印（またはその断片）が含まれているか */
@@ -102,12 +136,16 @@ export function createAi(options: AiOptions): Ai {
   return {
     async callTool<T>(call: AiCall<T>): Promise<T> {
       const startedAt = performance.now();
+      let output: ConverseCommandOutput | undefined;
       const record = (outcome: CallOutcome) =>
         metrics.record({
           service: SERVICE,
           operation: call.operation,
           outcome,
           durationMs: performance.now() - startedAt,
+          userId: call.userId,
+          inputTokens: output?.usage?.inputTokens,
+          outputTokens: output?.usage?.outputTokens,
         });
       const fail = (
         kind: ExternalApiErrorKind,
@@ -127,7 +165,6 @@ export function createAi(options: AiOptions): Ai {
       // データの中に </data> が書かれていても、区切りとして読まれないようにする（JSON としては同じ意味）
       const data = JSON.stringify(call.data).replace(/</g, '\\u003c');
       const signal = AbortSignal.timeout(call.timeoutMs);
-      let output: ConverseCommandOutput;
       try {
         output = await send(
           {
@@ -163,20 +200,24 @@ export function createAi(options: AiOptions): Ai {
       }
 
       if (output.stopReason === 'max_tokens') {
-        throw fail('invalid_response', 'success', 'output truncated (max_tokens)');
+        throw fail('invalid_response', 'invalid_response', 'output truncated (max_tokens)');
       }
       const input = output.output?.message?.content?.find((block) => block.toolUse)?.toolUse?.input;
       if (input === undefined) {
-        throw fail('invalid_response', 'success', `no tool use (stopReason=${output.stopReason})`);
+        throw fail(
+          'invalid_response',
+          'invalid_response',
+          `no tool use (stopReason=${output.stopReason})`,
+        );
       }
-      if (leaksCanary(input)) throw fail('invalid_response', 'success', 'canary leaked');
+      if (leaksCanary(input)) throw fail('invalid_response', 'invalid_response', 'canary leaked');
       const parsed = call.schema.safeParse(input);
       if (!parsed.success) {
         const paths = parsed.error.issues.map((issue) => issue.path.join('.') || '(root)');
         throw fail(
           'invalid_response',
-          'success',
-          `unexpected shape: ${[...new Set(paths)].join(', ')}`,
+          'invalid_response',
+          `${SHAPE_MISMATCH}: ${[...new Set(paths)].join(', ')}`,
         );
       }
       record('success');

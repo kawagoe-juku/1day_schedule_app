@@ -1,6 +1,7 @@
 /**
  * 行動計画のスロット（検討すべき項目）のテンプレート。
  * 検討する項目と順番はプログラムが決め、AI は各項目の判断だけを返す（AI は検討を省略できない）。
+ * 画面に出す文は、移動・立寄りの項目ではプログラムの定型文にする（AI の文は、用事と出発だけ）。
  * 評価の順番は MAIN → OUTBOUND → DEPARTURE → RETURN（要件定義書「AI評価順序」）。
  */
 export type SlotType = 'MAIN' | 'OUTBOUND' | 'DEPARTURE' | 'RETURN';

@@ -429,6 +429,41 @@ describe('POST /agent/plans/{planId}/clarify', () => {
     expect((await clarify(first.id, answer)).json()).toMatchObject({ status: 'completed' });
   });
 
+  it('計画の読み取りが期限までに終わらなければ 502。計画は変わらず、やり直せる', async () => {
+    const { post, clarify } = await setup(
+      { interpret: NEEDS_QUESTION, patch: PATCH },
+      { deadlineMs: 800 },
+    );
+    const first = (await post()).json();
+    const answer = { token: first.clarification.token, answer: '15時まで' };
+    // 別の取引が plan の表を掴んでいる間は、読み取りも待たされる
+    const response = await conn.db.transaction(async (tx) => {
+      await tx.execute(sql`lock table plan in access exclusive mode`);
+      return clarify(first.id, answer);
+    });
+    expect(response.statusCode).toBe(502);
+    expect(await plansOf()).toMatchObject([{ status: 'clarifying', clarificationCount: 1 }]);
+    expect((await clarify(first.id, answer)).json()).toMatchObject({ status: 'completed' });
+  });
+
+  it('その日の生成が 20 回に達していれば 429。AI を呼ばず、確認は変わらない', async () => {
+    const { post, clarify, get, calls, repos } = await setup({
+      interpret: NEEDS_QUESTION,
+      patch: PATCH,
+    });
+    const first = (await post()).json();
+    for (let i = 0; i < 20; i++) await repos.generationQuotas.increment(U1, TODAY);
+    calls.length = 0;
+    const response = await clarify(first.id, { token: 1, answer: '15時まで' });
+    expect(response.statusCode).toBe(429);
+    expect(response.headers['retry-after']).toBe(String(15 * 3600));
+    expect(calls).toEqual([]);
+    expect((await get(first.id)).json()).toMatchObject({
+      status: 'clarifying',
+      clarification: first.clarification,
+    });
+  });
+
   it('409：確認の番号が違う／確認中でない／対象日を過ぎた', async () => {
     const { post, clarify, repos } = await setup({ interpret: NEEDS_QUESTION, patch: PATCH });
     const first = (await post()).json();
@@ -569,11 +604,12 @@ describe('POST /agent/plans/{planId}/revise', () => {
     expect(await repos.generationQuotas.getUsedCount(U1, TODAY)).toBe(2);
   });
 
-  it('その日の生成が 20 回に達していれば 429', async () => {
-    const { post, call, repos } = await setup({ revise: REVISED });
+  it('その日の生成が 20 回に達していれば 429。計画は変わらない', async () => {
+    const { post, call, get, repos } = await setup({ revise: REVISED });
     const first = (await post()).json();
     for (let i = 1; i < 20; i++) await repos.generationQuotas.increment(U1, TODAY);
     expect((await call('POST', `${first.id}/revise`, body)).statusCode).toBe(429);
+    expect((await get(first.id)).json().items).toEqual(first.items);
   });
 });
 
@@ -623,6 +659,35 @@ describe('DELETE /agent/plans/{planId}/items/{itemId}', () => {
     expect((await get(first.id)).json().items).toEqual(first.items);
   });
 
+  it('対象日を過ぎた計画は、修正も削除も 409（PLAN_EXPIRED）', async () => {
+    const { post, call } = await setup();
+    const first = (await post()).json();
+    await conn.db
+      .update(planTable)
+      .set({ targetDate: '2026-11-24' })
+      .where(eq(planTable.id, first.id));
+    for (const response of [
+      await call('POST', `${first.id}/revise`, { instruction: '買い物はやめる' }),
+      await call('DELETE', `${first.id}/items/${idOf(first, 'stopover')}`),
+    ]) {
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error.details[0].field).toBe('PLAN_EXPIRED');
+    }
+  });
+
+  it('同じ項目の削除を二重に送っても、反映されるのは1つだけ（もう一方は 404 か 409）', async () => {
+    const { post, call, repos } = await setup();
+    const first = (await post()).json();
+    const remove = () => call('DELETE', `${first.id}/items/${idOf(first, 'stopover')}`);
+    const statuses = (await Promise.all([remove(), remove()])).map((r) => r.statusCode).sort();
+    expect(statuses[0]).toBe(200);
+    expect([404, 409]).toContain(statuses[1]);
+    // 作り直したあとは、項目の ID が変わっている（送り直しても、ほかの項目を消さない）
+    expect((await remove()).statusCode).toBe(404);
+    expect(await repos.planItems.listByPlan(first.id)).toHaveLength(5);
+    expect(await repos.slotEvaluations.listByPlan(first.id)).toHaveLength(SLOT_IDS.length);
+  });
+
   it('無い項目・他の計画の項目・他の利用者は 404。ID の形式が違えば 400', async () => {
     const { post, call } = await setup();
     const first = (await post()).json();
@@ -633,6 +698,27 @@ describe('DELETE /agent/plans/{planId}/items/{itemId}', () => {
     await seedUser(U2);
     expect((await call('DELETE', `${first.id}/items/${item}`, undefined, U2)).statusCode).toBe(404);
     expect((await call('DELETE', `${first.id}/items/abc`)).statusCode).toBe(400);
+  });
+});
+
+describe('1分の制限（生成・回答・修正・削除の合算）', () => {
+  it('合わせて 10 回を超えたら、どの入口も 429', async () => {
+    const { post, clarify, call } = await setup();
+    const first = (await post()).json();
+    const requests = [
+      // 409（確認中でない）・400（入力の誤り）・404（無い項目）でも、1回に数える
+      () => clarify(first.id, { token: 1, answer: 'a' }),
+      () => call('POST', `${first.id}/revise`, {}),
+      () => call('DELETE', `${first.id}/items/999999999`),
+    ];
+    for (let i = 0; i < 9; i++) expect((await requests[i % 3]!()).statusCode).not.toBe(429);
+    for (const request of [post, ...requests]) {
+      const response = await request();
+      expect(response.statusCode).toBe(429);
+      const retryAfter = Number(response.headers['retry-after']);
+      expect(retryAfter).toBeGreaterThan(0);
+      expect(retryAfter).toBeLessThanOrEqual(60);
+    }
   });
 });
 

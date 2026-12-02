@@ -110,7 +110,7 @@ export interface Draft {
   /** 「いったん帰宅する」を選んだ空き（前の用事の ID） */
   homeBetween: string[];
   shoppingTime?: string;
-  /** 仮定の文（AI の読み取りと、不足を埋めたもの） */
+  /** AI が読み取りで書いた仮定の文（不足を埋めた仮定は、用事の assumed から作る） */
   assumptions: string[];
   slots?: { slot: SlotId; decision: string }[];
   /** 作り始めたときに、カレンダーの予定を取得できなかった（注意に出す） */
@@ -155,6 +155,10 @@ function inputValues(date: string, e: Interpretation['errands'][number]) {
   };
 }
 
+/** 予定の場所。オンライン会議（URL・サービス名）は「場所なし」にし、それ以外は AI の文と同じように整える */
+export const eventPlace = (place?: string) =>
+  (place && !ONLINE.test(place) && clip(place, 100)) || undefined;
+
 /**
  * 読み取り（AI①）の結果と、その日の予定から、下書きを作る。
  * 入力と同じ予定（sameAs）は入力の用事にまとめ、残りの予定は用事として並べる
@@ -170,8 +174,8 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
     const event = today.find((x) => x.ref === e.sameAs && !merged.has(x.ref));
     if (event) merged.add(event.ref);
     // まとめるとき：時刻は予定のもの。場所は、入力が固有の名称ならそれ、そうでなければ予定のもの
-    const eventPlace = event?.place && !ONLINE.test(event.place) ? event.place : undefined;
-    const usesEventPlace = !(own.place && own.specific) && eventPlace !== undefined;
+    const place = eventPlace(event?.place);
+    const usesEventPlace = !(own.place && own.specific) && place !== undefined;
     return {
       id: `e${nextId++}`,
       source: 'input',
@@ -184,22 +188,22 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
         original: own,
         start: event.start,
         end: event.end,
-        ...(usesEventPlace && { place: eventPlace, specific: true }),
+        ...(usesEventPlace && { place, specific: true }),
       }),
       assumed: [],
       selected: true,
     };
   });
   for (const event of today.filter((x) => !merged.has(x.ref))) {
-    const needsPlace = !event.place || ONLINE.test(event.place);
+    const place = eventPlace(event.place);
     errands.push({
       id: `e${nextId++}`,
       source: event.source,
       ref: event.ref,
       title: clip(event.title, 40) || '予定',
       kind: 'other',
-      at: needsPlace ? 'home' : 'place',
-      ...(needsPlace ? { needsPlace } : { place: clip(event.place ?? '', 100) }),
+      at: place ? 'place' : 'home',
+      ...(place ? { place } : { needsPlace: true }),
       specific: true,
       start: event.start,
       end: event.end,
@@ -218,7 +222,7 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
   return {
     rev: 0,
     date,
-    mode: intent.mode,
+    mode: intent.mode ?? 'train',
     errands,
     stops: intent.stops.map((s, index) => ({
       id: `s${nextId++}`,
@@ -244,6 +248,17 @@ export interface SelectionAnswer {
   selectedIds: string[];
   places?: { id: string; at: 'home' | 'stay' | 'place'; text?: string }[];
   homeBetween?: string[];
+}
+
+/** 「いったん帰宅する」の指定のうち、空き（終了から次の開始まで3時間以上）に合うものだけを残す */
+function validGaps(draft: Draft, ids: readonly string[]): string[] {
+  const sorted = selectedErrands(draft);
+  return [...new Set(ids)].filter((id) => {
+    const index = sorted.findIndex((e) => e.id === id);
+    const end = sorted[index] && endOf(sorted[index]);
+    const next = sorted[index + 1]?.start;
+    return end && next && Date.parse(next) - Date.parse(end) >= GAP_MINUTES * MINUTE;
+  });
 }
 
 /** 予定の一覧への回答を反映する。一覧に無い ID・件数の違反は 400 */
@@ -276,14 +291,7 @@ export function applySelection(draft: Draft, answer: SelectionAnswer): void {
     errand.place = choice?.at === 'place' ? clip(choice.text ?? '', 100) : undefined;
     delete errand.needsPlace;
   }
-  // 空き（終了から次の開始まで3時間以上）だけを受け付ける。条件に合わない指定は無視する
-  const sorted = [...errands].sort(byStart);
-  draft.homeBetween = [...new Set(answer.homeBetween)].filter((id) => {
-    const index = sorted.findIndex((e) => e.id === id);
-    const end = sorted[index] && endOf(sorted[index]);
-    const next = sorted[index + 1]?.start;
-    return end && next && Date.parse(next) - Date.parse(end) >= GAP_MINUTES * MINUTE;
-  });
+  draft.homeBetween = validGaps(draft, answer.homeBetween ?? []);
 }
 
 /**
@@ -304,26 +312,50 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
   const newStart = patch.startTime ? atTime(draft.date, patch.startTime) : errand.start;
   if (newStart !== errand.start) changes.start = newStart;
   const start = newStart;
-  // 変わっていない終了を AI がそのまま返すことがある。新しい開始より前なら、終了の指定なしとして扱う
-  const echoed = changes.start && errand.end && patch.endTime === hhmm(errand.end);
+  // 開始だけが変わったとき（終了の指定が無い、または AI が元の終了をそのまま返した）は、所要時間を保つ。
+  // 「終了はそのまま」という指示とは区別できないので、その場合も終了は動く
+  const moved =
+    changes.start &&
+    errand.start &&
+    errand.end &&
+    (!patch.endTime || patch.endTime === hhmm(errand.end));
   // 開始が未定でも、答えた終了は残す
-  const newEnd =
-    (patch.endTime && !echoed && endAt(draft.date, patch.endTime, start)) || errand.end;
+  const newEnd = moved
+    ? plus(start!, (Date.parse(errand.end!) - Date.parse(errand.start!)) / MINUTE)
+    : (patch.endTime && endAt(draft.date, patch.endTime, start)) || errand.end;
   if (newEnd !== errand.end) changes.end = newEnd;
   Object.assign(errand, changes);
   if (errand.original) Object.assign(errand.original, changes);
   // 開始が終了より後になったら、終了は聞き直す
   const reversed = errand.start && errand.end && Date.parse(errand.end) <= Date.parse(errand.start);
   if (reversed) delete errand.end;
-  // 変えた項目（と、聞き直す終了）は、仮定ではなくなる。仮定の文も消す
-  const cleared = MISSING.filter((m) => m in changes || (m === 'end' && reversed));
-  errand.assumed = errand.assumed.filter((m) => !cleared.includes(m));
-  draft.assumptions = draft.assumptions.filter(
-    (text) => !cleared.some((m) => text.startsWith(`「${errand.title}」${ASSUMED_LABEL[m]}`)),
+  // 変えた項目（と、聞き直す終了）は、仮定ではなくなる。開始に合わせて動かしただけの終了は、仮定のまま
+  const cleared = MISSING.filter(
+    (m) => (m in changes && !(m === 'end' && moved)) || (m === 'end' && reversed),
   );
+  errand.assumed = errand.assumed.filter((m) => !cleared.includes(m));
 }
 
-/** 用事・立寄りを下書きから外す（修正での取りやめ、項目の削除）。その用事についての仮定も消す */
+/** 仮定の文：AI が読み取りで書いたものと、不足を仮定で埋めた用事のもの（用事のいまの値から作る） */
+export const assumptionsOf = (draft: Draft): string[] => [
+  // 以前の形の下書き（プログラムの文も draft.assumptions に入っている）と重ならないよう、同じ文は1つにする
+  ...new Set([
+    ...draft.assumptions,
+    ...selectedErrands(draft).flatMap((e) =>
+      e.assumed.flatMap((m) => {
+        const value =
+          m === 'place'
+            ? e.spot && `「${e.spot.name}」`
+            : m === 'start'
+              ? e.start && ` ${hhmm(e.start)} `
+              : e.start && e.end && ` ${(Date.parse(e.end) - Date.parse(e.start)) / MINUTE} 分`;
+        return value ? [`「${e.title}」${ASSUMED_LABEL[m]}${value}と仮定しました`] : [];
+      }),
+    ),
+  ]),
+];
+
+/** 用事・立寄りを下書きから外す（修正での取りやめ、項目の削除）。その用事について AI が書いた仮定も消す */
 export function removeFromDraft(draft: Draft, ids: ReadonlySet<string>): void {
   const titles = draft.errands.filter((e) => ids.has(e.id)).map((e) => `「${e.title}」`);
   draft.errands = draft.errands.filter((e) => !ids.has(e.id));
@@ -348,14 +380,7 @@ export function applyRevision(
     const existing = draft.errands.find((x) => x.selected && x.id === e.id);
     if (existing) {
       // 予定（カレンダー・ルーティン）の件名は、利用者が登録したものを保つ
-      if (existing.source === 'input') {
-        // 仮定の文の件名も、新しい件名に合わせる
-        draft.assumptions = draft.assumptions.map((text) =>
-          // 関数で渡す（件名の $& などを、置換の記号として読ませない）
-          text.replace(`「${existing.title}」`, () => `「${e.title}」`),
-        );
-        Object.assign(existing, { title: e.title, kind: e.kind });
-      }
+      if (existing.source === 'input') Object.assign(existing, { title: e.title, kind: e.kind });
       applyPatch(draft, existing.id, e);
     } else {
       draft.errands.push({
@@ -379,9 +404,11 @@ export function applyRevision(
     draft.stops.push({ id, ...values, selected: true });
     return id;
   });
-  draft.mode = intent.mode;
+  draft.mode = intent.mode ?? draft.mode;
   if (intent.shoppingTime) draft.shoppingTime = intent.shoppingTime;
   draft.assumptions = [...new Set([...draft.assumptions, ...intent.assumptions])];
+
+  draft.homeBetween = validGaps(draft, draft.homeBetween);
 
   // 5件を超えたら、開始の早い順（立寄りは下書きの順）に5件を残す
   const cut = [
@@ -500,6 +527,8 @@ export function assume(
   // 今日の計画で、2時間後が翌日になるときは、対象日の 23:30 にする
   const later = toIso(new Date(Math.ceil((now.getTime() + 2 * 3600_000) / HALF_HOUR) * HALF_HOUR));
   const soon = later.startsWith(draft.date) ? later : atTime(draft.date, '23:30');
+  // 仮定で置く開始。時刻の無い用事が複数あれば、前の用事が終わってから始める
+  let slot = jstDate(now) === draft.date ? soon : atTime(draft.date, '10:00');
   for (const errand of selectedErrands(draft)) {
     const missing = missingOf(errand, now);
     if (missing.includes('place')) {
@@ -512,30 +541,24 @@ export function assume(
         continue;
       }
       setSpot(errand, spot, home);
-      draft.assumptions.push(
-        `「${errand.title}」${ASSUMED_LABEL.place}「${spot.name}」と仮定しました`,
-      );
     }
     if (missing.includes('start')) {
-      errand.start = jstDate(now) === draft.date ? soon : atTime(draft.date, '10:00');
-      // 23:30 を過ぎた今日の計画には、もう入れられない
-      if (Date.parse(errand.start) <= now.getTime()) {
+      errand.start = slot;
+      // 過ぎた時刻（23:30 を過ぎた今日の計画）・翌日になる時刻には、置けない
+      if (Date.parse(slot) <= now.getTime() || !slot.startsWith(draft.date)) {
         errand.selected = false;
-        warnings.push(`「${errand.title}」は、今日のうちに始められないため、計画から外しました`);
+        warnings.push(`「${errand.title}」は、その日のうちに始められないため、計画から外しました`);
         continue;
       }
       // 答えてあった終了は、仮定した開始より後なら残す
       if (errand.end && Date.parse(errand.end) <= Date.parse(errand.start)) delete errand.end;
-      draft.assumptions.push(
-        `「${errand.title}」${ASSUMED_LABEL.start} ${hhmm(errand.start)} と仮定しました`,
-      );
     }
     if (errand.start && !errand.end) {
-      const minutes = DURATION[errand.kind] ?? 60;
-      errand.end = plus(errand.start, minutes);
-      draft.assumptions.push(`「${errand.title}」${ASSUMED_LABEL.end} ${minutes} 分と仮定しました`);
+      errand.end = plus(errand.start, DURATION[errand.kind] ?? 60);
+      missing.push('end');
     }
-    errand.assumed.push(...missing);
+    if (missing.includes('start')) slot = errand.end ?? slot;
+    errand.assumed = [...new Set([...errand.assumed, ...missing])];
   }
   return warnings;
 }

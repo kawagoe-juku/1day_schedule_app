@@ -457,5 +457,11 @@ describe('createTravel', () => {
     const leg = await travel({ from: HOME, to: TOKYO, mode: 'train', offline: true });
     expect(leg.approximate).toBe(true);
     expect(routeCalls() + requests.length).toBe(0);
+    // 電車でも、1.5km 以内なら徒歩の概算にする（乗換の経路が取れないときと同じ）
+    const near = { lat: HOME.lat + 0.009, lng: HOME.lng };
+    expect(await travel({ from: HOME, to: near, mode: 'train', offline: true })).toMatchObject({
+      mode: 'walk',
+      approximate: true,
+    });
   });
 });

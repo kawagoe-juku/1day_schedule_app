@@ -341,7 +341,14 @@ describe('composePlan：買い物だけ', () => {
     expect(none.departure).toBeUndefined();
     expect(none.items[0]?.locationName).toBe('自宅');
 
-    const overlapping = await composePlan(input({ now, errands: [home], stops }), travel);
+    // 出発の時刻が用事の最中なら、用事が終わってから出る。時刻の指定があれば、そのまま出て注意を出す
+    const after = await composePlan(input({ now, errands: [home], stops }), travel);
+    expect(after.departure).toEqual(at('10:00'));
+    expect(after.warnings).toEqual([]);
+    const overlapping = await composePlan(
+      input({ now, errands: [home], stops, shoppingTime: '09:40' }),
+      travel,
+    );
     expect(overlapping.warnings).toEqual(['「用事e1」の時間に、外出が重なっています']);
   });
 });
@@ -503,8 +510,8 @@ describe('composePlan：うまくいかない場合', () => {
     );
     expect(plan.items.some((i) => i.itemType === 'stopover')).toBe(false);
     expect(plan.warnings).toEqual(['移動の時間が足りないため、「店E」への立寄りを外しました']);
-    // 前の用事が終わったら（11:00）すぐ出る便に乗る
-    expect(lines(plan.items)[3]).toBe('11:03 move MAIN 電車で新宿駅へ');
+    // 立寄りを外せば間に合うので、次の用事から逆算した便に乗る（早く着きすぎない）
+    expect(lines(plan.items)[3]).toBe('11:18 move MAIN 電車で新宿駅へ');
   });
 
   it('立寄りが無くても足りなければ、前の用事の終了に出る便で時刻を置き、遅れを注意に出す', async () => {
@@ -568,6 +575,8 @@ describe('composePlan：営業時間（確定した時刻で確かめる）', ()
   const closed = store('閉まっている店', HOME, 0.001, ['12:10', '20:00']);
   const open = store('開いている店', HOME, 0.002);
   const unknown = store('営業時間の分からない店', HOME, 0.003, null);
+  // 用事の後にも開いていない店
+  const never = store('閉まっている店', HOME, 0.001, ['06:00', '07:00']);
 
   it('営業時間外なら、次の候補に替えて、その区間だけを取り直す', async () => {
     const { travel, requests } = fakeTravel();
@@ -584,7 +593,7 @@ describe('composePlan：営業時間（確定した時刻で確かめる）', ()
   it('替えの候補が無ければ、立寄りを外して注意を出す', async () => {
     const { travel } = fakeTravel();
     const plan = await composePlan(
-      input({ stops: [stop('s1', 'home', 'before', [closed, unknown])] }),
+      input({ stops: [stop('s1', 'home', 'before', [never, unknown])] }),
       travel,
     );
     expect(plan.items.some((i) => i.itemType === 'stopover')).toBe(false);
@@ -593,6 +602,22 @@ describe('composePlan：営業時間（確定した時刻で確かめる）', ()
     ]);
     expect(plan.droppedStopIds).toEqual(['s1']);
     expect(plan.departure).toEqual(at('12:18'));
+  });
+
+  it('用事の前には開いていない店は、後に開いていれば、後に回す', async () => {
+    const { travel } = fakeTravel();
+    const plan = await composePlan(
+      input({ stops: [stop('s1', 'home', 'before', [closed])] }),
+      travel,
+    );
+    expect(plan.items.find((i) => i.itemType === 'stopover')).toMatchObject({
+      title: '閉まっている店',
+      slotType: 'RETURN',
+    });
+    expect(plan.warnings).toEqual([
+      '「閉まっている店」は、用事の前には営業していないため、後に寄る計画にしました',
+    ]);
+    expect(plan.droppedStopIds).toEqual([]);
   });
 
   it('滞在の途中で閉まる店も、営業時間外として扱う', async () => {
@@ -635,8 +660,8 @@ describe('composePlan：営業時間（確定した時刻で確かめる）', ()
     const { travel, requests } = fakeTravel();
     const plan = await composePlan(
       input({
-        stops: [stop('s1', 'home', 'before', [closed])],
-        canRetry: () => false,
+        stops: [stop('s1', 'home', 'before', [never])],
+        retryMs: () => 0,
       }),
       travel,
     );
@@ -644,6 +669,48 @@ describe('composePlan：営業時間（確定した時刻で確かめる）', ()
     expect(plan.warnings).toContain(
       '自宅から東京駅までの経路を取得できませんでした（概算の時刻です）',
     );
+  });
+});
+
+describe('composePlan：取り直しの打ち切り・出発の逆算', () => {
+  it('取り直しが残り時間で終わらなければ、取得済みの移動はそのまま使い、残りを概算にする', async () => {
+    const closed = store('閉まっている店', HOME, 0.001, ['12:10', '20:00']);
+    const open = store('開いている店', HOME, 0.002);
+    const { travel, requests } = fakeTravel();
+    const toOpen = (r: TravelRequest) => [r.from.lat, r.to.lat].includes(open.location.lat);
+    // 替えた店への経路だけ、応答が遅い
+    const slow: Travel = async (request) => {
+      if (toOpen(request) && !request.offline) await new Promise((r) => setTimeout(r, 100));
+      return travel(request);
+    };
+    const plan = await composePlan(
+      input({ stops: [stop('s1', 'home', 'before', [closed, open])], retryMs: () => 20 }),
+      slow,
+    );
+    expect(plan.items.find((i) => i.itemType === 'stopover')?.title).toBe('開いている店');
+    const offline = requests.filter((r) => r.offline);
+    expect(offline).toHaveLength(2);
+    expect(offline.every(toOpen)).toBe(true);
+    // 復路は、1巡目に取得した経路のまま
+    expect(lines(plan.items).slice(-2)).toEqual([
+      '14:03 move RETURN 電車で自宅へ',
+      '14:33 return RETURN 帰宅',
+    ]);
+  });
+
+  it('立寄りを外せば間に合うときは、今すぐ出ずに、用事から逆算して出る', async () => {
+    const { travel } = fakeTravel();
+    const stores = [1, 2, 3, 4].map((n) => store(`店${n}`, HOME, 0.001 * n));
+    const plan = await composePlan(
+      input({
+        now: at('10:00'),
+        stops: stores.map((s, i) => stop(`s${i + 1}`, 'home', 'before', [s])),
+      }),
+      travel,
+    );
+    expect(plan.droppedStopIds).toEqual(['s1', 's2', 's3', 's4']);
+    expect(lines(plan.items)[0]).toBe('12:18 departure DEPARTURE 自宅を出発');
+    expect(plan.warnings.some((w) => w.includes('遅れる'))).toBe(false);
   });
 });
 
@@ -831,7 +898,7 @@ describe('composePlan：出発の確認', () => {
     const plan = await composePlan(
       input({
         now: at('11:30'),
-        stops: [stop('s1', 'home', 'before', [closed, store('店A', HOME)])],
+        stops: [stop('s1', 'home', 'before', [closed, store('店A', HOME, 0.002)])],
       }),
       travel,
     );

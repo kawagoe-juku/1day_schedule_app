@@ -36,15 +36,34 @@ describe('Interpretation（読み取りの出力）', () => {
     expect(parsed.assumptions).toEqual(['い'.repeat(80), 'a', 'b']);
   });
 
-  it('時刻は HH:mm だけを受け入れる', () => {
+  it('時刻は HH:mm に直せるものだけを受け入れる', () => {
     const withTime = (startTime: string) => ({
       ...interpretation,
       errands: [{ ...errand, startTime }],
     });
-    expect(Interpretation.safeParse(withTime('09:05')).success).toBe(true);
-    expect(Interpretation.safeParse(withTime('9:05')).success).toBe(false);
-    expect(Interpretation.safeParse(withTime('24:00')).success).toBe(false);
+    const parsed = (startTime: string) =>
+      Interpretation.safeParse(withTime(startTime)).data?.errands[0]?.startTime;
+    expect(parsed('09:05')).toBe('09:05');
+    // 1桁の時・24時・空文字は、直して受け入れる
+    expect(parsed('9:05')).toBe('09:05');
+    expect(parsed('24:00')).toBe('00:00');
+    expect(parsed('')).toBeNull();
+    expect(Interpretation.safeParse(withTime('25:00')).success).toBe(false);
     expect(Interpretation.safeParse(withTime('13時')).success).toBe(false);
+  });
+
+  it('空文字の ID は null にし、日付・移動手段の null も受け入れる', () => {
+    const parsed = Interpretation.parse({
+      ...interpretation,
+      rejected: true,
+      date: null,
+      mode: null,
+      errands: [{ ...errand, id: '', sameAs: '' }],
+      stops: [{ ...interpretation.stops[0], id: '' }],
+    });
+    expect(parsed).toMatchObject({ date: null, mode: null });
+    expect(parsed.errands[0]).toMatchObject({ id: null, sameAs: null });
+    expect(parsed.stops[0]?.id).toBeNull();
   });
 
   it('URL などを取り除いて空になった場所・チェーン名は null、件名は定型にする', () => {
@@ -168,6 +187,13 @@ describe('pointProgramOf（ポイントの対象店舗の判定）', () => {
   it('店名にチェーン名が含まれていれば、そのポイントを返す', () => {
     expect(pointProgramOf('ローソン 三軒茶屋駅前店', ['ponta'])).toBe('ponta');
     expect(pointProgramOf('イオンスタイル碑文谷', ['waon', 'nanaco'])).toBe('waon');
+  });
+
+  it('正式な店名（後ろにカタカナが続く名前）でも判定できる', () => {
+    expect(pointProgramOf('ドトールコーヒーショップ 渋谷店', ['vpoint'])).toBe('vpoint');
+    expect(pointProgramOf('エクセルシオールカフェ 新宿店', ['vpoint'])).toBe('vpoint');
+    expect(pointProgramOf('ケンタッキーフライドチキン 三軒茶屋店', ['ponta'])).toBe('ponta');
+    expect(pointProgramOf('マックスバリュエクスプレス 中野店', ['waon'])).toBe('waon');
   });
 
   it('表記のゆれ（空白・ハイフン）があっても判定できる', () => {

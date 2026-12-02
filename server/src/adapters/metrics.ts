@@ -5,7 +5,14 @@
  */
 
 /** 呼び出し1回（リトライも1回ずつ数える）の結果 */
-export type CallOutcome = 'success' | 'client_error' | 'server_error' | 'timeout' | 'network_error';
+export type CallOutcome =
+  | 'success'
+  | 'client_error'
+  | 'server_error'
+  | 'timeout'
+  | 'network_error'
+  /** 応答は返ったが、使えない中身だった（AI の出力が決めた形に合わない、など） */
+  | 'invalid_response';
 
 export interface ExternalApiCall {
   /** 呼び出し先（google_maps・navitime など） */
@@ -14,6 +21,10 @@ export interface ExternalApiCall {
   operation: string;
   outcome: CallOutcome;
   durationMs: number;
+  /** AI の呼び出しだけ：利用者の ID と、使ったトークン数（メトリクスの軸にはせず、ログの項目として残す） */
+  userId?: string;
+  inputTokens?: number;
+  outputTokens?: number;
 }
 
 export interface ExternalApiMetrics {
@@ -64,6 +75,9 @@ export function createEmfMetrics(options: EmfMetricsOptions = {}): ExternalApiMe
           Outcome: call.outcome,
           CallCount: 1,
           DurationMs: Math.round(call.durationMs),
+          UserId: call.userId,
+          InputTokens: call.inputTokens,
+          OutputTokens: call.outputTokens,
         }),
       );
     },

@@ -130,6 +130,25 @@ describe('startPlan（新規の生成）', () => {
     }
   });
 
+  it('予定の件名は 100 文字で切り、オンライン会議の場所（URL）は AI に渡さない', async () => {
+    const { deps, calls } = setup();
+    const online = { title: 'あ'.repeat(120), place: 'https://zoom.us/j/123' };
+    await startPlan(deps, context({ events: [event('c1', '10:00', '11:00', online)] }), INPUT);
+    const [sent] = (calls[0]?.data as { events: { title: string; place?: string }[] }).events;
+    expect(sent?.title).toBe('あ'.repeat(100));
+    expect(sent?.place).toBeUndefined();
+  });
+
+  it('不適切な入力で、日付・移動手段が null で返ってきても、形の不一致にせず 400 にする', async () => {
+    const { deps } = setup({
+      interpret: intent({ rejected: true, date: null, mode: null, errands: [], stops: [] }),
+    });
+    await expect(startPlan(deps, context(), INPUT)).rejects.toMatchObject({
+      statusCode: 400,
+      details: [{ field: 'inputText' }],
+    });
+  });
+
   it('予定が2件以上なら、まず予定の一覧を返す（店の検索も判断もまだしない）', async () => {
     const { deps, calls, searches } = setup();
     const outcome = await startPlan(
@@ -368,6 +387,66 @@ describe('整合性チェック', () => {
     expect(outcome.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'after' });
   });
 
+  it('生鮮品を用事の前に置かれたら、後に寄れる店に替える。無ければ前のままにして、注意を出す', async () => {
+    const morning = [{ open: at('08:00'), close: at('13:30') }];
+    const stores = (stationHours: typeof morning) =>
+      setup(
+        {
+          decide: (data) => ({
+            ...decide(data),
+            stopovers: [{ stopId: 's2', candidate: 'c1', when: 'before' }],
+          }),
+        },
+        {
+          stores: ({ near = HOME }) => [
+            {
+              placeId: near === HOME ? 'home' : 'station',
+              name: '店',
+              location: { lat: near.lat + 0.001, lng: near.lng },
+              openingPeriods: near === HOME ? morning : stationHours,
+            },
+          ],
+        },
+      ).deps;
+    const caution =
+      '「スーパー」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）';
+
+    const moved = await startPlan(stores(allDay), context(), INPUT);
+    expect(moved.draft.stops[0]).toMatchObject({
+      anchor: 'e1',
+      when: 'after',
+      options: [{ placeId: 'station' }],
+    });
+    expect(moved.warnings).not.toContain(caution);
+
+    const kept = await startPlan(stores(morning), context(), INPUT);
+    expect(kept.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'before' });
+    expect(kept.warnings).toContain(caution);
+  });
+
+  it('2件の立寄りが同じ店になったら、2件目は、まだ使っていない店を先頭の候補にする', async () => {
+    const { deps } = setup(
+      { interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }) },
+      {
+        stores: ({ near }) =>
+          near === HOME
+            ? ['a', 'b'].map((placeId, i) => ({
+                placeId,
+                name: `店${placeId}`,
+                location: { lat: HOME.lat + 0.001 * (i + 1), lng: HOME.lng },
+                openingPeriods: allDay,
+              }))
+            : [],
+      },
+    );
+    // AI は、どちらの立寄りにも、いちばん近い店（a）を選ぶ
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.draft.stops.map((s) => s.options?.map((o) => o.placeId))).toEqual([
+      ['a', 'b'],
+      ['b', 'a'],
+    ]);
+  });
+
   it('店の検索に失敗したら、立寄りなしで続け、注意を出す', async () => {
     const { deps } = setup(
       {},
@@ -388,18 +467,23 @@ describe('整合性チェック', () => {
         slots: SLOT_IDS.map((slot, i) => ({
           slot,
           decision:
-            ['渋谷駅で乗り換えます', '東京駅には余裕で着きます', '', '三軒茶屋駅から乗ります'][i] ??
-            '',
+            ['渋谷駅で乗り換えます', '東京駅には余裕で着きます', '', '', '三軒茶屋駅から乗ります'][
+              i
+            ] ?? '',
         })),
       }),
     });
     const outcome = await startPlan(deps, context(), INPUT);
-    expect(outcome.draft.slots?.slice(0, 4).map((s) => s.decision)).toEqual([
+    expect(outcome.draft.slots?.map((s) => s.decision)).toEqual([
+      // AI の文（用事・出発時刻）：確認の取れない駅名のある文は捨て、経路にある駅名の文は残す
       '問題はありません',
-      '東京駅には余裕で着きます',
-      // 往路に立寄りが無いので、定型文
+      // 立寄りと移動は、組み立てた結果から作る（AI の文は使わない）
+      '用事の間の移動はありません',
       '立寄りはありません',
+      '最初の用事に間に合う見込みです',
       '三軒茶屋駅から乗ります',
+      '1件に寄ります',
+      '15:10 ごろに帰宅する見込みです',
     ]);
     expect(outcome.assumptions).toEqual(['夕方を17時と解釈']);
   });
@@ -437,12 +521,12 @@ describe('整合性チェック', () => {
   });
 
   it('判断（AI②）の形が合わなければ、1回だけやり直す。時間が無ければやり直さない', async () => {
-    const failing = () => {
+    const failing = (detail = 'unexpected shape: slots') => {
       let count = 0;
       return {
         decide: (data: DecideData) =>
           (count += 1) === 1
-            ? new ExternalApiError('bedrock', 'decide', 'invalid_response')
+            ? new ExternalApiError('bedrock', 'decide', 'invalid_response', undefined, detail)
             : decide(data),
         count: () => count,
       };
@@ -457,6 +541,12 @@ describe('整合性チェック', () => {
     deps.remainingMs = () => 3000;
     await expect(startPlan(deps, context(), INPUT)).rejects.toBeInstanceOf(ExternalApiError);
     expect(late.count()).toBe(1);
+
+    // 途中で切れた出力は、やり直さない
+    const truncated = failing('output truncated (max_tokens)');
+    const cut = setup({ decide: truncated.decide });
+    await expect(startPlan(cut.deps, context(), INPUT)).rejects.toBeInstanceOf(ExternalApiError);
+    expect(truncated.count()).toBe(1);
   });
 
   it('締め切りを過ぎていたら、場所・店の検索も判断も始めない', async () => {
@@ -602,7 +692,7 @@ describe('revisePlan（修正）', () => {
     );
   });
 
-  it('時刻の変更と立寄りの追加。足りない終了は、質問せずに仮定で埋める', async () => {
+  it('時刻の変更と立寄りの追加。開始だけを変えたら、所要時間を保つ', async () => {
     const { outcome } = await revise({
       // 開始だけを変え、終了は元の値（14:00）を写して返してきた
       errands: [errand({ id: 'e1', startTime: '15:00' })],
@@ -615,9 +705,9 @@ describe('revisePlan（修正）', () => {
     expect(outcome.draft.errands[0]).toMatchObject({
       start: at('15:00'),
       end: at('16:00'),
-      assumed: ['end'],
+      assumed: [],
     });
-    expect(outcome.assumptions).toContain('「待ち合わせ」の所要時間を 60 分と仮定しました');
+    expect(outcome.assumptions).toEqual([]);
     expect(outcome.draft.stops.map((s) => s.id)).toEqual(['s2', 's3']);
     expect(outcome.purchaseItems).toEqual([
       { sourceId: 's2', items: ['カレーの食材', '牛乳'] },
@@ -650,6 +740,24 @@ describe('revisePlan（修正）', () => {
       later,
     );
     expect(titles(dropped.outcome)).not.toContain('待ち合わせ');
+  });
+
+  it('始まっている用事の開始を、別の過ぎた時刻に変えるだけの修正も 409（PLAN_EXPIRED）', async () => {
+    await expect(
+      revise(
+        { errands: [errand({ id: 'e1', startTime: '12:00', endTime: '13:00' })], stops: [STOP] },
+        undefined,
+        new Date(at('13:30')),
+      ),
+    ).rejects.toMatchObject({ statusCode: 409, details: [{ field: 'PLAN_EXPIRED' }] });
+  });
+
+  it('AI が品目を空で返した立寄りの品目も、画面が持っていたものを返す', async () => {
+    const { outcome } = await revise(
+      { errands: [], stops: [{ ...STOP, items: [] }] },
+      { instruction: '15時からにして', purchaseItems: [{ sourceId: 's2', items: ['米'] }] },
+    );
+    expect(outcome.purchaseItems).toEqual([{ sourceId: 's2', items: ['米'] }]);
   });
 
   it('AI が返さなかった立寄りの品目は、画面が持っていたものを返す', async () => {
@@ -728,9 +836,14 @@ describe('removeItem（項目の削除）', () => {
     expect(outcome.draft.slots?.map((s) => s.slot)).toEqual(SLOT_IDS);
   });
 
-  it('往路の立寄りを消したら、往路の立寄りの判断文を定型文にする', async () => {
+  it('立寄りを消したら、立寄りの判断文も、消したあとの計画に合わせる', async () => {
     const { deps, plan } = await completed({
-      interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }),
+      interpret: intent({
+        stops: [
+          { ...SUPERMARKET, perishable: false },
+          { ...SUPERMARKET, category: 'drugstore' },
+        ],
+      }),
       decide: () => ({
         slots: SLOT_IDS.map((slot) => ({ slot, decision: '買い物を済ませます' })),
         stopovers: [
@@ -741,10 +854,11 @@ describe('removeItem（項目の削除）', () => {
     });
     const slot = (o: { slots?: { slot: string; decision: string }[] }, id: string) =>
       o.slots?.find((s) => s.slot === id)?.decision;
-    expect(slot(plan.draft, 'outbound_stops')).toBe('買い物を済ませます');
+    expect(slot(plan.draft, 'outbound_stops')).toBe('1件に寄ります');
     const outcome = await removeItem(deps, context(), plan, 's2');
     expect(slot(outcome.draft, 'outbound_stops')).toBe('立寄りはありません');
-    expect(slot(outcome.draft, 'return_stops')).toBe('買い物を済ませます');
+    expect(slot(outcome.draft, 'return_stops')).toBe('1件に寄ります');
+    expect(slot(outcome.draft, 'main_errands')).toBe('買い物を済ませます');
   });
 
   it('始まっている用事が残る削除は 409（PLAN_EXPIRED）', async () => {
@@ -754,6 +868,14 @@ describe('removeItem（項目の削除）', () => {
       statusCode: 409,
       details: [{ field: 'PLAN_EXPIRED' }],
     });
+  });
+
+  it('始まっている用事そのものの削除はできる', async () => {
+    const { deps, plan } = await completed();
+    const later = { ...deps, now: () => new Date(at('13:30')) };
+    const outcome = await removeItem(later, context(), plan, 'e1');
+    expect(outcome.status).toBe('completed');
+    expect(titles(outcome)).not.toContain('待ち合わせ');
   });
 
   it('用事の削除は、店の候補から取り直す（AI②を呼ぶ）', async () => {

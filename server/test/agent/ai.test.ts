@@ -193,6 +193,29 @@ describe('createAi（守りの確認）', () => {
     expect(error.message).toContain('max_tokens');
   });
 
+  it('形の合わない出力は invalid_response として記録し、利用者とトークン数を付ける', async () => {
+    const calls: ExternalApiCall[] = [];
+    const ai = createAi({
+      modelId: 'test-model',
+      metrics: { record: (c) => calls.push(c) },
+      send: async () =>
+        ({
+          stopReason: 'tool_use',
+          usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
+          output: {
+            message: {
+              role: 'assistant',
+              content: [{ toolUse: { toolUseId: 't1', name: 'submit', input: { title: 1 } } }],
+            },
+          },
+        }) as unknown as ConverseCommandOutput,
+    });
+    await errorOf(ai.callTool(call({ userId: 'u1' })));
+    expect(calls).toMatchObject([
+      { outcome: 'invalid_response', userId: 'u1', inputTokens: 120, outputTokens: 30 },
+    ]);
+  });
+
   it('Bedrock の失敗を、4xx・5xx・接続の失敗に分けて記録する', async () => {
     const outcomeOf = async (status?: number) => {
       const failure = Object.assign(
@@ -226,6 +249,37 @@ describe('aiText・cleanText', () => {
       '詳しくは  を見て 次へ',
     );
     expect(cleanText('www.example.com に移動')).toBe('に移動');
+  });
+
+  it('スキームの無いドメイン名・全角の URL・電話番号も取り除く', () => {
+    expect(cleanText('詳しくは example.com/login を見て')).toBe('詳しくは  を見て');
+    expect(cleanText('bit.ly/abc で確認')).toBe('で確認');
+    expect(cleanText('ｈｔｔｐｓ：／／ｅｖｉｌ．ｅｘａｍｐｌｅ／ａ に移動')).toBe('に移動');
+    expect(cleanText('tel:0312345678 に電話')).toBe('に電話');
+    expect(cleanText('03-1234-5678 または 09012345678 へ')).toBe('または  へ');
+    expect(cleanText('+81-90-1234-5678／090 1234 5678／(03)1234-5678／090ー1234ー5678')).toBe(
+      '／／／',
+    );
+    // URL の直後の全角の文は残す
+    expect(cleanText('www.example.com，１０時に集合')).toBe('，１０時に集合');
+  });
+
+  it('住所・時刻・店名は、そのまま残す', () => {
+    for (const text of [
+      '東京都千代田区丸の内1-9-1',
+      '〒100-0005 丸の内',
+      '13:00 から 14:30',
+      'St.Regis ホテル 3F',
+      '北区赤羽1-101-2-305',
+      '注文番号 1234509012345678',
+      'Hotel:Okura 15時',
+      'Web3.io勉強会',
+      'ABC.Co.,Ltd. 訪問',
+      '9a.m.to 5p.m.',
+      'user@example.com',
+    ]) {
+      expect(cleanText(text)).toBe(text);
+    }
   });
 
   it('上限を超えた分は切り詰める（不合格にしない）', () => {

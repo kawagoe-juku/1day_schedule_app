@@ -22,7 +22,7 @@ import type { Plan } from '../db/repositories/plan-repository.js';
 import { plan as planTable, planItem, slotEvaluation } from '../db/schema.js';
 import { AppError, validationError } from '../errors.js';
 import { RateLimitedError } from '../rate-limit.js';
-import type { Ai } from './ai.js';
+import { clip, SHAPE_MISMATCH, type Ai } from './ai.js';
 import {
   composePlan,
   shoppingStartOf,
@@ -38,7 +38,9 @@ import {
   applyRevision,
   applySelection,
   assume,
+  assumptionsOf,
   createDraft,
+  eventPlace,
   MAX_QUESTIONS,
   needsSelection,
   nextPending,
@@ -58,11 +60,12 @@ import {
   findStores,
   type Spot,
   type StoreAnchor,
+  type StoreCandidate,
   type TravelOptions,
 } from './lookup.js';
 import { decideCall, interpretCall, patchCall } from './prompts.js';
-import { SLOTS } from './slots.js';
-import { jstDate, toIso } from './time.js';
+import { SLOTS, type SlotId, type SlotType } from './slots.js';
+import { jstDate, jstTime, toIso } from './time.js';
 
 export const DAILY_LIMIT = 20;
 
@@ -138,8 +141,9 @@ export async function startPlan(
       events: ctx.events.map((e) => ({
         id: e.ref,
         date: e.date === today ? 'today' : 'tomorrow',
-        title: e.title,
-        place: e.place,
+        // 予定は第三者が書けるので、URL などを除いて渡す。オンライン会議の場所（会議の URL）は渡さない
+        title: clip(e.title, 100),
+        place: eventPlace(e.place),
         start: e.start,
         end: e.end,
       })),
@@ -164,7 +168,7 @@ export async function startPlan(
       sessionType: 'intent',
       inputSummary: `入力 ${[...inputText].length}文字／メモ ${ctx.memos.length}件／予定 ${ctx.events.length}件`,
       outputSummary: `用事 ${intent.errands.length}件、立寄り ${intent.stops.length}件`,
-      judgmentResult: `対象日 ${intent.date === 'today' ? '今日' : '明日'}／移動 ${draft.mode}`,
+      judgmentResult: `対象日 ${intent.date === 'tomorrow' ? '明日' : '今日'}／移動 ${draft.mode}`,
     },
   ];
 
@@ -174,7 +178,7 @@ export async function startPlan(
       status: 'clarifying',
       draft,
       questions: 0,
-      assumptions: draft.assumptions,
+      assumptions: assumptionsOf(draft),
       warnings: calendarWarning(draft),
       purchaseItems,
       sessions,
@@ -284,8 +288,8 @@ export async function revisePlan(
   );
   if (intent.rejected) throw invalid('instruction', '計画の修正の内容を入力してください');
   const revised = applyRevision(draft, intent);
-  refuseStarted(draft, started);
-  if (intent.date !== date) {
+  refuseStarted(draft, started, now);
+  if (intent.date && intent.date !== date) {
     revised.warnings.push('対象日は変更できません。日付はそのままで作り直しました');
   }
   if (selectedErrands(draft).length + selectedStops(draft).length === 0) {
@@ -311,10 +315,12 @@ export async function revisePlan(
   if (outcome.status !== 'completed') {
     throw invalid('instruction', outcome.warnings.at(-1) ?? '計画を作れませんでした');
   }
-  // 品目：AI が返した立寄りはその品目、返さなかった立寄りは画面が持っていた品目
+  // 品目：AI が品目を返した立寄りはその品目、それ以外は画面が持っていた品目
   const items = new Map([
     ...kept.map((p) => [p.sourceId, p.items] as const),
-    ...intent.stops.map((stop, index) => [revised.stopIds[index] ?? '', stop.items] as const),
+    ...intent.stops.flatMap((stop, index) =>
+      stop.items.length > 0 ? [[revised.stopIds[index] ?? '', stop.items] as const] : [],
+    ),
   ]);
   return {
     ...outcome,
@@ -339,10 +345,11 @@ export async function removeItem(
   if (!sourceId) throw refuse('出発・移動・帰宅の項目は削除できません');
   const draft = structuredClone(plan.draft) as Draft;
   const before = JSON.stringify(draft.errands);
-  const started = startedErrands(draft, deps.now());
+  const now = deps.now();
+  const started = startedErrands(draft, now);
   reconcile(draft, ctx);
   removeFromDraft(draft, new Set([sourceId]));
-  refuseStarted(draft, started);
+  refuseStarted(draft, started, now);
   if (selectedErrands(draft).length + selectedStops(draft).length === 0) {
     throw refuse('用事も立寄りも残らなくなる項目は削除できません');
   }
@@ -361,14 +368,14 @@ export async function removeItem(
   return outcome;
 }
 
-/** すでに始まっている用事（ID と開始）。作り直すと、いまから向かう計画になってしまう */
+/** すでに始まっている用事の ID。作り直すと、いまから向かう計画になってしまう */
 const startedErrands = (draft: Draft, now: Date) =>
   selectedErrands(draft)
     .filter((e) => e.start && Date.parse(e.start) <= now.getTime())
-    .map((e) => `${e.id}@${e.start}`);
-/** 始まっている用事が、変えずに残っていたら 409 */
-function refuseStarted(draft: Draft, started: string[]): void {
-  if (selectedErrands(draft).some((e) => started.includes(`${e.id}@${e.start}`))) {
+    .map((e) => e.id);
+/** 始まっていた用事が、始まったまま（開始を別の過ぎた時刻に変えただけでも）残っていたら 409 */
+function refuseStarted(draft: Draft, started: string[], now: Date): void {
+  if (startedErrands(draft, now).some((id) => started.includes(id))) {
     throw conflict(
       'PLAN_EXPIRED',
       'すでに始まっている用事があるため、作り直せません。新しく計画を作ってください',
@@ -403,7 +410,7 @@ async function advance(
     status,
     draft,
     questions,
-    assumptions: draft.assumptions,
+    assumptions: assumptionsOf(draft),
     warnings,
     sessions,
   });
@@ -464,6 +471,7 @@ async function advance(
       date: draft.date,
       shoppingTime: draft.shoppingTime,
       preparationMinutes: ctx.user.preparationTimeMinutes,
+      errands: errands.map((e) => ({ start: time(e.start), end: time(e.end) })),
     });
     const anchorOf = (e: DraftErrand): StoreAnchor[] =>
       e.spot
@@ -520,20 +528,24 @@ async function advance(
       );
     checkDeadline();
     const decisions = await decide().catch((error: unknown) => {
+      // 途中で切れた出力（max_tokens）などは、やり直しても同じなので対象にしない
       const retry =
         error instanceof ExternalApiError &&
-        error.kind === 'invalid_response' &&
+        error.message.includes(SHAPE_MISMATCH) &&
         deps.remainingMs() > 6000;
       if (retry) return decide();
       throw error;
     });
 
     // 選択の検証：候補に無い番号は使わない。選ばれなかった立寄りは外す
+    /** 帰宅に近い置き方ができる候補（最後の用事の後、または帰宅の前） */
+    const late = (c: StoreCandidate) =>
+      (c.anchor === 'home' || c.anchor === last?.id) && c.when.includes('after');
+    const used = new Set<string>();
     for (const stop of stops) {
       const choice = decisions.stopovers.find((s) => s.stopId === stop.id);
-      const picked = found.candidates.find(
-        (c) => c.stopId === stop.id && c.candidate === choice?.candidate,
-      );
+      const mine = found.candidates.filter((c) => c.stopId === stop.id);
+      let picked = mine.find((c) => c.candidate === choice?.candidate);
       delete stop.options;
       if (!picked || !choice) {
         // 外した立寄りは、件数の上限に数えない
@@ -545,19 +557,28 @@ async function advance(
         );
         continue;
       }
-      const when = picked.when.includes(choice.when) ? choice.when : (picked.when[0] ?? 'after');
-      const alternatives = found.candidates.filter(
-        (c) =>
-          c !== picked &&
-          c.stopId === stop.id &&
-          c.anchor === picked.anchor &&
-          c.when.includes(when),
-      );
-      Object.assign(stop, {
-        anchor: picked.anchor,
-        when,
-        options: [picked, ...alternatives].map((c) => c.store),
-      });
+      let when = picked.when.includes(choice.when) ? choice.when : (picked.when[0] ?? 'after');
+      // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
+      if (stop.perishable && last && !(late(picked) && when === 'after')) {
+        const later = late(picked) ? picked : mine.find(late);
+        if (later) {
+          picked = later;
+          when = 'after';
+        } else {
+          warnings.push(
+            `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`,
+          );
+        }
+      }
+      const { anchor } = picked;
+      const options = [
+        picked,
+        ...mine.filter((c) => c !== picked && c.anchor === anchor && c.when.includes(when)),
+      ].map((c) => c.store);
+      // ほかの立寄りと同じ店になったら、別の候補があれば、そちらを先にする
+      options.sort((a, b) => Number(used.has(a.placeId)) - Number(used.has(b.placeId)));
+      used.add(options[0]!.placeId);
+      Object.assign(stop, { anchor, when, options });
     }
     slots = decisions.slots;
     candidateCount = found.candidates.length;
@@ -604,7 +625,8 @@ async function advance(
       shoppingTime: draft.shoppingTime,
       preparationMinutes: ctx.user.preparationTimeMinutes,
       priority,
-      canRetry: () => deps.remainingMs() >= 3000,
+      // 保存までの余裕（1.5秒）を残す
+      retryMs: () => deps.remainingMs() - 1500,
     },
     deps.travel({
       walkingSpeed: ctx.user.walkingSpeed as 'slow' | 'normal' | 'fast',
@@ -621,20 +643,40 @@ async function advance(
     return outcome('error');
   }
 
-  // 名称の検証：AI の文（判断文・仮定）に、確認の取れない駅名があれば捨てる。
-  // 往路・復路に立寄りが入らなかったときの、立寄りのスロットの判断文は、定型文にする
+  // 立寄りと移動のスロットは、組み立てた結果から文を作る（AI は時刻も経路も知らないので、AI の文は使わない）。
+  // 残りの AI の文（判断文・仮定）は、確認の取れない駅名があれば捨てる
   const unknown = (text: string) => hasUnknownStation(text, composed.stations, sources);
-  const hasStop = (type: 'OUTBOUND' | 'RETURN') =>
-    composed.items.some((i) => i.slotType === type && stops.some((s) => s.id === i.sourceId));
+  const moves = (type: SlotType) =>
+    composed.items.filter((i) => i.slotType === type && i.itemType === 'move');
+  const stopText = (type: SlotType) => {
+    const count = composed.items.filter(
+      (i) => i.slotType === type && stops.some((s) => s.id === i.sourceId),
+    ).length;
+    return count > 0 ? `${count}件に寄ります` : '立寄りはありません';
+  };
+  const firstVisit = errands.find((e) => e.at === 'place' && e.spot);
+  const arrival = moves('OUTBOUND').at(-1)?.end;
+  const fixed: Partial<Record<SlotId, string>> = {
+    main_between:
+      moves('MAIN').length > 0
+        ? `移動が${moves('MAIN').length}回あります。${stopText('MAIN')}`
+        : '用事の間の移動はありません',
+    outbound_stops: stopText('OUTBOUND'),
+    outbound_move: !arrival
+      ? '往路の移動はありません'
+      : !firstVisit?.start
+        ? '問題はありません'
+        : arrival > new Date(firstVisit.start)
+          ? '最初の用事に遅れる見込みです'
+          : '最初の用事に間に合う見込みです',
+    return_stops: stopText('RETURN'),
+    return_move: composed.return
+      ? `${jstTime(composed.return)} ごろに帰宅する見込みです`
+      : '復路の移動はありません',
+  };
   draft.slots = slots.map(({ slot, decision }) => ({
     slot,
-    decision:
-      (slot === 'outbound_stops' && !hasStop('OUTBOUND')) ||
-      (slot === 'return_stops' && !hasStop('RETURN'))
-        ? '立寄りはありません'
-        : unknown(decision) || decision === ''
-          ? '問題はありません'
-          : decision,
+    decision: fixed[slot] ?? (unknown(decision) || decision === '' ? '問題はありません' : decision),
   }));
   draft.assumptions = draft.assumptions.filter((text) => !unknown(text));
 
@@ -642,12 +684,12 @@ async function advance(
     sessionType: 'compose',
     inputSummary: `用事 ${errands.length}件、立寄り ${stops.length}件、店の候補 ${candidateCount}件`,
     outputSummary: `完成：行動項目 ${composed.items.length}件、立寄り ${stops.filter((s) => s.options).length}件`,
-    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${draft.assumptions.length + composed.assumptions.length}件`,
+    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + composed.assumptions.length}件`,
   });
   return {
     ...outcome('completed'),
     composed,
-    assumptions: [...draft.assumptions, ...composed.assumptions],
+    assumptions: [...assumptionsOf(draft), ...composed.assumptions],
     warnings: [...warnings, ...composed.warnings],
   };
 }
