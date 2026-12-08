@@ -77,6 +77,8 @@ export interface PlannerDeps {
   now: () => Date;
   /** 期限までの残り時間（ミリ秒）。やり直し・取り直しをするかの判断に使う */
   remainingMs: () => number;
+  /** 調査用の記録（件数などの数値だけ。店名・場所・入力文は渡さない） */
+  log?: (data: Record<string, unknown>, message: string) => void;
 }
 
 type Session = Omit<NewAgentSession, 'planId'>;
@@ -537,7 +539,18 @@ async function advance(
       throw error;
     });
 
-    // 選択の検証：候補に無い番号は使わない。選ばれなかった立寄りは外す
+    // 選択の検証：候補に無い番号は使わない。AI が選ばなかった立寄りは、最初の候補（置く場所ごとの最寄り）にする
+    deps.log?.(
+      {
+        stops: stops.map((stop) => ({
+          id: stop.id,
+          category: stop.category,
+          candidates: found.candidates.filter((c) => c.stopId === stop.id).length,
+          chosen: decisions.stopovers.find((s) => s.stopId === stop.id)?.candidate ?? null,
+        })),
+      },
+      'stopover selection',
+    );
     /** 帰宅に近い置き方ができる候補（最後の用事の後、または帰宅の前） */
     const late = (c: StoreCandidate) =>
       (c.anchor === 'home' || c.anchor === last?.id) && c.when.includes('after');
@@ -545,9 +558,9 @@ async function advance(
     for (const stop of stops) {
       const choice = decisions.stopovers.find((s) => s.stopId === stop.id);
       const mine = found.candidates.filter((c) => c.stopId === stop.id);
-      let picked = mine.find((c) => c.candidate === choice?.candidate);
+      let picked = mine.find((c) => c.candidate === choice?.candidate) ?? mine[0];
       delete stop.options;
-      if (!picked || !choice) {
+      if (!picked) {
         // 外した立寄りは、件数の上限に数えない
         stop.selected = false;
         warnings.push(
@@ -557,7 +570,8 @@ async function advance(
         );
         continue;
       }
-      let when = picked.when.includes(choice.when) ? choice.when : (picked.when[0] ?? 'after');
+      let when =
+        choice && picked.when.includes(choice.when) ? choice.when : (picked.when.at(-1) ?? 'after');
       // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
       if (stop.perishable && last && !(late(picked) && when === 'after')) {
         const later = late(picked) ? picked : mine.find(late);
