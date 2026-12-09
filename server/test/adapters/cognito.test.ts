@@ -132,6 +132,28 @@ describe('Cognito の利用者情報', () => {
     );
   });
 
+  it('checkToken は、メールアドレスを覚えた直後でも、GetUser でトークンを確かめる', async () => {
+    const gone = json({}, 400, { 'x-amzn-errortype': 'UserNotFoundException:' });
+    const { api, client } = setup(
+      getUserResponse('user@example.com'),
+      getUserResponse('user@example.com'),
+      json({}, 400, { 'x-amzn-errortype': 'NotAuthorizedException:' }),
+      gone,
+    );
+    await client.getEmail('user-123', 'access-token');
+    await client.checkToken('user-123', 'access-token');
+    expect(api.calls).toHaveLength(2);
+    const call = api.calls[1]!;
+    expect(call.headers.get('x-amz-target')).toBe('AWSCognitoIdentityProviderService.GetUser');
+    expect(call.body).toEqual({ AccessToken: 'access-token' });
+
+    // 失効していれば拒否。利用者がすでに削除されていれば通す（退会のやり直し）
+    await expect(client.checkToken('user-123', 't')).rejects.toBeInstanceOf(
+      CognitoTokenRejectedError,
+    );
+    await expect(client.checkToken('user-123', 't')).resolves.toBeUndefined();
+  });
+
   it.each(['globalSignOut', 'deleteUser'] as const)(
     '%s が成功したら、覚えていたメールアドレスを捨てる',
     async (method) => {

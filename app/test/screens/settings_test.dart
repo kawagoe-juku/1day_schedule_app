@@ -273,6 +273,32 @@ void main() {
     expectScreen('ログイン');
   });
 
+  testWidgets('退会でログインが切れていたら（401）、やり直し方を出してログイン画面へ', (tester) async {
+    final env = await _pump(tester);
+    env.failures['/api/account'] = (_) =>
+        errorResponse(401, 'UNAUTHORIZED', '認証が必要です');
+
+    await _tap(tester, 'settings-delete-account');
+    await _answer(tester, 'はい');
+    expectScreen('ログイン');
+    expect(
+      find.text('ログインの有効期限が切れたため、退会できませんでした。ログインし直して、もう一度お試しください'),
+      findsOneWidget,
+    );
+    expect(find.text('退会しました'), findsNothing);
+  });
+
+  testWidgets('全端末ログアウトでログインが切れていたら（401）、何も出さずにログイン画面へ', (tester) async {
+    final env = await _pump(tester);
+    env.failures['/api/account/logout-all'] = (_) =>
+        errorResponse(401, 'UNAUTHORIZED', '認証が必要です');
+
+    await _tap(tester, 'settings-logout-all');
+    await _answer(tester, 'はい');
+    expectScreen('ログイン');
+    expect(find.byType(SnackBar), findsNothing);
+  });
+
   testWidgets('プロファイル編集へ移れる。この端末だけのログアウトもできる', (tester) async {
     final env = await _pump(tester);
 

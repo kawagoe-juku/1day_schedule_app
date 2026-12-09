@@ -128,6 +128,27 @@ void main() {
     expect(body['preparationTimeMinutes'], 20);
   });
 
+  testWidgets('住所を書き換えても、元の文字に戻せば送らない。候補から同じ住所を選び直したら送る', (tester) async {
+    final env = await _pump(
+      tester,
+      prepare: (env) => env.addressSuggestions = [
+        {'placeId': 'place-home', 'description': _home},
+      ],
+    );
+
+    await enter(tester, 'profile-home-address', '別の住所');
+    await enter(tester, 'profile-home-address', _home);
+    await _tap(tester, 'profile-save');
+    expect(bodyOf(_saved(env).single).containsKey('homeAddress'), isFalse);
+    expect(bodyOf(_saved(env).single).containsKey('homePlaceId'), isFalse);
+
+    await tapButton(tester, 'プロファイル編集');
+    await _choose(tester, 'profile-home-address', '東京都千代田区', _home);
+    await _tap(tester, 'profile-save');
+    expect(bodyOf(_saved(env).last), containsPair('homeAddress', _home));
+    expect(bodyOf(_saved(env).last), containsPair('homePlaceId', 'place-home'));
+  });
+
   testWidgets('駅を追加してラベルを付け、既存の駅を消せる（IT-150）', (tester) async {
     final env = await _pump(tester);
 

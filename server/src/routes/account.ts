@@ -32,8 +32,9 @@ export async function accountRoutes(
   });
 
   /**
-   * 退会。DB（単一トランザクション）→ シークレット → Cognito の順に消す。
-   * DB で失敗すれば何も消えない。その後で失敗したら、エラーを返す（利用者はまだログインできるので、
+   * 退会。トークンの確認 → DB（単一トランザクション）→ シークレット → Cognito の順。
+   * トークンが失効していれば（全端末ログアウトの後など）、何も消さずに 401 を返す
+   * （DB だけ消えて、Cognito の利用者が残るのを防ぐ）。DB で失敗すれば何も消えない。その後で失敗したら、エラーを返す（利用者はまだログインできるので、
    * もう一度退会すれば残りが消える。DB は空振りになる）。
    */
   app.delete('/api/account', async (request, reply) => {
@@ -45,6 +46,7 @@ export async function accountRoutes(
     const client = cognito();
 
     const steps = {
+      token: () => client.checkToken(userId, accessToken),
       // 関連データは、外部キーの CASCADE で消える
       db: () => db.transaction((tx) => repositories(tx).users.delete(userId)),
       secrets: () => secrets.deleteAll(userId),

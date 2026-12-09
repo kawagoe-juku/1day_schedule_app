@@ -49,6 +49,11 @@ export interface CognitoUserClient {
    * トークンが失効していれば CognitoTokenRejectedError を投げる。
    */
   getEmail(userId: string, accessToken: string): Promise<string>;
+  /**
+   * アクセストークンが、いま Cognito に通るかを確かめる（覚えた結果は使わない）。
+   * 失効していれば CognitoTokenRejectedError。利用者がすでに削除されていれば、何もせず通す（退会のやり直し）。
+   */
+  checkToken(userId: string, accessToken: string): Promise<void>;
   /** すべての端末のトークンを失効させる（GlobalSignOut）。トークンが失効していれば CognitoTokenRejectedError */
   globalSignOut(userId: string, accessToken: string): Promise<void>;
   /**
@@ -57,6 +62,13 @@ export interface CognitoUserClient {
    */
   deleteUser(userId: string, accessToken: string): Promise<void>;
 }
+
+/** 「利用者がすでに削除されている」だけは、失敗にしない（退会のやり直しで起こる） */
+const ignoreGone = (error: unknown) => {
+  const gone =
+    error instanceof CognitoTokenRejectedError && error.errorType === 'UserNotFoundException';
+  if (!gone) throw error;
+};
 
 const GetUserResponse = z.object({
   UserAttributes: z.array(z.object({ Name: z.string(), Value: z.string() })),
@@ -121,15 +133,12 @@ export function createCognitoUserClient(options: CognitoUserClientOptions): Cogn
     },
 
     async deleteUser(userId, accessToken) {
-      await call('delete_user', 'DeleteUser', userId, accessToken, z.unknown()).catch(
-        (error: unknown) => {
-          const gone =
-            error instanceof CognitoTokenRejectedError &&
-            error.errorType === 'UserNotFoundException';
-          if (!gone) throw error;
-        },
-      );
+      await call('delete_user', 'DeleteUser', userId, accessToken, z.unknown()).catch(ignoreGone);
       cache.delete(userId);
+    },
+
+    async checkToken(userId, accessToken) {
+      await call('get_user', 'GetUser', userId, accessToken, z.unknown()).catch(ignoreGone);
     },
   };
 }

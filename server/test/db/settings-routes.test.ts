@@ -23,13 +23,16 @@ const auth = (userId = U1) => ({ authorization: `Bearer token-${userId}` });
 
 let conn: DbConnection;
 let app: FastifyInstance | undefined;
-beforeAll(() => {
+/** このファイルの利用者を消す（途中で止まった前回の残りも消す） */
+const clean = () => conn.db.delete(user).where(like(user.id, 'settings-test-%'));
+beforeAll(async () => {
   conn = createDb(testDatabaseUrl(), { maxConnections: 3 });
+  await clean();
 });
 afterEach(async () => {
   await app?.close();
   app = undefined;
-  await conn.db.delete(user).where(like(user.id, 'settings-test-%'));
+  await clean();
 });
 afterAll(async () => {
   await conn.close();

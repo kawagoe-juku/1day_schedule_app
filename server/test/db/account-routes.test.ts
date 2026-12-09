@@ -6,6 +6,7 @@
 import { eq, is, like, Table, type SQL } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { CognitoTokenRejectedError } from '../../src/adapters/cognito.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { buildApp } from '../../src/app.js';
 import { loadConfig } from '../../src/config.js';
@@ -18,17 +19,22 @@ import { testDatabaseUrl } from '../helpers/test-db.js';
 const config = loadConfig({ NODE_ENV: 'test' });
 const U1 = 'account-test-user-1';
 const U2 = 'account-test-user-2';
+/** 最初に、トークンが Cognito に通るかを確かめた記録 */
+const CHECKED = `checkToken:${U1}:token-${U1}`;
 const auth = (userId = U1) => ({ authorization: `Bearer token-${userId}` });
 
 let conn: DbConnection;
 let app: FastifyInstance | undefined;
-beforeAll(() => {
+/** このファイルの利用者を消す（途中で止まった前回の残りも消す） */
+const clean = () => conn.db.delete(schema.user).where(like(schema.user.id, 'account-test-%'));
+beforeAll(async () => {
   conn = createDb(testDatabaseUrl(), { maxConnections: 3 });
+  await clean();
 });
 afterEach(async () => {
   await app?.close();
   app = undefined;
-  await conn.db.delete(schema.user).where(like(schema.user.id, 'account-test-%'));
+  await clean();
 });
 afterAll(async () => {
   await conn.close();
@@ -133,7 +139,7 @@ async function setup(db: Db = conn.db) {
 }
 
 describe('退会（DELETE /api/account）', () => {
-  it('全テーブルから利用者の行を消し、シークレット・Cognito の順に消す。別の利用者は残る（IT-143）', async () => {
+  it('全テーブルから利用者の行を消し、トークンの確認・シークレット・Cognito の順に呼ぶ。別の利用者は残る（IT-143）', async () => {
     const planId = await seedEverything(U1);
     const otherPlanId = await seedEverything(U2);
     const before = await rowCounts(U1, planId);
@@ -146,7 +152,19 @@ describe('退会（DELETE /api/account）', () => {
     expect(res.statusCode).toBe(204);
     expect(total(await rowCounts(U1, planId))).toBe(0);
     expect(await rowCounts(U2, otherPlanId)).toEqual(other);
-    expect(cognito.actions).toEqual([`secrets:${U1}`, `deleteUser:${U1}:token-${U1}`]);
+    expect(cognito.actions).toEqual([CHECKED, `secrets:${U1}`, `deleteUser:${U1}:token-${U1}`]);
+  });
+
+  it('トークンが失効していたら 401 で、何も消さない（全端末ログアウトの後の退会）', async () => {
+    const planId = await seedEverything(U1);
+    const before = await rowCounts(U1, planId);
+    const { remove, cognito } = await setup();
+    cognito.state.failWith = new CognitoTokenRejectedError('NotAuthorizedException');
+    cognito.state.failOn = 'checkToken';
+
+    expect((await remove()).statusCode).toBe(401);
+    expect(await rowCounts(U1, planId)).toEqual(before);
+    expect(cognito.actions).toEqual([CHECKED]);
   });
 
   it('DB の削除に失敗したら 500 で、行は全部残り、シークレット・Cognito は消さない（IT-145）', async () => {
@@ -164,7 +182,7 @@ describe('退会（DELETE /api/account）', () => {
     const { remove, cognito } = await setup(failing);
     expect((await remove()).statusCode).toBe(500);
     expect(await rowCounts(U1, planId)).toEqual(before);
-    expect(cognito.actions).toEqual([]);
+    expect(cognito.actions).toEqual([CHECKED]);
   });
 
   it('シークレット・Cognito で失敗したらエラーを返し、もう一度呼ぶと残りが消える', async () => {
@@ -175,10 +193,11 @@ describe('退会（DELETE /api/account）', () => {
     expect((await remove()).statusCode).toBe(500);
     // DB は消えている。Cognito の利用者は残っている（ログインし直せる）
     expect(total(await rowCounts(U1, planId))).toBe(0);
-    expect(cognito.actions).toEqual([`secrets:${U1}`]);
+    expect(cognito.actions).toEqual([CHECKED, `secrets:${U1}`]);
 
     state.secretsFail = undefined;
     cognito.state.failWith = new ExternalApiError('cognito', 'delete_user', 'timeout');
+    cognito.state.failOn = 'deleteUser';
     expect((await remove()).statusCode).toBe(502);
 
     cognito.state.failWith = undefined;
@@ -189,6 +208,6 @@ describe('退会（DELETE /api/account）', () => {
   it('行の無い利用者（まだ何も保存していない）も退会できる', async () => {
     const { remove, cognito } = await setup();
     expect((await remove()).statusCode).toBe(204);
-    expect(cognito.actions).toEqual([`secrets:${U1}`, `deleteUser:${U1}:token-${U1}`]);
+    expect(cognito.actions).toEqual([CHECKED, `secrets:${U1}`, `deleteUser:${U1}:token-${U1}`]);
   });
 });

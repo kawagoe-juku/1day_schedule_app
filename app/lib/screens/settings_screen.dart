@@ -171,6 +171,7 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
     Future<void> Function(AccountClient account) request, {
     String? done,
     String? failed,
+    String? expired,
   }) async {
     if (_busy || !await confirmDialog(context, question) || !mounted) return;
     final messenger = ScaffoldMessenger.of(context);
@@ -184,6 +185,9 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
       final failure = ApiException.from(error);
       if (failure.kind != ApiErrorKind.unauthorized) {
         _snack(failed ?? failure.message);
+      } else if (expired != null) {
+        // ログイン画面へ移るので、この画面ではなくアプリ全体の知らせとして出す
+        messenger.showSnackBar(SnackBar(content: Text(expired)));
       }
       return;
     }
@@ -350,6 +354,8 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
                     done: '退会しました',
                     // データが一部だけ消えていることがあるので、やり直しを促す
                     failed: '退会を完了できませんでした。もう一度お試しください',
+                    // 何も消えていない。全端末ログアウトの 401 は、目的を果たしているので知らせない
+                    expired: 'ログインの有効期限が切れたため、退会できませんでした。ログインし直して、もう一度お試しください',
                   ),
             child: const Text('退会'),
           ),

@@ -55,9 +55,6 @@ class _ProfileFormState extends ConsumerState<_ProfileForm> {
     text: widget.initial.homeAddress ?? '',
   );
 
-  /// 住所を書き換えたか（書き換えたときだけ送る。送ると、サーバが座標を取り直す）
-  bool _homeChanged = false;
-
   /// 候補から選んだ住所の ID。入力欄を書き換えたら消す
   String? _homePlaceId;
   String? _homeError;
@@ -111,6 +108,10 @@ class _ProfileFormState extends ConsumerState<_ProfileForm> {
     });
     if (homeError != null || preparationTimeError != null) return;
 
+    // 住所は、元と違うか、候補から選び直したときだけ送る（送ると、サーバが座標を取り直す）
+    final homeChanged =
+        homeAddress != (widget.initial.homeAddress ?? '') ||
+        _homePlaceId != null;
     setState(() => _submitting = true);
     try {
       await ref
@@ -118,8 +119,8 @@ class _ProfileFormState extends ConsumerState<_ProfileForm> {
           .profile
           .updateProfile(
             body: ProfileUpdate(
-              homeAddress: _homeChanged ? homeAddress : null,
-              homePlaceId: _homeChanged ? _homePlaceId : null,
+              homeAddress: homeChanged ? homeAddress : null,
+              homePlaceId: homeChanged ? _homePlaceId : null,
               frequentStations: _stations,
               walkingSpeed: _walkingSpeed,
               preparationTimeMinutes: int.parse(_preparationTime.text.trim()),
@@ -183,12 +184,10 @@ class _ProfileFormState extends ConsumerState<_ProfileForm> {
           errorText: _homeError,
           hint: '変更するときは、住所を入力し、表示された候補から選んでください。',
           onTyped: () => setState(() {
-            _homeChanged = true;
             _homePlaceId = null;
             _homeError = null;
           }),
           onSelected: (placeId) => setState(() {
-            _homeChanged = true;
             _homePlaceId = placeId;
             _homeError = null;
           }),
