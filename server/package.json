@@ -16,6 +16,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:rollback": "tsx src/db/rollback.ts",
+    "batch:cleanup": "tsx src/batch/cleanup.ts",
     "verify:agent": "tsx scripts/verify-agent.ts",
     "verify:routes": "tsx scripts/verify-routes.ts"
   },
