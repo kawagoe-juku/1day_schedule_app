@@ -82,6 +82,25 @@ void main() {
     });
   });
 
+  test('本文の無い要求（DELETE・GET）には Content-Type を付けない（サーバが 415 にする）', () async {
+    final adapter = FakeHttpAdapter.json(200, null);
+    final api = _api(adapter);
+    await _failure(() => api.plans.deletePlanItem(planId: 1, itemId: 2));
+    await _failure(() => api.plans.getPlan(planId: 1));
+    await _failure(
+      () => api.plans.createPlan(body: const CreatePlanRequest(inputText: 'a')),
+    );
+    final types = [
+      for (final request in adapter.requests)
+        (request.method, request.headers[Headers.contentTypeHeader]),
+    ];
+    expect(types, [
+      ('DELETE', null),
+      ('GET', null),
+      ('POST', Headers.jsonContentType),
+    ]);
+  });
+
   test('応答の null の項目は、省略された項目として読める', () async {
     final adapter = FakeHttpAdapter.json(200, {
       'email': 'user@example.com',

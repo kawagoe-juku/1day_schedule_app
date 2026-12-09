@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AIスケジュール外出支援サービス API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     Webアプリ（Flutter Web）向けのREST API。単一のサーバで `/api/*`（APIサービス）と
     `/agent/*`（AI連携基盤）を提供する。
@@ -1092,6 +1092,9 @@ components:
               type: string
             webClientId:
               type: string
+        googleMapsBrowserKey:
+          type: string
+          description: 地図の表示に使う、ブラウザ用の Google Maps のキー。未設定の環境では項目が無い（画面は簡易地図にする）
     Readiness:
       type: object
       required: [status, checks]
@@ -1501,6 +1504,12 @@ components:
           type: integer
         durationMinutes:
           type: integer
+        fromLocation:
+          $ref: '#/components/schemas/LatLng'
+          description: 区間の始点（駅など）。地図の線とピンに使う。電車の経路の区間にだけ付く
+        toLocation:
+          $ref: '#/components/schemas/LatLng'
+          description: 区間の終点（駅など）
     Store:
       type: object
       required: [placeId, name]

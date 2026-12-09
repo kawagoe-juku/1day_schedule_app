@@ -5,6 +5,9 @@ import 'client_config_cognito.dart';
 class ClientConfig {
   const ClientConfig({
     required this.cognito,
+
+    /// 地図の表示に使う、ブラウザ用の Google Maps のキー。未設定の環境では項目が無い（画面は簡易地図にする）
+    this.googleMapsBrowserKey,
     this.additionalProperties = const {},
   });
 
@@ -12,6 +15,9 @@ class ClientConfig {
     cognito: ClientConfigCognito.fromJson(
       json["cognito"] as Map<String, Object?>,
     ),
+    googleMapsBrowserKey: json.containsKey("googleMapsBrowserKey")
+        ? json["googleMapsBrowserKey"] as String
+        : null,
     additionalProperties: {
       for (final entry in json.entries)
         if (!_knownKeys.contains(entry.key)) entry.key: entry.value,
@@ -20,7 +26,10 @@ class ClientConfig {
 
   final ClientConfigCognito cognito;
 
-  static const _knownKeys = <String>{"cognito"};
+  /// 地図の表示に使う、ブラウザ用の Google Maps のキー。未設定の環境では項目が無い（画面は簡易地図にする）
+  final String? googleMapsBrowserKey;
+
+  static const _knownKeys = <String>{"cognito", "googleMapsBrowserKey"};
 
   final Map<String, Object?> additionalProperties;
 
@@ -28,5 +37,7 @@ class ClientConfig {
     for (final entry in additionalProperties.entries)
       if (!_knownKeys.contains(entry.key)) entry.key: entry.value,
     "cognito": this.cognito.toJson(),
+    if (this.googleMapsBrowserKey != null)
+      "googleMapsBrowserKey": this.googleMapsBrowserKey,
   };
 }

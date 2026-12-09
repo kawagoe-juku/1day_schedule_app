@@ -11,6 +11,7 @@
   ],
   "scripts": {
     "dev": "npm run dev -w server",
+    "dev:mock": "MOCK_EXTERNAL=true npm run dev",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "test:db": "npm run test:db -w server",
@@ -27,6 +28,7 @@
     "infra:release": "bash scripts/infra-deploy.sh",
     "app:setup": "bash scripts/setup-flutter-mac.sh",
     "app:dev": "cd app && flutter run -d chrome",
+    "app:dev:mock": "cd app && flutter run -d chrome --dart-define=MOCK_AUTH=true",
     "app:test": "cd app && flutter analyze && flutter test",
     "app:generate": "node scripts/openapi-for-dart.mjs api/openapi.yaml app/.dart_tool/openapi-for-dart.json && cd app && dart run swagger_parser",
     "app:generate:check": "node scripts/openapi-for-dart.mjs api/openapi.yaml app/.dart_tool/openapi-for-dart.json && cd app && dart run swagger_parser --check",

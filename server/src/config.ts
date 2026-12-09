@@ -42,6 +42,11 @@ const ConfigSchema = z.object({
   GOOGLE_MAPS_SERVER_KEY: z.string().min(1).optional(),
   NAVITIME_RAPIDAPI_KEY: z.string().min(1).optional(),
   /**
+   * 地図の表示に使う、ブラウザ用の Google Maps のキー（画面に渡す公開前提の値。リファラーの制限で守る）。
+   * 未設定なら、画面は地図タイルを使わない簡易地図にする
+   */
+  GOOGLE_MAPS_BROWSER_KEY: z.string().min(1).optional(),
+  /**
    * 計画生成に使う Bedrock のモデル（ECS では App スタックが設定する。未設定なら計画生成は使えない）。
    * 変えるときは npm run verify:agent で確かめること（モデルによって、受け付ける指定が違う）
    */
@@ -49,6 +54,12 @@ const ConfigSchema = z.object({
   /** Bedrock を呼ぶリージョン（ECS では実行環境が設定する） */
   AWS_REGION: z.string().default('ap-northeast-1'),
   APP_VERSION: z.string().default('0.1.0'),
+  /**
+   * 'true' のとき、外部サービス（AI・Google Maps・乗換案内・認証）を実物の代わりにモックで動かす（手元の画面確認用）。
+   * 認証も外れるので、手元以外（NODE_ENV=production、または APP_STAGE が local 以外。AWS 上は dev も該当）では
+   * 起動時にエラーにし、受付はこの端末（127.0.0.1）からだけにする
+   */
+  MOCK_EXTERNAL: flag,
   /** 準備のみの機能の Feature Flag（既定はすべて OFF。一覧は features.ts） */
   ...featureFlags,
 });
@@ -65,6 +76,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw invalid(issues);
   }
   const c = parsed.data;
+  if (c.MOCK_EXTERNAL) {
+    if (c.NODE_ENV === 'production' || c.APP_STAGE !== 'local') {
+      throw invalid(
+        'MOCK_EXTERNAL は手元（NODE_ENV が production 以外・APP_STAGE=local）でだけ使えます',
+      );
+    }
+    // 認証を外しているので、この端末の中からだけ受け付ける
+    c.HOST = '127.0.0.1';
+    // 画面向けの設定（GET /api/config）が返せるよう、仮の値を入れる（モックの認証は見ない）
+    c.COGNITO_USER_POOL_ID ||= 'local_mock';
+    c.COGNITO_WEB_CLIENT_ID ||= 'mock';
+  }
   if (c.NODE_ENV === 'production') {
     // 設定漏れのまま動かさない（DB なし・認証がすべて 401・TLS の検証なしを起動時に見つける）
     const missing = [

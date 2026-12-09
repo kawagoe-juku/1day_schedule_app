@@ -1,27 +1,418 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../api/api_client.dart';
+import '../api/api_exception.dart';
+import '../api/generated/api.dart';
+import '../plans/plan_map_data.dart';
+import '../plans/plan_providers.dart';
 import '../routing/app_router.dart';
+import '../theme/app_theme.dart';
 import '../widgets/app_frame.dart';
-import '../widgets/placeholder_body.dart';
+import '../widgets/async_value_view.dart';
+import '../widgets/form_field_frame.dart';
+import '../widgets/load_error_view.dart';
+import '../widgets/plan_map.dart';
+import '../widgets/plan_timeline.dart';
 
-/// 2.2.3 行動計画結果画面。
-class PlanResultScreen extends StatelessWidget {
+/// 2.2.3 行動計画結果画面。地図・タイムラインを出し、自然文での修正と項目の削除ができる。
+class PlanResultScreen extends ConsumerStatefulWidget {
   const PlanResultScreen({super.key, required this.planId});
 
   static const title = '行動計画結果';
+  static const reviseMaxLength = 500;
 
   /// 表示する行動計画の ID
   final String planId;
 
   @override
+  ConsumerState<PlanResultScreen> createState() => _PlanResultScreenState();
+}
+
+class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
+  final _revise = TextEditingController();
+
+  /// 修正・削除の応答で受け取った、最新の計画（無ければ、取得した計画を出す）
+  Plan? _latest;
+
+  /// 送信中（二重送信を防ぐ）
+  bool _busy = false;
+
+  /// 詳細を開いている項目の ID
+  final _expanded = <int>{};
+
+  /// 修正欄の下に出すエラー
+  String? _reviseError;
+
+  /// 対象日を過ぎた計画（修正・削除ができない）のときの、サーバの文
+  String? _expired;
+
+  /// 通信・サーバの失敗（修正欄の下に出し、[_retry] でやり直せる）
+  ApiException? _failure;
+  VoidCallback? _retry;
+
+  PlansClient get _plans => ref.read(apiProvider).plans;
+
+  @override
+  void dispose() {
+    _revise.dispose();
+    super.dispose();
+  }
+
+  void _snack(String message) =>
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+
+  void _submitRevision(Plan plan) {
+    final instruction = _revise.text.trim();
+    if (instruction.isEmpty) {
+      setState(() => _reviseError = '修正内容を入力してください');
+      return;
+    }
+    final items = ref.read(purchaseItemsProvider)[plan.id] ?? const [];
+    _send(
+      plan.id,
+      (token) => _plans.revisePlan(
+        planId: plan.id,
+        body: ReviseRequest(
+          instruction: instruction,
+          purchaseItems: items.isEmpty
+              ? null
+              : [
+                  for (final item in items)
+                    ReviseRequestPurchaseItemsItem(
+                      sourceId: item.sourceId,
+                      items: item.items,
+                    ),
+                ],
+        ),
+        cancelToken: token,
+      ),
+      done: '計画を修正しました',
+      clearInput: true,
+    );
+  }
+
+  Future<void> _confirmDelete(Plan plan, PlanItem item) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        content: Text('「${PlanTimeline.titleOf(item)}」を削除しますか？ 前後の移動を作り直します'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('いいえ'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('はい'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _send(
+      plan.id,
+      (token) => _plans.deletePlanItem(
+        planId: plan.id,
+        itemId: item.id,
+        cancelToken: token,
+      ),
+      done: '項目を削除しました',
+    );
+  }
+
+  /// 修正・削除を送り、応答の計画に差し替える。失敗したら、計画はそのままにしてエラーを出す。
+  Future<void> _send(
+    int planId,
+    Future<Plan> Function(CancelToken token) call, {
+    required String done,
+    bool clearInput = false,
+  }) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _reviseError = null;
+      _failure = null;
+      _retry = () => _send(planId, call, done: done, clearInput: clearInput);
+    });
+    try {
+      final plan = await runPlanRequest(call);
+      if (!mounted) return;
+      rememberPurchaseItems(ref, plan);
+      setState(() {
+        _latest = plan;
+        // 項目の ID は振り直されるので、開いていた詳細は閉じる
+        _expanded.clear();
+        if (clearInput) _revise.clear();
+      });
+      _snack(done);
+    } on Object catch (error) {
+      if (mounted) _onFailure(planId, ApiException.from(error));
+    }
+    if (mounted) setState(() => _busy = false);
+  }
+
+  void _onFailure(int planId, ApiException failure) {
+    final reason = conflictReason(failure);
+    switch (failure.kind) {
+      // ログイン切れは、共通の仕組みがログイン画面へ送る
+      case ApiErrorKind.unauthorized:
+        break;
+      case ApiErrorKind.conflict when reason == 'NOT_DELETABLE':
+        _snack(failure.fieldErrors[reason] ?? failure.message);
+      case ApiErrorKind.conflict when reason == 'PLAN_EXPIRED':
+        setState(
+          () => _expired = failure.fieldErrors[reason] ?? failure.message,
+        );
+      case ApiErrorKind.conflict
+          when reason == 'STATE_MISMATCH' || reason == 'CONCURRENT_UPDATE':
+      case ApiErrorKind.notFound:
+        // ほかの画面・タブで変わった計画。取り直して、いまの内容を出す
+        setState(() => _latest = null);
+        ref.invalidate(planProvider(planId));
+        _snack('計画が更新されていました。最新の内容を表示します');
+      // 入力の誤り・回数の上限・そのほかの 409（自宅が未設定など）は、サーバの文を出す
+      case ApiErrorKind.validation ||
+          ApiErrorKind.rateLimited ||
+          ApiErrorKind.conflict:
+        setState(
+          () => _reviseError =
+              failure.fieldErrors.values.firstOrNull ?? failure.message,
+        );
+      default:
+        setState(() => _failure = failure);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final id = int.tryParse(widget.planId);
+    // 地図のキーは、計画の取得と並べて先に読む（地図を早く出すため）
+    ref.watch(googleMapsKeyProvider);
+    final fetched = id == null ? null : ref.watch(planProvider(id));
+    final notFound =
+        fetched == null ||
+        (fetched.hasError &&
+            !fetched.isLoading &&
+            ApiException.from(fetched.error!).kind == ApiErrorKind.notFound);
     return AppFrame(
-      title: title,
+      title: PlanResultScreen.title,
       onBack: () => context.go(AppRoutes.home),
-      child: const PlaceholderBody(
-        task: '6.2・6.3',
-        links: [ScreenLink('ホームへ', AppRoutes.home)],
+      child: notFound
+          ? _buildUnavailable('計画が見つかりません')
+          : AsyncValueView(
+              value: fetched,
+              onRetry: () => ref.invalidate(planProvider(id!)),
+              builder: (plan) {
+                final latest = _latest;
+                return _buildPlan(latest?.id == plan.id ? latest! : plan);
+              },
+            ),
+    );
+  }
+
+  /// 計画を出せないとき（見つからない・確認の途中・作れなかった）
+  Widget _buildUnavailable(String message, [List<String> details = const []]) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(message),
+        for (final detail in details) Text('・$detail'),
+        const SizedBox(height: 16),
+        FilledButton(
+          onPressed: () => context.go(AppRoutes.home),
+          child: const Text('ホームへ'),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPlan(Plan plan) {
+    if (plan.status == PlanStatus.clarifying) {
+      return _buildUnavailable('この計画は確認の途中です。ホームで入力し直してください');
+    }
+    if (plan.status != PlanStatus.completed) {
+      return _buildUnavailable('計画を作れませんでした', plan.warnings);
+    }
+    final wide = MediaQuery.sizeOf(context).width >= AppSizes.wideBreakpoint;
+    final mapsKey = ref.watch(googleMapsKeyProvider);
+    final map = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (mapsKey.isLoading)
+          SizedBox(height: wide ? 360 : 240)
+        else
+          PlanMap(
+            // 計画が変わったら、表示範囲を合わせ直す
+            key: ValueKey(plan.updatedAt),
+            data: buildPlanMapData(plan),
+            height: wide ? 360 : 240,
+            googleMapsKey: mapsKey.value,
+          ),
+        const SizedBox(height: 8),
+        // 残り時間は準備のみ（値は出さない）
+        const Text(
+          '残り時間: --:--（準備中）',
+          style: TextStyle(color: AppColors.textMuted),
+        ),
+      ],
+    );
+    final departure = plan.departureTime;
+    final back = plan.returnTime;
+    final date = DateTime.tryParse(plan.targetDate);
+    final rest = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          [
+            if (date != null) '${date.month}月${date.day}日',
+            if (departure != null && back != null)
+              '出発 ${hhmm(departure)} → 帰宅 ${hhmm(back)}',
+          ].join('　'),
+          style: const TextStyle(fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 12),
+        if (plan.assumptions.isNotEmpty)
+          _Notes(title: '仮定した内容', lines: plan.assumptions),
+        if (plan.warnings.isNotEmpty)
+          _Notes(title: '注意', lines: plan.warnings, color: AppColors.danger),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'タイムライン',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                PlanTimeline(
+                  items: plan.items,
+                  purchaseItems:
+                      ref.read(purchaseItemsProvider)[plan.id] ?? const [],
+                  expanded: _expanded,
+                  onToggle: (item) => setState(
+                    () => _expanded.remove(item.id) || _expanded.add(item.id),
+                  ),
+                  onDelete: _busy || _expired != null
+                      ? null
+                      : (item) => _confirmDelete(plan, item),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        _buildRevise(plan),
+      ],
+    );
+    return wide
+        ? Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(width: 420, child: map),
+              const SizedBox(width: 24),
+              Expanded(child: rest),
+            ],
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [map, const SizedBox(height: 16), rest],
+          );
+  }
+
+  /// 修正の入力と実行
+  Widget _buildRevise(Plan plan) {
+    final expired = _expired;
+    final failure = _failure;
+    final quota = plan.quota;
+    // 回数が戻る時刻を過ぎていれば、上限に達していない（画面を開いたまま日をまたいだとき）
+    final reachedLimit =
+        quota.used >= quota.limit && DateTime.now().isBefore(quota.resetAt);
+    final enabled = !_busy && expired == null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (expired != null) ...[
+          FieldErrorText(expired),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: () => context.go(AppRoutes.home),
+            child: const Text('ホームへ'),
+          ),
+          const SizedBox(height: 16),
+        ],
+        FormFieldFrame(
+          label: '用事修正入力',
+          errorText: _reviseError,
+          footer: failure == null || _busy
+              ? null
+              : LoadErrorView(
+                  message: failure.message,
+                  onRetry: () => _retry?.call(),
+                ),
+          child: TextField(
+            key: const Key('revise-input'),
+            controller: _revise,
+            enabled: enabled,
+            maxLength: PlanResultScreen.reviseMaxLength,
+            maxLines: 2,
+            decoration: const InputDecoration(hintText: '例：パンは買わなくていい'),
+          ),
+        ),
+        FilledButton(
+          key: const Key('revise-submit'),
+          onPressed: enabled && !reachedLimit
+              ? () => _submitRevision(plan)
+              : null,
+          child: Text(_busy ? '作り直しています…' : '修正実行'),
+        ),
+        const SizedBox(height: 8),
+        // 延期／再計画は準備のみ（押せない状態で出す）
+        const OutlinedButton(onPressed: null, child: Text('延期／再計画（準備中）')),
+        const SizedBox(height: 8),
+        Text(
+          '本日の生成回数 ${quota.used}/${quota.limit}'
+          '${reachedLimit ? '　本日の生成回数の上限に達しました' : ''}',
+          style: const TextStyle(color: AppColors.textMuted, fontSize: 13),
+        ),
+      ],
+    );
+  }
+}
+
+/// 仮定・注意の箇条書き
+class _Notes extends StatelessWidget {
+  const _Notes({
+    required this.title,
+    required this.lines,
+    this.color = AppColors.border,
+  });
+
+  final String title;
+  final List<String> lines;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceMuted,
+        border: Border.all(color: color),
+        borderRadius: BorderRadius.circular(AppSizes.radiusSmall),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+          for (final line in lines) Text('・$line'),
+        ],
       ),
     );
   }

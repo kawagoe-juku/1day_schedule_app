@@ -42,6 +42,9 @@ export interface RouteStep {
   arrivalTime?: string;
   distanceMeters?: number;
   durationMinutes?: number;
+  /** 区間の始点・終点（駅など）。地図の線とピンに使う。電車の経路の区間にだけ付く */
+  fromLocation?: LatLng;
+  toLocation?: LatLng;
 }
 
 /** 1つの移動。時刻表のある移動（電車）だけ、departure・arrival を持つ */

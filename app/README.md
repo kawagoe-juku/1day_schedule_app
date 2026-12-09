@@ -67,6 +67,7 @@ API の接続先は、どの環境でも「画面と同じドメインの `/api`
 | --- | --- |
 | `npm run app:setup` | Flutter（Web）環境のセットアップ（初回のみ） |
 | `npm run app:dev` | Chrome で起動 |
+| `npm run app:dev:mock` | モックの認証で Chrome で起動（サーバは `npm run dev:mock`） |
 | `npm run app:test` | 静的解析とテスト |
 | `npm run app:generate` | API クライアント（`lib/api/generated/`）を `api/openapi.yaml` から作り直す |
 | `npm run app:build` | ビルド（出力先は `app/build/web`。デプロイ時に S3 へ配置される） |
@@ -96,6 +97,12 @@ try {
 | `LoadErrorView` | 上の失敗時の表示だけを使いたいとき |
 | `FormFieldFrame`（`lib/widgets/form_field_frame.dart`） | 入力項目。ラベル・必須の `*`・入力欄のすぐ下の入力エラー。サーバが返した項目別のエラーは `ApiException.fieldErrors` から渡す |
 
-## 採用予定の構成（未導入）
+## 地図（行動計画結果）
 
-- 地図：google_maps_flutter（Web は google_maps_flutter_web）
+- 線とピンは、計画から `buildPlanMapData`（`lib/plans/plan_map_data.dart`）で作る。線は移動手段ごとに色分け（電車＝青、徒歩＝緑、自転車＝橙、車＝赤）。電車は駅を結ぶ直線で、乗換駅と、降りる駅の出口にピンを置く。
+- 表示は `PlanMap`（`lib/widgets/plan_map.dart`）。ブラウザ用の Google Maps のキーがあれば google_maps_flutter（Web は google_maps_flutter_web）、無ければ・読み込めなければ、地図タイルを使わない簡易地図にする（線・ピン・凡例は同じ）。
+- キーは `GET /api/config` の `googleMapsBrowserKey` で受け取る（サーバの環境変数 `GOOGLE_MAPS_BROWSER_KEY`）。手元とテストは、キーなし＝簡易地図で動く（Google への通信なし）。
+
+## 手元での確認（モック）
+
+`npm run dev:mock`（サーバ）と `npm run app:dev:mock`（画面）で、AWS・Google Maps・NAVITIME を呼ばずに動かせる。どのメールアドレス・パスワードでもログインできる。詳しくはルートの README の「モックで動かす」。

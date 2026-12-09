@@ -128,8 +128,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: '/plans/:planId',
-        builder: (context, state) =>
-            PlanResultScreen(planId: state.pathParameters['planId']!),
+        builder: (context, state) {
+          final planId = state.pathParameters['planId']!;
+          // 画面の状態（開いた詳細・修正欄・エラー）を、計画ごとに分ける
+          return PlanResultScreen(key: ValueKey(planId), planId: planId);
+        },
       ),
       GoRoute(
         path: AppRoutes.routines,

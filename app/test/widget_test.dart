@@ -25,7 +25,6 @@ void main() {
     await pumpApp(tester);
 
     const destinations = {
-      '計画生成（行動計画結果へ）': '行動計画結果',
       'ルーティン': 'ルーティン設定',
       'メモ': 'メモ・買い物リスト',
       '設定': 'アカウント・設定',

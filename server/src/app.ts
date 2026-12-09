@@ -104,6 +104,14 @@ export async function buildApp({
     },
   });
 
+  if (config.NODE_ENV === 'development') {
+    // 手元の画面の開発サーバ（flutter run の転送）は、本文の無い DELETE も「本文あり・種類なし」
+    // （Transfer-Encoding: chunked）で送ってくる。415 にならないよう、知らない種類は本文なしとして受け付ける
+    app.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, _body, done) =>
+      done(null, undefined),
+    );
+  }
+
   app.addHook('onSend', async (request, reply) => {
     reply.header('x-request-id', request.id);
   });
@@ -184,6 +192,8 @@ export async function buildApp({
       config.COGNITO_USER_POOL_ID && config.COGNITO_WEB_CLIENT_ID
         ? { userPoolId: config.COGNITO_USER_POOL_ID, webClientId: config.COGNITO_WEB_CLIENT_ID }
         : undefined,
+    // モックのときは、画面に Google の実物の地図を読み込ませない（簡易地図になる）
+    googleMapsBrowserKey: config.MOCK_EXTERNAL ? undefined : config.GOOGLE_MAPS_BROWSER_KEY,
   });
   await app.register(sessionRoutes);
   await app.register(profileRoutes, { users, cognito, googleMaps: external.googleMaps });
