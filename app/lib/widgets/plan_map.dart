@@ -51,6 +51,31 @@ class _PlanMapState extends State<PlanMap> {
       data: data,
       note: _script == null ? '簡易表示（地図キー未設定）' : '簡易表示（地図を読み込めませんでした）',
     );
+    if (_script == null) return _layout(simple);
+    // 読み込みの失敗・キーの認証の失敗（無効なキー・リファラーの不一致など）は、簡易地図にする
+    return ValueListenableBuilder(
+      valueListenable: googleMapsAuthFailed,
+      builder: (context, authFailed, _) => FutureBuilder(
+        future: _script,
+        builder: (context, snapshot) {
+          if (authFailed || snapshot.hasError) return _layout(simple);
+          if (snapshot.connectionState != ConnectionState.done) {
+            return _layout(
+              const Center(
+                child: CircularProgressIndicator(semanticsLabel: '地図を読み込み中'),
+              ),
+            );
+          }
+          return _layout(_GooglePlanMap(data: data), listPins: true);
+        },
+      ),
+    );
+  }
+
+  /// 地図の枠と、その下の凡例。[listPins] なら、ピンの一覧も出す
+  /// （Google の地図は、ピンを押すまでラベルが出ないため。簡易地図は地図の上に出ている）
+  Widget _layout(Widget map, {bool listPins = false}) {
+    final data = widget.data;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -64,21 +89,7 @@ class _PlanMapState extends State<PlanMap> {
               border: Border.all(color: AppColors.border),
               borderRadius: BorderRadius.circular(AppSizes.radiusSmall),
             ),
-            child: _script == null
-                ? simple
-                : FutureBuilder(
-                    future: _script,
-                    builder: (context, snapshot) => switch (snapshot) {
-                      AsyncSnapshot(hasError: true) => simple,
-                      AsyncSnapshot(connectionState: ConnectionState.done) =>
-                        _GooglePlanMap(data: data),
-                      _ => const Center(
-                        child: CircularProgressIndicator(
-                          semanticsLabel: '地図を読み込み中',
-                        ),
-                      ),
-                    },
-                  ),
+            child: map,
           ),
         ),
         const SizedBox(height: 8),
@@ -100,6 +111,15 @@ class _PlanMapState extends State<PlanMap> {
               ),
           ],
         ),
+        if (listPins) ...[
+          const SizedBox(height: 8),
+          const Text('ピン', style: TextStyle(fontWeight: FontWeight.w600)),
+          for (final pin in data.pins)
+            Text(
+              '${pinKindLabel(pin.kind)}：${pin.label}',
+              style: const TextStyle(fontSize: 13),
+            ),
+        ],
       ],
     );
   }
@@ -152,7 +172,10 @@ class _GooglePlanMap extends StatelessWidget {
           gm.Marker(
             markerId: gm.MarkerId('pin-$index'),
             position: _gm(pin.position),
-            infoWindow: gm.InfoWindow(title: pin.label),
+            infoWindow: gm.InfoWindow(
+              title: pin.label,
+              snippet: pinKindLabel(pin.kind),
+            ),
           ),
       },
     );
@@ -214,9 +237,10 @@ class _MapPainter extends CustomPainter {
       (size.width - _padding * 2) / spanX,
       (size.height - _padding * 2) / spanY,
     );
+    // 範囲の中心を、枠の中心に置く（場所が1点だけのときも中央に来る）
     Offset at(LatLng point) => Offset(
-      size.width / 2 + ((point.lng - sw.lng) * shrink - spanX / 2) * scale,
-      size.height / 2 - ((point.lat - sw.lat) - spanY / 2) * scale,
+      size.width / 2 + (point.lng - (sw.lng + ne.lng) / 2) * shrink * scale,
+      size.height / 2 - (point.lat - (sw.lat + ne.lat) / 2) * scale,
     );
 
     for (final segment in data.segments) {

@@ -9,6 +9,15 @@ enum PinKind { home, errand, stopover, transfer, stationExit }
 
 typedef MapPin = ({LatLng position, PinKind kind, String label});
 
+/// ピンの種類の表示名
+String pinKindLabel(PinKind kind) => switch (kind) {
+  PinKind.home => '自宅',
+  PinKind.errand => '用事',
+  PinKind.stopover => '立寄り',
+  PinKind.transfer => '乗換',
+  PinKind.stationExit => '駅出口',
+};
+
 /// 計画を地図に描くためのデータ。Google の地図と簡易地図で、同じものを描く。
 class PlanMapData {
   const PlanMapData({required this.segments, required this.pins});

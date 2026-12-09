@@ -161,22 +161,27 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
       // ログイン切れは、共通の仕組みがログイン画面へ送る
       case ApiErrorKind.unauthorized:
         break;
-      case ApiErrorKind.validation || ApiErrorKind.rateLimited:
-        setState(
-          () => _reviseError =
-              failure.fieldErrors.values.firstOrNull ?? failure.message,
-        );
       case ApiErrorKind.conflict when reason == 'NOT_DELETABLE':
         _snack(failure.fieldErrors[reason] ?? failure.message);
       case ApiErrorKind.conflict when reason == 'PLAN_EXPIRED':
         setState(
           () => _expired = failure.fieldErrors[reason] ?? failure.message,
         );
-      case ApiErrorKind.conflict || ApiErrorKind.notFound:
+      case ApiErrorKind.conflict
+          when reason == 'STATE_MISMATCH' || reason == 'CONCURRENT_UPDATE':
+      case ApiErrorKind.notFound:
         // ほかの画面・タブで変わった計画。取り直して、いまの内容を出す
         setState(() => _latest = null);
         ref.invalidate(planProvider(planId));
         _snack('計画が更新されていました。最新の内容を表示します');
+      // 入力の誤り・回数の上限・そのほかの 409（自宅が未設定など）は、サーバの文を出す
+      case ApiErrorKind.validation ||
+          ApiErrorKind.rateLimited ||
+          ApiErrorKind.conflict:
+        setState(
+          () => _reviseError =
+              failure.fieldErrors.values.firstOrNull ?? failure.message,
+        );
       default:
         setState(() => _failure = failure);
     }

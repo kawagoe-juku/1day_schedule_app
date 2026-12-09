@@ -64,6 +64,11 @@ describe('loadConfig', () => {
     };
     expect(loadConfig(prod).MOCK_EXTERNAL).toBe(false);
     expect(() => loadConfig({ ...prod, MOCK_EXTERNAL: 'true' })).toThrow('MOCK_EXTERNAL');
+    // 環境名が local 以外でも使えない（NODE_ENV の設定漏れがあっても、AWS 上では起動しない）
+    expect(() => loadConfig({ MOCK_EXTERNAL: 'true', APP_STAGE: 'dev' })).toThrow('MOCK_EXTERNAL');
+    // 認証を外しているので、この端末の中からだけ受け付ける
+    expect(loadConfig({ MOCK_EXTERNAL: 'true', HOST: '0.0.0.0' }).HOST).toBe('127.0.0.1');
+    expect(loadConfig({ HOST: '0.0.0.0' }).HOST).toBe('0.0.0.0');
     // 'true' 以外の書き方（1・on など）は、設定ミスとして起動時にエラー
     expect(() => loadConfig({ MOCK_EXTERNAL: '1' })).toThrow('MOCK_EXTERNAL');
   });

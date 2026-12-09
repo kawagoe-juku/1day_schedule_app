@@ -189,4 +189,8 @@ void main() {
     expect(transportColor(TransportMode.walk).toARGB32(), 0xFF34A853);
     expect(TransportMode.values.map(transportLabel), ['徒歩', '自転車', '車', '電車']);
   });
+
+  test('ピンの種類には、表示名がある', () {
+    expect(PinKind.values.map(pinKindLabel), ['自宅', '用事', '立寄り', '乗換', '駅出口']);
+  });
 }

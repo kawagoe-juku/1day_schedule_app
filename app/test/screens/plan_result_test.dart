@@ -407,6 +407,20 @@ void main() {
       expect(find.text(LoadErrorView.retryLabel), findsNothing);
     });
 
+    testWidgets('そのほかの 409（自宅が未設定など）は、修正欄の下にサーバの文を出し、取り直さない', (tester) async {
+      final env = await _pump(
+        tester,
+        handler: (r) => r.method == 'POST'
+            ? conflict('HOME_NOT_SET', '自宅の住所を設定してください')
+            : null,
+      );
+
+      await _revise(tester, '14時に変更');
+      expect(find.text('自宅の住所を設定してください'), findsOneWidget);
+      expect(find.textContaining('計画が更新されていました'), findsNothing);
+      expect(env.planRequests.where((r) => r.method == 'GET'), hasLength(1));
+    });
+
     testWidgets('削除できない項目（409 NOT_DELETABLE）は、サーバの文を知らせる', (tester) async {
       await _pump(
         tester,

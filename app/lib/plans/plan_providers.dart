@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../api/generated/api.dart';
+import '../widgets/maps_script.dart';
 
 /// 計画の API（生成・回答・修正・項目の削除）を待つ時間の上限（要件：15秒）。サーバは13秒で打ち切る。
 const planRequestTimeout = Duration(seconds: 15);
@@ -35,7 +38,10 @@ final googleMapsKeyProvider = FutureProvider<String?>((ref) async {
   try {
     final config = await ref.watch(apiProvider).account.getAppConfig();
     final key = config.googleMapsBrowserKey ?? '';
-    return key.isEmpty ? null : key;
+    if (key.isEmpty) return null;
+    // 地図を早く出すため、キーが取れた時点で読み込みを始める（失敗は、地図を出す側が見る）
+    unawaited(loadGoogleMapsScript(key).catchError((_) {}));
+    return key;
   } on Object {
     return null;
   }

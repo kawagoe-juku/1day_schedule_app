@@ -28,25 +28,22 @@ describe('共通エラー形式', () => {
     });
   });
 
-  it('本文の無い DELETE に知らない Content-Type が付いていても受け付ける（本番は 415 のまま）', async () => {
-    const request = {
-      method: 'DELETE',
-      url: '/api/test-delete',
-      headers: { 'content-type': 'application/octet-stream' },
-    } as const;
-    const app = await start();
-    app.delete('/api/test-delete', { config: { public: true } }, async () => ({ ok: true }));
-    expect((await app.inject(request)).statusCode).toBe(200);
-    await app.close();
-
-    const production = await buildApp({
-      config: { ...config, NODE_ENV: 'production' },
-      logger: false,
-    });
-    production.delete('/api/test-delete', { config: { public: true } }, async () => ({ ok: true }));
-    const res = await production.inject(request);
-    await production.close();
-    expect(res.statusCode).toBe(415);
+  it('本文の無い DELETE に知らない Content-Type が付いていても、手元の起動（development）では受け付ける', async () => {
+    const send = async (env: 'development' | 'test' | 'production') => {
+      const app = await buildApp({ config: { ...config, NODE_ENV: env }, logger: false });
+      app.delete('/api/test-delete', { config: { public: true } }, async () => ({ ok: true }));
+      const res = await app.inject({
+        method: 'DELETE',
+        url: '/api/test-delete',
+        headers: { 'content-type': 'application/octet-stream' },
+      });
+      await app.close();
+      return res.statusCode;
+    };
+    expect(await send('development')).toBe(200);
+    // テストと本番は、同じ挙動（415）のまま
+    expect(await send('test')).toBe(415);
+    expect(await send('production')).toBe(415);
   });
 
   it('AppErrorはステータスとコードをそのまま返す', async () => {

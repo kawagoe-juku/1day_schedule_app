@@ -2,9 +2,13 @@ import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
+import 'package:flutter/foundation.dart';
 import 'package:web/web.dart' as web;
 
 Future<void>? _loading;
+
+/// キーの認証に失敗した（無効なキー・リファラーの不一致・API が未有効）。Google が、読み込みのあとで知らせてくる
+final googleMapsAuthFailed = ValueNotifier<bool>(false);
 
 /// Google Maps JavaScript API を1回だけ読み込み、使えるようになるまで待つ。
 ///
@@ -15,6 +19,10 @@ Future<void> _load(String key) {
   final done = Completer<void>();
   const callback = '__onGoogleMapsLoaded';
   globalContext.setProperty(callback.toJS, (() => done.complete()).toJS);
+  globalContext.setProperty(
+    'gm_authFailure'.toJS,
+    (() => googleMapsAuthFailed.value = true).toJS,
+  );
   final script = web.HTMLScriptElement()
     ..src = Uri.https('maps.googleapis.com', '/maps/api/js', {
       'key': key,
@@ -32,5 +40,12 @@ Future<void> _load(String key) {
     }).toJS,
   );
   web.document.head!.append(script);
-  return done.future;
+  // 応答が返らないときも、待ち続けない
+  return done.future.timeout(
+    const Duration(seconds: 10),
+    onTimeout: () {
+      _loading = null;
+      throw StateError('地図を読み込めませんでした');
+    },
+  );
 }

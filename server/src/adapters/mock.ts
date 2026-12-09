@@ -200,7 +200,7 @@ export const mockVerifier: TokenVerifier = {
 };
 
 export const mockCognito: CognitoUserClient = {
-  async getEmail() {
-    return 'mock@example.com';
+  async getEmail(userId) {
+    return `${userId.replace(/^mock-/, '')}@mock.invalid`;
   },
 };
