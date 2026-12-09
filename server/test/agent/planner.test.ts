@@ -324,13 +324,10 @@ describe('answerPlan（確認への回答）', () => {
 
 describe('整合性チェック', () => {
   it('立寄りだけの入力で、寄れる店が無ければ、完成にしない（生成回数を使わない）', async () => {
-    const { deps } = setup({
-      interpret: intent({ errands: [], stops: [SUPERMARKET] }),
-      decide: (data) => ({
-        ...decide(data),
-        stopovers: [{ stopId: 's1', candidate: 'c99', when: 'after' }],
-      }),
-    });
+    const { deps } = setup(
+      { interpret: intent({ errands: [], stops: [SUPERMARKET] }) },
+      { stores: () => [] },
+    );
     const outcome = await startPlan(deps, context(), INPUT);
     expect(outcome.status).toBe('error');
     expect(outcome.composed).toBeUndefined();
@@ -340,14 +337,40 @@ describe('整合性チェック', () => {
     ]);
   });
 
-  it('候補に無い番号を選んだ立寄り・選ばれなかった立寄りは、外して注意を出す', async () => {
+  it('候補に無い番号を選んだ立寄り・選ばれなかった立寄りは、外さずに最初の候補にする', async () => {
     const { deps } = setup({
       interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }),
       decide: (data) => ({
         ...decide(data),
-        stopovers: [{ stopId: 's2', candidate: 'c99', when: 'after' }],
+        stopovers: [
+          { stopId: 's2', candidate: 'c99', when: 'after' },
+          { stopId: 's3', candidate: 'Costco', when: 'after' },
+        ],
       }),
     });
+    const logs: Record<string, unknown>[] = [];
+    const outcome = await startPlan({ ...deps, log: (data) => logs.push(data) }, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.warnings).toEqual([]);
+    expect(
+      outcome.composed?.items.filter((i) => i.itemType === 'stopover').map((i) => i.sourceId),
+    ).toEqual(expect.arrayContaining(['s2', 's3']));
+    // 調査用の記録には、件数と選ばれた番号だけを出す（番号の形でない値は出さない）
+    expect(logs).toEqual([
+      {
+        stops: [
+          { id: 's2', category: 'supermarket', candidates: 2, chosen: 'c99' },
+          { id: 's3', category: 'drugstore', candidates: 2, chosen: 'invalid' },
+        ],
+      },
+    ]);
+  });
+
+  it('寄れる店が無い立寄りは、外して注意を出す', async () => {
+    const { deps } = setup(
+      { interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }) },
+      { stores: () => [] },
+    );
     const outcome = await startPlan(deps, context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.items.some((i) => i.itemType === 'stopover')).toBe(false);

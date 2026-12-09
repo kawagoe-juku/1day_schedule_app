@@ -170,7 +170,7 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
   const enter = (request: FastifyRequest) => {
     if (!request.user) throw unauthorized();
     limiter.consume(request.user.sub);
-    return { userId: request.user.sub, startedAt: Date.now() };
+    return { userId: request.user.sub, startedAt: Date.now(), log: request.log };
   };
 
   const timeout = () => new ExternalApiError('agent', 'deadline', 'timeout');
@@ -226,6 +226,7 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
           travel: (options) => createTravel({ googleMaps: maps, navitime: opts.navitime }, options),
           now,
           remainingMs: () => startedAt + deadlineMs - Date.now(),
+          log: (data, message) => entry.log.info(data, message),
         },
         ctx,
       );
