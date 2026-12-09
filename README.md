@@ -120,7 +120,7 @@ npm run app:dev:mock   # 画面：--dart-define=MOCK_AUTH=true
 設定画面から連携すると、計画を作るたびに連携先から今日・明日の予定を取り直して、計画に反映する（同意「カレンダー予定の利用」がオンのときだけ）。
 
 - OAuth は認可コード＋PKCE。読み取りだけのスコープ（Google `calendar.events.readonly`、Microsoft `Calendars.Read offline_access`）。戻り先は設定画面（`/settings?integration=connected|denied|error`）に固定。
-- トークンは Secrets Manager（`ai-schedule-app/<stage>/integration/<userId>/<provider>`）に置き、DB には名前だけを置く。解除・退会で消す。トークン・認可コード・state は、ログにも応答にも出さない。
+- トークンは Secrets Manager（`ai-schedule-app/<stage>/integration/<userId>/<provider>/<連携ごとの乱数>`）に置き、DB には名前だけを置く。解除・再連携・退会で消す。トークン・認可コード・state は、サーバのログにも応答にも出さない（ALB のアクセスログに残るものは `docs/setup/calendar-integration.md` の 5 章）。
 - OAuth クライアント（ID とシークレット）は Secrets Manager に手動で登録する（手順：[`docs/setup/calendar-integration.md`](docs/setup/calendar-integration.md)）。サーバは使うときに読むので、**未登録でもサーバは起動し、「連携する」だけが `501`（画面は「現在ご利用いただけません」）になる**。登録後は、再デプロイなしで1分ほどで使える。
 - 設定値（`server/src/config.ts`。AWS では App スタックが入れる）：`PUBLIC_BASE_URL`（リダイレクト URI と戻り先）、`INTEGRATION_SECRET_PREFIX`（未設定なら連携は使えない）、`GOOGLE_OAUTH_SECRET_NAME`・`MS_OAUTH_SECRET_NAME`。手元では設定せず、モックで動かす。
 - 実装：`server/src/routes/integrations.ts`（API）、`server/src/calendar-sync.ts`（取り込み）、`server/src/adapters/calendar-provider.ts`（連携先）、`server/src/adapters/integration-secrets.ts`（Secrets Manager）、`app/lib/widgets/calendar_integration_section.dart`（画面）。

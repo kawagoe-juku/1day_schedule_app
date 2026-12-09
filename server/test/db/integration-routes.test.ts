@@ -127,9 +127,9 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
       db: conn.db,
       secrets: {
         ...secrets,
-        async put(...args) {
+        async create(...args) {
           if (secretState.putError) throw secretState.putError;
-          await secrets.put(...args);
+          await secrets.create(...args);
         },
         async delete(...args) {
           if (secretState.deleteError) throw secretState.deleteError;
@@ -258,8 +258,11 @@ describe('POST /api/integrations/{provider}（連携の開始）', () => {
     const url = new URL(response.json().authorizationUrl as string);
     expect(url.searchParams.get('redirect_uri')).toBe(`${BASE}/api/integrations/google/callback`);
     expect(codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    // state は「中身.署名」。中身は利用者・プロバイダー・乱数・期限（10分後）
-    const [body, signature] = state.split('.');
+    // state は乱数だけ（URL はアクセスログに残るので、利用者の ID を入れない）
+    expect(state).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(response.json().authorizationUrl).not.toContain(U1);
+    // Cookie は「中身.署名」。中身は利用者・プロバイダー・乱数（＝state）・期限（10分後）
+    const [body, signature] = setCookie.split(';')[0]!.split('=')[1]!.split('.');
     expect(signature).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const payload = JSON.parse(Buffer.from(body!, 'base64url').toString()) as {
       u: string;
@@ -267,9 +270,9 @@ describe('POST /api/integrations/{provider}（連携の開始）', () => {
       n: string;
       e: number;
     };
-    expect(payload).toMatchObject({ u: U1, p: 'google', e: NOW.getTime() / 1000 + 600 });
+    expect(payload).toEqual({ u: U1, p: 'google', n: state, e: NOW.getTime() / 1000 + 600 });
     expect(setCookie).toBe(
-      `__Host-oauth_n_google=${payload.n}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`,
+      `__Host-oauth_n_google=${body}.${signature}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`,
     );
     // __Host- の条件（Domain を付けない）。応答はキャッシュさせない
     expect(setCookie).not.toContain('Domain');
@@ -285,7 +288,7 @@ describe('POST /api/integrations/{provider}（連携の開始）', () => {
     expect(first.setCookie).not.toContain('Secure');
     // __Host- は https でしか使えないので、手元では付けない
     expect(first.setCookie).toMatch(
-      /^oauth_n_google=[A-Za-z0-9_-]+; HttpOnly; SameSite=Lax; Path=\/; Max-Age=600$/,
+      /^oauth_n_google=[A-Za-z0-9_.-]+; HttpOnly; SameSite=Lax; Path=\/; Max-Age=600$/,
     );
     const outlook = await t.start('outlook');
     expect(outlook.cookie).toMatch(/^oauth_n_outlook=/);
@@ -336,16 +339,14 @@ describe('GET /api/integrations/{provider}/callback', () => {
       codeChallenge,
     );
 
-    expect(await t.secrets.get(U1, 'google')).toEqual({
+    const row = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
+    expect(row.secretName).toMatch(new RegExp(`^mock/integration/${U1}/google/[0-9a-f-]{36}$`));
+    expect(await t.secrets.get(row.secretName)).toEqual({
       refreshToken: 'REFRESH-TOKEN-VALUE',
       accessToken: 'ACCESS-TOKEN-VALUE',
       expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
     });
-    expect(await t.repos.calendarIntegrations.findByProvider(U1, 'google')).toMatchObject({
-      status: 'connected',
-      secretName: t.secrets.name(U1, 'google'),
-      scope: 'test.scope',
-    });
+    expect(row).toMatchObject({ status: 'connected', scope: 'test.scope' });
     // DB にトークンを置かない
     expect(
       JSON.stringify(await t.repos.calendarIntegrations.findByProvider(U1, 'google')),
@@ -366,21 +367,29 @@ describe('GET /api/integrations/{provider}/callback', () => {
     const t = await setup();
     const { state, cookie } = await t.start();
     const other = await t.start('outlook');
-    const [body, signature] = state.split('.');
+    const [cookieName, cookieValue] = cookie.split('=') as [string, string];
+    const [body, signature] = cookieValue.split('.');
     const forged = Buffer.from(
       JSON.stringify({
         ...(JSON.parse(Buffer.from(body!, 'base64url').toString()) as object),
         u: U2,
       }),
     ).toString('base64url');
+    const ok = { code: 'c', state };
     const cases: [string, Record<string, string>, string | undefined, CalendarProvider?][] = [
-      ['中身を書き換えた state', { code: 'c', state: `${forged}.${signature}` }, cookie],
-      ['署名を変えた state', { code: 'c', state: `${body}.${'A'.repeat(43)}` }, cookie],
-      ['署名の無い state', { code: 'c', state: body! }, cookie],
+      ['中身を書き換えた Cookie', ok, `${cookieName}=${forged}.${signature}`],
+      ['署名を変えた Cookie', ok, `${cookieName}=${body}.${'A'.repeat(43)}`],
+      ['署名の無い Cookie', ok, `${cookieName}=${body}`],
       ['state なし', { code: 'c' }, cookie],
-      ['Cookie なし', { code: 'c', state }, undefined],
-      ['別の開始の Cookie', { code: 'c', state }, other.cookie],
-      ['別のプロバイダーの state', { code: 'c', state }, cookie, 'outlook'],
+      ['別の開始の state', { code: 'c', state: other.state }, cookie],
+      ['Cookie なし', ok, undefined],
+      ['別の開始の Cookie', ok, other.cookie],
+      [
+        '別のプロバイダーへ付け替えた Cookie',
+        ok,
+        `__Host-oauth_n_outlook=${cookieValue}`,
+        'outlook',
+      ],
       ['code なし', { state }, cookie],
       ['拒否以外のエラー', { error: 'server_error', state }, cookie],
       ['Cookie の無い拒否', { error: 'access_denied', state }, undefined],
@@ -454,15 +463,11 @@ describe('GET /api/integrations/{provider}/callback', () => {
     expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
   });
 
-  it('ASCII 以外を含む署名でも 500 にせず、error で戻す', async () => {
+  it('ASCII 以外を含む state・Cookie でも 500 にせず、error で戻す', async () => {
     const t = await setup();
     const { state, cookie } = await t.start();
-    const [body, signature] = state.split('.');
-    // 正しい署名と文字数は同じで、バイト数が違う
-    const response = await t.callback(
-      { code: 'c', state: `${body}.あ${signature!.slice(1)}` },
-      cookie,
-    );
+    // 正しい state と文字数は同じで、バイト数が違う
+    const response = await t.callback({ code: 'c', state: `あ${state.slice(1)}` }, cookie);
     expect(response.statusCode).toBe(302);
     expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
     const nonAsciiCookie = await t.callback({ code: 'c', state }, `${cookie.split('=')[0]}=あ`);
@@ -483,7 +488,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
       outlook.cookie,
     );
     expect(locationOf(mismatched)).toBe(`${BASE}/settings?integration=error`);
-    expect(t.logs()).toContain('cookie_mismatch');
+    expect(t.logs()).toContain('invalid_cookie');
     // 同じ値を、古い名前・Google の名前でない Cookie で送っても通さない
     const value = google.cookie.split('=')[1];
     for (const header of [`oauth_n=${value}`, `oauth_n_google=${value}`]) {
@@ -544,7 +549,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
     responses.push(await t.call('DELETE', '/api/integrations/google'));
     const logs = t.logs();
     expect(logs).toContain('/api/integrations/google/callback');
-    expect(logs).toContain('cookie_mismatch');
+    expect(logs).toContain('state_mismatch');
     expect(logs).not.toMatch(SECRET_VALUES);
     expect(logs).not.toContain(state);
     expect(logs).not.toContain(state.split('.')[1]);
@@ -639,10 +644,16 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
       lastError: 'token_rejected',
     });
     await t.connect();
-    expect(await t.repos.calendarIntegrations.findByProvider(U1, 'google')).toMatchObject({
-      status: 'connected',
-      lastError: null,
-    });
+    const third = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
+    expect(third).toMatchObject({ status: 'connected', lastError: null });
+    // 連携のたびに保存先の名前が変わり、前のものは残さない
+    expect(new Set([first.secretName, second.secretName, third.secretName]).size).toBe(3);
+    expect([...t.secrets.store.keys()]).toEqual([third.secretName]);
+
+    // 前の保存先を消せなくても、再連携は成功する（原因はログに種類だけ）
+    t.secretState.deleteError = new ExternalApiError('secrets-manager', 'deleteSecret', 'timeout');
+    expect(locationOf(await t.connect())).toBe(`${BASE}/settings?integration=connected`);
+    expect(t.logs()).toContain('previous calendar secret not deleted');
   });
 });
 
@@ -787,7 +798,9 @@ describe('計画生成・退会とのつながり', () => {
     expect(await titles()).toEqual(['歯医者', '歯医者']);
 
     // Google のシークレットが無くなった（＝再連携が要る）。Outlook は取れる
-    await t.secrets.delete(U1, 'google');
+    await t.secrets.delete(
+      (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!.secretName,
+    );
     const plan = await options();
     expect(plan.warnings).toEqual([]);
     expect((await t.list()).map((i) => i.status)).toEqual(['error', 'connected']);
@@ -906,6 +919,6 @@ describe('OAuth クライアントが未登録の環境（実物の組み立て�
         },
       },
     );
-    expect(mock!.secrets.name('u', 'google')).toBe('mock/integration/u/google');
+    expect(mock!.secrets.newName('u', 'google')).toContain('mock/integration/u/google/');
   });
 });

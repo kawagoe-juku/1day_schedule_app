@@ -56,8 +56,8 @@ OAuth クライアントを Google・Microsoft に登録し、その値（クラ
 
 ## 3. 登録したあと
 
-- 設定画面の「Google カレンダーと連携」「Outlook カレンダーと連携」から連携できる。連携すると、Secrets Manager に `ai-schedule-app/<stage>/integration/<利用者ID>/<google|outlook>` ができる（解除・退会で消える。値は開かない）。
-- うまくいかないときは、サーバのログ（CloudWatch Logs）の `calendar integration unavailable`・`calendar integration callback failed` を見る。理由の種類だけが出る（例：`oauth_client_not_found`＝未登録・名前違い、`oauth_client_invalid_shape`＝キー名の違い、`oauth_client_AccessDeniedException`＝権限、`cookie_mismatch`＝始めたブラウザと違う、`TokenRejectedError`＝認可コード・リダイレクト URI・verifier が合わない（`invalid_grant`）、`…exchangeCode failed: http 400`＝リダイレクト URI やシークレットの違い）。トークンや認可コードは出ない。
+- 設定画面の「Google カレンダーと連携」「Outlook カレンダーと連携」から連携できる。連携すると、Secrets Manager に `ai-schedule-app/<stage>/integration/<利用者ID>/<google|outlook>/<連携ごとの乱数>` ができる（解除・再連携・退会で消える。値は開かない）。連携のたびに別の名前にするのは、消した直後に同じ名前で作り直せないこと（Secrets Manager の削除はすぐには終わらない）と、前の連携のトークンの更新が遅れて届いても新しい連携の値を上書きしないようにするため。
+- うまくいかないときは、サーバのログ（CloudWatch Logs）の `calendar integration unavailable`・`calendar integration callback failed` を見る。理由の種類だけが出る（例：`oauth_client_not_found`＝未登録・名前違い、`oauth_client_invalid_shape`＝キー名の違い、`oauth_client_AccessDeniedException`＝権限、`invalid_cookie`・`state_mismatch`＝始めたブラウザと違う（開始時の Cookie が無い・合わない）、`TokenRejectedError`＝認可コード・リダイレクト URI・verifier が合わない（`invalid_grant`）、`…exchangeCode failed: http 400`＝リダイレクト URI やシークレットの違い）。トークンや認可コードは出ない。
 - stg・prod を作るときは、同じ形で `ai-schedule-app/<stage>/google-oauth-client`・`ai-schedule-app/<stage>/microsoft-oauth-client` を登録し、リダイレクト URI にその環境の URL を足す。
 
 ## 4. 費用（Secrets Manager。東京）
@@ -65,3 +65,11 @@ OAuth クライアントを Google・Microsoft に登録し、その値（クラ
 - シークレット1つにつき月 $0.40（日割り）、API 1万回につき $0.05。
 - OAuth クライアント2つで月 $0.80。利用者のトークンは、連携1つにつき月 $0.40（解除・退会で消える）。
 - 連携している利用者が増えると比例して増える（1,000 連携で月 約 $400）。本番公開の前に、保管の方式を見直すかを決める。
+
+## 5. アクセスログに残るもの
+
+連携先からの戻り（`GET /api/integrations/<google|outlook>/callback?code=…&state=…`）は、URL のクエリごと ALB のアクセスログ（S3 のログ用バケットの `alb/`、90日で削除、非公開）に残る。CloudFront のアクセスログは有効にしていない。サーバのログ（CloudWatch Logs）は、URL のクエリを落として出す。
+
+- `state`：乱数だけ（利用者の ID などは入れない）。だれの・どの連携先の・いつまでの開始かは、署名つきの Cookie（HttpOnly。アクセスログには残らない）に持つ。10分で無効。
+- `code`（認可コード）：1回しか使えず、短命（Microsoft の文書では約1分）。トークンに換えるには、PKCE の `code_verifier`（サーバの鍵から導く。URL には出ない）とクライアントシークレットが要るので、ログを読めるだけでは使えない。サーバが受け取った時点で交換済みになる。
+- Google の認可エンドポイントは、認可コードを URL のクエリで返す方法しか案内していない（`response_mode` の指定が無い）ため、GET のまま受ける。Microsoft は `response_mode=form_post` に対応するが、別サイトからの POST には `SameSite=Lax` の Cookie が送られず、開始したブラウザとの照合ができなくなるので、同じく GET で受けている。

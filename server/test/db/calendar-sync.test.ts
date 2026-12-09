@@ -3,6 +3,7 @@
  * 取り込みは実際にコミットするので、useTestDb（テストごとの巻き戻し）は使わず、
  * このファイル専用の利用者 ID を使って、終わったら消す。
  */
+import { createHash } from 'node:crypto';
 import { eq, like } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -81,13 +82,18 @@ async function setup(providers: CalendarProvider[] = ['google']) {
   const secrets = memoryIntegrationSecrets();
   const fakes = { google: fakeProvider(), outlook: fakeProvider() };
   const failures: { provider: string; reason: string }[] = [];
+  /** 連携ごとの保存先の名前 */
+  const names = {
+    google: secrets.newName(U1, 'google'),
+    outlook: secrets.newName(U1, 'outlook'),
+  };
   for (const provider of providers) {
     await repos.calendarIntegrations.upsert({
       userId: U1,
       provider,
-      secretName: secrets.name(U1, provider),
+      secretName: names[provider],
     });
-    await secrets.put(U1, provider, {
+    await secrets.create(names[provider], {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS',
       expiresAt: new Date(NOW.getTime() + 30 * 60_000).toISOString(),
@@ -111,7 +117,7 @@ async function setup(providers: CalendarProvider[] = ['google']) {
     }));
   const integration = (provider: CalendarProvider = 'google') =>
     repos.calendarIntegrations.findByProvider(U1, provider);
-  return { repos, secrets, deps, failures, rows, integration, ...fakes };
+  return { repos, secrets, names, deps, failures, rows, integration, ...fakes };
 }
 
 describe('カレンダーの取り込み', () => {
@@ -189,7 +195,7 @@ describe('カレンダーの取り込み', () => {
 
   it('期限が近いアクセストークンは、更新してから取る。シークレットが書き換わる（IT-139）', async () => {
     const t = await setup();
-    await t.secrets.put(U1, 'google', {
+    await t.secrets.update(t.names.google, {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: new Date(NOW.getTime() + 30_000).toISOString(),
@@ -199,7 +205,7 @@ describe('カレンダーの取り込み', () => {
       'refresh REFRESH',
       'list ACCESS-NEW',
     ]);
-    expect(await t.secrets.get(U1, 'google')).toEqual({
+    expect(await t.secrets.get(t.names.google)).toEqual({
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-NEW',
       expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
@@ -208,7 +214,7 @@ describe('カレンダーの取り込み', () => {
 
   it('更新で新しいリフレッシュトークンが返ったら、それに替える（Microsoft）', async () => {
     const t = await setup(['outlook']);
-    await t.secrets.put(U1, 'outlook', {
+    await t.secrets.update(t.names.outlook, {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: new Date(NOW.getTime() - 1000).toISOString(),
@@ -219,12 +225,12 @@ describe('カレンダーの取り込み', () => {
       expiresInSeconds: 3600,
     };
     await syncCalendars(t.deps, U1, DATES);
-    expect((await t.secrets.get(U1, 'outlook'))!.refreshToken).toBe('REFRESH-2');
+    expect((await t.secrets.get(t.names.outlook))!.refreshToken).toBe('REFRESH-2');
   });
 
   it('トークンが拒否されたら status=error にし、予定なしで例外にする。次からは連携先を呼ばない（IT-140）', async () => {
     const t = await setup();
-    await t.secrets.put(U1, 'google', {
+    await t.secrets.update(t.names.google, {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: NOW.toISOString(),
@@ -243,7 +249,7 @@ describe('カレンダーの取り込み', () => {
   it('予定の取得が拒否されたとき・シークレットが無いときも status=error', async () => {
     const t = await setup(['google', 'outlook']);
     t.google.state.listError = new TokenRejectedError();
-    await t.secrets.delete(U1, 'outlook');
+    await t.secrets.delete(t.names.outlook);
     expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 2, failed: 2 });
     expect(await t.integration('google')).toMatchObject({
       status: 'error',
@@ -288,22 +294,102 @@ describe('カレンダーの取り込み', () => {
 
   it('更新を待つ間に解除・退会されたら、シークレットを作り直さない', async () => {
     const t = await setup();
-    await t.secrets.put(U1, 'google', {
+    await t.secrets.update(t.names.google, {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: NOW.toISOString(),
     });
     t.google.client.refresh = async () => {
       // 連携先の応答を待つ間に、解除がシークレットを消す
-      await t.secrets.delete(U1, 'google');
+      await t.secrets.delete(t.names.google);
       return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
     };
     expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
-    expect(await t.secrets.get(U1, 'google')).toBeUndefined();
+    expect(await t.secrets.get(t.names.google)).toBeUndefined();
     expect(t.secrets.store.size).toBe(0);
     // 一時的な失敗として扱い、状態は変えない
     expect(await t.integration()).toMatchObject({ status: 'connected' });
     expect(t.google.calls).toEqual([]);
+  });
+
+  it('更新を待つ間に解除→別のアカウントで再連携されても、新しい連携のトークン・予定・状態に触れない', async () => {
+    const t = await setup();
+    await t.secrets.update(t.names.google, {
+      refreshToken: 'REFRESH',
+      accessToken: 'ACCESS-OLD',
+      expiresAt: NOW.toISOString(),
+    });
+    const renewed = t.secrets.newName(U1, 'google');
+    const NEW_TOKENS = {
+      refreshToken: 'REFRESH-OTHER-ACCOUNT',
+      accessToken: 'ACCESS-OTHER-ACCOUNT',
+      expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
+    };
+    const relink = async () => {
+      await t.secrets.delete(t.names.google);
+      await t.repos.calendarIntegrations.delete(U1, 'google');
+      await t.secrets.create(renewed, NEW_TOKENS);
+      await t.repos.calendarIntegrations.upsert({
+        userId: U1,
+        provider: 'google',
+        secretName: renewed,
+      });
+    };
+    // 1) 更新の応答を待つ間に再連携：古い名前への書き戻しは失敗し、捨てられる
+    t.google.client.refresh = async () => {
+      await relink();
+      return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
+    };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(await t.secrets.get(renewed)).toEqual(NEW_TOKENS);
+    expect([...t.secrets.store.keys()]).toEqual([renewed]);
+
+    // 2) 予定の取得を待つ間に再連携：前のアカウントの予定を、新しい連携に書かない
+    const again = t.secrets.newName(U1, 'google');
+    t.google.client.listEvents = async () => {
+      await t.secrets.delete(renewed);
+      await t.repos.calendarIntegrations.delete(U1, 'google');
+      await t.secrets.create(again, NEW_TOKENS);
+      await t.repos.calendarIntegrations.upsert({
+        userId: U1,
+        provider: 'google',
+        secretName: again,
+      });
+      return [event('old-account', '2026-12-09T10:00', '2026-12-09T11:00')];
+    };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(await t.rows(DATES[0]!)).toEqual([]);
+    expect(await t.integration()).toMatchObject({ status: 'connected', lastSyncedAt: null });
+    expect(t.failures.at(-1)).toEqual({ provider: 'google', reason: 'superseded' });
+
+    // 3) 拒否の応答が遅れて届いても、新しい連携を「切れた」にしない
+    t.google.client.listEvents = async () => {
+      await t.repos.calendarIntegrations.update(U1, 'google', { secretName: renewed });
+      throw new TokenRejectedError();
+    };
+    await syncCalendars(t.deps, U1, DATES);
+    expect(await t.integration()).toMatchObject({ status: 'connected', lastError: null });
+  });
+
+  it('255 文字を超える予定の ID は、SHA-256 のダイジェストに置き換える（切り詰めて衝突させない）', async () => {
+    const t = await setup();
+    const long = (tail: string) => `${'x'.repeat(300)}${tail}`;
+    t.google.state.events = [
+      event(long('a'), '2026-12-09T10:00', '2026-12-09T11:00'),
+      event(long('b'), '2026-12-09T12:00', '2026-12-09T13:00'),
+      event('y'.repeat(255), '2026-12-09T14:00', '2026-12-09T15:00'),
+    ];
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 0 });
+    const ids = (await t.rows(DATES[0]!)).map((r) => r.id);
+    // 先頭 255 文字が同じ2件が、別の行になる。上限ちょうどの ID はそのまま
+    expect(ids).toEqual([
+      `sha256:${createHash('sha256').update(long('a')).digest('hex')}`,
+      `sha256:${createHash('sha256').update(long('b')).digest('hex')}`,
+      'y'.repeat(255),
+    ]);
+    // 取り直しても、同じキーになる（行が増えない）
+    await syncCalendars(t.deps, U1, DATES);
+    expect((await t.rows(DATES[0]!)).map((r) => r.id)).toEqual(ids);
   });
 
   it('片方だけ失敗なら、もう片方の予定を返す', async () => {

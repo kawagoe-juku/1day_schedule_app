@@ -192,7 +192,7 @@ class CalendarClient {
 
   /// OAuthコールバック（プロバイダからのリダイレクト先）
   ///
-  /// ブラウザのリダイレクトで呼ばれるためJWTは不要。`state`（署名つき・10分）と開始時の Cookie で、
+  /// ブラウザのリダイレクトで呼ばれるためJWTは不要。`state`（乱数）と開始時の Cookie（署名つき・10分）で、
   /// 開始したユーザー・ブラウザと照合する。成功・拒否・失敗のどれでも、Webアプリの設定画面
   /// （`/settings`。固定）へ302でリダイレクトする。
   Future<void> integrationCallback({

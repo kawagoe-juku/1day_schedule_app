@@ -1,9 +1,10 @@
 /**
  * カレンダー連携の秘密の値（Secrets Manager）。
- * - 利用者ごとのトークン：`<前半><userId>/<provider>`。DB には名前だけを置く
+ * - 利用者ごとのトークン：`<前半><userId>/<provider>/<連携ごとの乱数>`。DB には名前だけを置く
  * - OAuth クライアント（ID とシークレット）：手動で登録したものを、使うときに読む
  * 値（トークン・クライアントシークレット）は、ログにもエラーにも出さない。
  */
+import { randomUUID } from 'node:crypto';
 import {
   CreateSecretCommand,
   DeleteSecretCommand,
@@ -26,18 +27,20 @@ const StoredTokens = z.object({
 export type StoredTokens = z.infer<typeof StoredTokens>;
 
 export interface IntegrationSecrets {
-  /** シークレットの名前（DB を見ずに決まる。退会では DB を消したあとに使う） */
-  name(userId: string, provider: CalendarProvider): string;
+  /**
+   * 新しい連携の保存先の名前。連携するたびに別の名前にする（`<前半><userId>/<provider>/<乱数>`）。
+   * 前の連携のトークンの更新が遅れて届いても、新しい連携の値を上書きしない。
+   * 消した直後に同じ名前で作り直すこともない（Secrets Manager の削除は、すぐには終わらない）
+   */
+  newName(userId: string, provider: CalendarProvider): string;
   /** 無ければ undefined */
-  get(userId: string, provider: CalendarProvider): Promise<StoredTokens | undefined>;
-  /** 無ければ作る（連携の開始だけが使う） */
-  put(userId: string, provider: CalendarProvider, tokens: StoredTokens): Promise<void>;
+  get(name: string): Promise<StoredTokens | undefined>;
+  /** 新しく作る（連携の開始だけが使う） */
+  create(name: string, tokens: StoredTokens): Promise<void>;
   /** あるものを書き換える。無ければ作らずに失敗する（トークンの更新の書き戻し） */
-  update(userId: string, provider: CalendarProvider, tokens: StoredTokens): Promise<void>;
+  update(name: string, tokens: StoredTokens): Promise<void>;
   /** 無ければ何もしない */
-  delete(userId: string, provider: CalendarProvider): Promise<void>;
-  /** 利用者のトークンをすべて消す（無ければ何もしない） */
-  deleteAll(userId: string): Promise<void>;
+  delete(name: string): Promise<void>;
 }
 
 /** Secrets Manager の呼び出し口（テストでは send を差し替える） */
@@ -103,54 +106,39 @@ export function createIntegrationSecrets(options: {
   client?: SecretsClient;
 }): IntegrationSecrets {
   const client = options.client ?? createClient(options.region);
-  const name = (userId: string, provider: CalendarProvider) =>
-    `${options.prefix}${userId}/${provider}`;
-  const secrets: IntegrationSecrets = {
-    name,
-    async get(userId, provider) {
+  return {
+    newName: (userId, provider) => `${options.prefix}${userId}/${provider}/${randomUUID()}`,
+    async get(name) {
       // 形が違うもの（壊れた値）は、無いのと同じに扱う（再連携で作り直される）
-      return StoredTokens.safeParse(await readSecret(client, name(userId, provider))).data;
+      return StoredTokens.safeParse(await readSecret(client, name)).data;
     },
-    async put(userId, provider, tokens) {
-      const value = { SecretString: JSON.stringify(tokens) };
-      const SecretId = name(userId, provider);
-      try {
-        await call(client, 'putSecretValue', new PutSecretValueCommand({ SecretId, ...value }));
-      } catch (error) {
-        if (!isNotFound(error)) throw error;
-        await call(client, 'createSecret', new CreateSecretCommand({ Name: SecretId, ...value }));
-      }
+    async create(name, tokens) {
+      await call(
+        client,
+        'createSecret',
+        new CreateSecretCommand({ Name: name, SecretString: JSON.stringify(tokens) }),
+      );
     },
-    async update(userId, provider, tokens) {
+    async update(name, tokens) {
       await call(
         client,
         'putSecretValue',
-        new PutSecretValueCommand({
-          SecretId: name(userId, provider),
-          SecretString: JSON.stringify(tokens),
-        }),
+        new PutSecretValueCommand({ SecretId: name, SecretString: JSON.stringify(tokens) }),
       );
     },
-    async delete(userId, provider) {
+    async delete(name) {
       try {
-        // 復旧期間を置くと、その間は同じ名前で作れない（再連携できない）ので、すぐに消す
+        // 復旧期間は置かない（残しても使い道が無く、その間も費用がかかる）
         await call(
           client,
           'deleteSecret',
-          new DeleteSecretCommand({
-            SecretId: name(userId, provider),
-            ForceDeleteWithoutRecovery: true,
-          }),
+          new DeleteSecretCommand({ SecretId: name, ForceDeleteWithoutRecovery: true }),
         );
       } catch (error) {
         if (!isNotFound(error)) throw error;
       }
     },
-    async deleteAll(userId) {
-      await Promise.all(CALENDAR_PROVIDERS.map((provider) => secrets.delete(userId, provider)));
-    },
   };
-  return secrets;
 }
 
 /** メモリに置く代用（モックとテスト用。サーバを止めると消える） */
@@ -158,25 +146,21 @@ export function memoryIntegrationSecrets(prefix = 'mock/integration/'): Integrat
   store: Map<string, StoredTokens>;
 } {
   const store = new Map<string, StoredTokens>();
-  const name = (userId: string, provider: CalendarProvider) => `${prefix}${userId}/${provider}`;
   return {
     store,
-    name,
-    get: async (userId, provider) => store.get(name(userId, provider)),
-    async put(userId, provider, tokens) {
-      store.set(name(userId, provider), tokens);
+    newName: (userId, provider) => `${prefix}${userId}/${provider}/${randomUUID()}`,
+    get: async (name) => store.get(name),
+    async create(name, tokens) {
+      store.set(name, tokens);
     },
-    async update(userId, provider, tokens) {
-      if (!store.has(name(userId, provider))) {
+    async update(name, tokens) {
+      if (!store.has(name)) {
         throw new ExternalApiError('secrets-manager', 'putSecretValue', 'http', 400);
       }
-      store.set(name(userId, provider), tokens);
+      store.set(name, tokens);
     },
-    async delete(userId, provider) {
-      store.delete(name(userId, provider));
-    },
-    async deleteAll(userId) {
-      for (const provider of CALENDAR_PROVIDERS) store.delete(name(userId, provider));
+    async delete(name) {
+      store.delete(name);
     },
   };
 }

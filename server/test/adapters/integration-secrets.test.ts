@@ -55,81 +55,75 @@ const setup = (initial?: Record<string, string>) => {
 };
 
 describe('連携トークンの保管（Secrets Manager）', () => {
-  it('名前は「前半＋利用者 ID＋プロバイダー」（DB を見ずに決まる）', () => {
+  it('名前は「前半＋利用者 ID＋プロバイダー＋連携ごとの乱数」。連携のたびに別の名前になる', () => {
     const { secrets } = setup();
-    expect(secrets.name('user-1', 'google')).toBe(`${PREFIX}user-1/google`);
-    expect(secrets.name('user-1', 'outlook')).toBe(`${PREFIX}user-1/outlook`);
+    const first = secrets.newName('user-1', 'google');
+    expect(first).toMatch(/^ai-schedule-app\/dev\/integration\/user-1\/google\/[0-9a-f-]{36}$/);
+    expect(secrets.newName('user-1', 'google')).not.toBe(first);
+    expect(secrets.newName('user-1', 'outlook')).toContain(`${PREFIX}user-1/outlook/`);
   });
 
-  it('無ければ作り、あれば書き換える。読むと同じ値が返る', async () => {
+  it('create は新しく作り、update は書き換える。読むと同じ値が返る', async () => {
     const { aws, secrets } = setup();
-    expect(await secrets.get('user-1', 'google')).toBeUndefined();
-    await secrets.put('user-1', 'google', TOKENS);
+    const name = secrets.newName('user-1', 'google');
+    expect(await secrets.get(name)).toBeUndefined();
+    await secrets.create(name, TOKENS);
     expect(aws.calls.map((c) => c.command)).toEqual([
       'GetSecretValueCommand',
-      'PutSecretValueCommand',
       'CreateSecretCommand',
     ]);
-    expect(aws.calls[2]!.input.Name).toBe(`${PREFIX}user-1/google`);
-    await secrets.put('user-1', 'google', { ...TOKENS, accessToken: 'ACCESS-2' });
+    expect(aws.calls[1]!.input.Name).toBe(name);
+    await secrets.update(name, { ...TOKENS, accessToken: 'ACCESS-2' });
     expect(aws.calls.at(-1)!.command).toBe('PutSecretValueCommand');
-    expect(await secrets.get('user-1', 'google')).toEqual({ ...TOKENS, accessToken: 'ACCESS-2' });
+    expect(await secrets.get(name)).toEqual({ ...TOKENS, accessToken: 'ACCESS-2' });
   });
 
-  it('update は、あるものだけを書き換える。無ければ作らずに失敗する', async () => {
+  it('update は、無ければ作らずに失敗する（消したあとに遅れて届いた更新を捨てる）', async () => {
     const { aws, secrets } = setup();
-    const error = await secrets.update('user-1', 'google', TOKENS).catch((e: unknown) => e);
+    const name = secrets.newName('user-1', 'google');
+    const error = await secrets.update(name, TOKENS).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ExternalApiError);
     expect(error).toMatchObject({ errorType: 'ResourceNotFoundException' });
     expect(aws.calls.map((c) => c.command)).toEqual(['PutSecretValueCommand']);
     expect(aws.values.size).toBe(0);
-
-    await secrets.put('user-1', 'google', TOKENS);
-    await secrets.update('user-1', 'google', { ...TOKENS, accessToken: 'ACCESS-2' });
-    expect(aws.calls.at(-1)!.command).toBe('PutSecretValueCommand');
-    expect((await secrets.get('user-1', 'google'))!.accessToken).toBe('ACCESS-2');
   });
 
   it('形の違う値・JSON でない値は、無いのと同じに扱う', async () => {
     const { secrets } = setup({
-      [`${PREFIX}user-1/google`]: '{"refreshToken":"R"}',
-      [`${PREFIX}user-1/outlook`]: 'not json',
+      [`${PREFIX}user-1/google/a`]: '{"refreshToken":"R"}',
+      [`${PREFIX}user-1/outlook/b`]: 'not json',
     });
-    expect(await secrets.get('user-1', 'google')).toBeUndefined();
-    expect(await secrets.get('user-1', 'outlook')).toBeUndefined();
+    expect(await secrets.get(`${PREFIX}user-1/google/a`)).toBeUndefined();
+    expect(await secrets.get(`${PREFIX}user-1/outlook/b`)).toBeUndefined();
   });
 
-  it('削除は復旧期間なし（すぐ同じ名前で作れる）。無くても成功する', async () => {
-    const { aws, secrets } = setup({ [`${PREFIX}user-1/google`]: JSON.stringify(TOKENS) });
-    await secrets.delete('user-1', 'google');
+  it('削除は復旧期間なしで、その名前だけを消す。無くても成功する', async () => {
+    const name = `${PREFIX}user-1/google/a`;
+    const other = `${PREFIX}user-1/google/b`;
+    const { aws, secrets } = setup({
+      [name]: JSON.stringify(TOKENS),
+      [other]: JSON.stringify(TOKENS),
+    });
+    await secrets.delete(name);
     expect(aws.calls[0]).toEqual({
       command: 'DeleteSecretCommand',
-      input: { SecretId: `${PREFIX}user-1/google`, ForceDeleteWithoutRecovery: true },
+      input: { SecretId: name, ForceDeleteWithoutRecovery: true },
     });
-    await expect(secrets.delete('user-1', 'google')).resolves.toBeUndefined();
-  });
-
-  it('deleteAll は、その利用者の google・outlook の2つだけを消す（一覧は取らない）', async () => {
-    const { aws, secrets } = setup({
-      [`${PREFIX}user-1/google`]: JSON.stringify(TOKENS),
-      [`${PREFIX}user-2/google`]: JSON.stringify(TOKENS),
-    });
-    await secrets.deleteAll('user-1');
-    expect(aws.calls.map((c) => [c.command, c.input.SecretId]).sort()).toEqual([
-      ['DeleteSecretCommand', `${PREFIX}user-1/google`],
-      ['DeleteSecretCommand', `${PREFIX}user-1/outlook`],
-    ]);
-    expect([...aws.values.keys()]).toEqual([`${PREFIX}user-2/google`]);
+    await expect(secrets.delete(name)).resolves.toBeUndefined();
+    expect([...aws.values.keys()]).toEqual([other]);
+    // 一覧を取る操作は使わない（権限を足さない）
+    expect(aws.calls.every((c) => c.command === 'DeleteSecretCommand')).toBe(true);
   });
 
   it('失敗は ExternalApiError（502）で、文にシークレットの名前（利用者 ID）や値を含まない', async () => {
     const { aws, secrets } = setup();
+    const name = secrets.newName('user-1', 'google');
     aws.fail(awsError('AccessDeniedException'));
     for (const run of [
-      () => secrets.get('user-1', 'google'),
-      () => secrets.put('user-1', 'google', TOKENS),
-      () => secrets.delete('user-1', 'google'),
-      () => secrets.deleteAll('user-1'),
+      () => secrets.get(name),
+      () => secrets.create(name, TOKENS),
+      () => secrets.update(name, TOKENS),
+      () => secrets.delete(name),
     ]) {
       const error = await run().catch((e: unknown) => e);
       expect(error).toBeInstanceOf(ExternalApiError);
@@ -143,21 +137,19 @@ describe('連携トークンの保管（Secrets Manager）', () => {
 });
 
 describe('メモリの代用', () => {
-  it('実物と同じ動き（保存・読み取り・削除・全削除）', async () => {
+  it('実物と同じ動き（作成・読み取り・書き換え・削除。無ければ書き換えない）', async () => {
     const secrets = memoryIntegrationSecrets();
-    await secrets.put('u1', 'google', TOKENS);
-    await secrets.put('u1', 'outlook', TOKENS);
-    await secrets.put('u2', 'google', TOKENS);
-    expect(await secrets.get('u1', 'google')).toEqual(TOKENS);
-    await secrets.update('u1', 'google', { ...TOKENS, accessToken: 'ACCESS-2' });
-    expect((await secrets.get('u1', 'google'))!.accessToken).toBe('ACCESS-2');
-    await secrets.delete('u1', 'google');
-    expect(await secrets.get('u1', 'google')).toBeUndefined();
-    // 無ければ作らない
-    await expect(secrets.update('u1', 'google', TOKENS)).rejects.toBeInstanceOf(ExternalApiError);
-    expect(await secrets.get('u1', 'google')).toBeUndefined();
-    await secrets.deleteAll('u1');
-    expect([...secrets.store.keys()]).toEqual([secrets.name('u2', 'google')]);
+    const first = secrets.newName('u1', 'google');
+    const second = secrets.newName('u1', 'google');
+    expect(first).not.toBe(second);
+    await secrets.create(first, TOKENS);
+    await secrets.create(second, TOKENS);
+    await secrets.update(first, { ...TOKENS, accessToken: 'ACCESS-2' });
+    expect((await secrets.get(first))!.accessToken).toBe('ACCESS-2');
+    await secrets.delete(first);
+    expect(await secrets.get(first)).toBeUndefined();
+    await expect(secrets.update(first, TOKENS)).rejects.toBeInstanceOf(ExternalApiError);
+    expect([...secrets.store.keys()]).toEqual([second]);
   });
 });
 

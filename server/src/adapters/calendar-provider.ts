@@ -35,7 +35,7 @@ export interface CalendarProviderClient {
     redirectUri: string;
   }): Promise<ProviderTokens>;
   refresh(refreshToken: string): Promise<ProviderTokens>;
-  /** from 以上 to 未満に重なる予定（取り消されたものを除く） */
+  /** from 以上 to 未満に重なる予定（取り消されたものを除く）。全ページを取り、途中で失敗したら全体を失敗にする */
   listEvents(accessToken: string, from: Date, to: Date): Promise<ProviderEvent[]>;
   /** 連携先での許可の取り消し（Google だけ） */
   revoke?(token: string): Promise<void>;
@@ -61,6 +61,16 @@ const TokenResponse = z
     expiresInSeconds: t.expires_in,
   }));
 
+/** 1回の取り込みでたどるページ数の上限（1ページ 100 件）。超えたら失敗にする（一部だけで入れ替えない） */
+const MAX_PAGES = 10;
+const GRAPH_ORIGIN = 'https://graph.microsoft.com';
+
+/** 1ページ分の予定と、次のページの手がかり（Google はトークン、Microsoft は URL） */
+interface EventPage {
+  events: ProviderEvent[];
+  next?: string;
+}
+
 /** 終日の予定の日付（YYYY-MM-DD）を、日本時間の 0:00 にする */
 const jstMidnight = (date: string) => new Date(`${date.slice(0, 10)}T00:00:00+09:00`);
 
@@ -78,6 +88,7 @@ const GoogleEvents = z.object({
       }),
     )
     .default([]),
+  nextPageToken: z.string().min(1).optional(),
 });
 
 const GraphTime = z.object({ dateTime: z.string() });
@@ -93,6 +104,7 @@ const GraphEvents = z.object({
       end: GraphTime,
     }),
   ),
+  '@odata.nextLink': z.string().min(1).optional(),
 });
 
 /** 日時として読めない予定は落とす */
@@ -110,7 +122,9 @@ interface ProviderSpec {
   scopeOnRefresh: boolean;
   revokeUrl?: string;
   eventsUrl(from: Date, to: Date): URL;
-  eventsSchema: z.ZodType<ProviderEvent[]>;
+  /** 次のページの URL。連携先のホスト以外を指していたら undefined（トークンを送らない） */
+  nextUrl(first: URL, next: string): URL | undefined;
+  eventsSchema: z.ZodType<EventPage>;
 }
 
 function createProvider(
@@ -176,16 +190,32 @@ function createProvider(
         ...(spec.scopeOnRefresh ? { scope: spec.scope } : {}),
       }),
     async listEvents(accessToken, from, to) {
+      const first = spec.eventsUrl(from, to);
+      const events: ProviderEvent[] = [];
       try {
-        return await requestJson(
-          {
-            service,
-            operation: 'listEvents',
-            url: spec.eventsUrl(from, to),
-            headers: { authorization: `Bearer ${accessToken}` },
-            schema: spec.eventsSchema,
-          },
-          http,
+        let url: URL | undefined = first;
+        for (let page = 0; url && page < MAX_PAGES; page += 1) {
+          const result: EventPage = await requestJson(
+            {
+              service,
+              operation: 'listEvents',
+              url,
+              headers: { authorization: `Bearer ${accessToken}` },
+              schema: spec.eventsSchema,
+            },
+            http,
+          );
+          events.push(...result.events);
+          if (!result.next) return events;
+          url = spec.nextUrl(first, result.next);
+        }
+        // 続きがあるのに取り切れなかった（上限を超えた・次の URL が連携先のものでない）
+        throw new ExternalApiError(
+          service,
+          'listEvents',
+          'invalid_response',
+          undefined,
+          url ? 'too many pages' : 'unexpected next link',
         );
       } catch (error) {
         if (error instanceof ExternalApiError && error.status === 401) {
@@ -240,12 +270,18 @@ export const createGoogleCalendar = (
           singleEvents: 'true',
           orderBy: 'startTime',
           maxResults: '100',
-          fields: 'items(id,status,summary,location,start,end)',
+          fields: 'items(id,status,summary,location,start,end),nextPageToken',
         }).toString();
         return url;
       },
-      eventsSchema: GoogleEvents.transform(({ items }) =>
-        valid(
+      nextUrl(first, next) {
+        const url = new URL(first);
+        url.searchParams.set('pageToken', next);
+        return url;
+      },
+      eventsSchema: GoogleEvents.transform(({ items, nextPageToken }) => ({
+        next: nextPageToken,
+        events: valid(
           items
             .filter((e) => e.status !== 'cancelled')
             .flatMap((e) => {
@@ -266,7 +302,7 @@ export const createGoogleCalendar = (
               ];
             }),
         ),
-      ),
+      })),
     },
     client,
     http,
@@ -295,26 +331,40 @@ export const createOutlookCalendar = (
         }).toString();
         return url;
       },
-      eventsSchema: GraphEvents.transform(({ value }) =>
-        valid(
+      nextUrl(_first, next) {
+        // 応答に書かれた URL をそのまま呼ぶので、Graph のホストであることを確かめる
+        const url = URL.canParse(next) ? new URL(next) : undefined;
+        return url?.origin === GRAPH_ORIGIN ? url : undefined;
+      },
+      eventsSchema: GraphEvents.transform(({ value, '@odata.nextLink': next }) => ({
+        next,
+        events: valid(
           value
             .filter((e) => !e.isCancelled)
             .map((e) => {
-              // 時刻は UTC で、オフセットなし・小数7桁で返る（例：2026-12-09T01:00:00.0000000）。
-              // 終日の予定は 0:00 から翌日 0:00 で返るので、日付だけを使う
+              // 時刻は UTC で、オフセットなし・小数7桁で返る（例：2026-12-09T01:00:00.0000000。
+              // Prefer: outlook.timezone を付けなければ UTC）。
+              // 終日の予定は、UTC のまま日付を切り出すと1日ずれる（日本の 12/9 終日は 12/8 15:00 UTC から）ので、
+              // 日本時間に直してから日付を求める
               const utc = (t: string) => new Date(`${t.slice(0, 19)}Z`);
+              const jstDay = (t: string) => {
+                const ms = utc(t).getTime();
+                return Number.isNaN(ms)
+                  ? ''
+                  : new Date(ms + 9 * 3600_000).toISOString().slice(0, 10);
+              };
               const isAllDay = e.isAllDay ?? false;
               return {
                 id: e.id,
                 title: e.subject ?? '',
                 isAllDay,
-                start: isAllDay ? jstMidnight(e.start.dateTime) : utc(e.start.dateTime),
-                end: isAllDay ? jstMidnight(e.end.dateTime) : utc(e.end.dateTime),
+                start: isAllDay ? jstMidnight(jstDay(e.start.dateTime)) : utc(e.start.dateTime),
+                end: isAllDay ? jstMidnight(jstDay(e.end.dateTime)) : utc(e.end.dateTime),
                 location: e.location?.displayName || undefined,
               };
             }),
         ),
-      ),
+      })),
     },
     client,
     http,

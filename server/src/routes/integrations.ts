@@ -1,6 +1,7 @@
 /**
  * カレンダー連携の API（連携の一覧・開始・コールバック・解除、今日の予定）。
- * OAuth は認可コード＋PKCE。state は署名つきでサーバに保存せず、Cookie で始めたブラウザに結び付ける。
+ * OAuth は認可コード＋PKCE。state は乱数だけ（URL はアクセスログに残るので、利用者の ID などを入れない）。
+ * だれの・どの連携先の・いつまでの開始かは、署名つきの Cookie（HttpOnly）に持ち、サーバには保存しない。
  * トークン・認可コード・state・クライアントシークレットは、ログにも応答にも出さない
  * （コールバックの失敗は理由の種類だけをログに残し、画面へは決まった3つの結果だけを返す）。
  */
@@ -52,13 +53,14 @@ const safeEqual = (a: string, b: string) => {
   return x.length === y.length && timingSafeEqual(x, y);
 };
 
-function signState(key: string, payload: z.infer<typeof StatePayload>): string {
+/** Cookie に入れる「開始の記録」（利用者・連携先・乱数・期限）に署名を付ける */
+function signStart(key: string, payload: z.infer<typeof StatePayload>): string {
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   return `${body}.${hmac(key, body)}`;
 }
 /** 署名を確かめて中身を返す。署名・形が違えば undefined（期限・プロバイダーは呼び出し側で確かめる） */
-function readState(key: string, state: string): z.infer<typeof StatePayload> | undefined {
-  const [body, signature, ...rest] = state.split('.');
+function readStart(key: string, value: string): z.infer<typeof StatePayload> | undefined {
+  const [body, signature, ...rest] = value.split('.');
   if (!body || !signature || rest.length > 0 || !safeEqual(signature, hmac(key, body))) {
     return undefined;
   }
@@ -115,8 +117,9 @@ export async function integrationRoutes(
     // コールバックで連携の行を作れるよう、利用者の行を用意しておく
     await repositories(calendar.db).users.ensure(request.user.sub);
 
+    // state は乱数だけ。利用者との結び付けは Cookie 側に持つ
     const nonce = randomBytes(16).toString('base64url');
-    const state = signState(client.signingKey, {
+    const started = signStart(client.signingKey, {
       u: request.user.sub,
       p: provider,
       n: nonce,
@@ -126,11 +129,11 @@ export async function integrationRoutes(
       .update(codeVerifier(client.signingKey, nonce))
       .digest('base64url');
     void reply
-      .header('set-cookie', cookie(provider, nonce, STATE_TTL_SECONDS))
+      .header('set-cookie', cookie(provider, started, STATE_TTL_SECONDS))
       .header('cache-control', 'no-store');
     return {
       authorizationUrl: client.authorizationUrl({
-        state,
+        state: nonce,
         codeChallenge,
         redirectUri: redirectUri(provider),
       }),
@@ -139,7 +142,7 @@ export async function integrationRoutes(
 
   /**
    * 連携先の同意画面から戻ってくる先（ブラウザの移動なので、認証ヘッダーは無い）。
-   * どの結果でも、設定画面へ 302 で戻す。state の署名・期限・Cookie を確かめるまで、連携先は呼ばない
+   * どの結果でも、設定画面へ 302 で戻す。Cookie の署名・期限と state の一致を確かめるまで、連携先は呼ばない
    */
   app.get(
     '/api/integrations/:provider/callback',
@@ -159,14 +162,14 @@ export async function integrationRoutes(
       const query = CallbackQuery.safeParse(request.query).data;
       const client = await calendar?.provider(provider);
       if (!calendar || !client) return fail('not_configured');
-      const state = query?.state ? readState(client.signingKey, query.state) : undefined;
-      if (!state || state.p !== provider) return fail('invalid_state');
-      if (state.e * 1000 <= now().getTime()) return fail('state_expired');
       // 始めた人のブラウザでだけ完了できる（他人に自分のカレンダーを結び付けさせない）
-      const nonce = new RegExp(`(?:^|;\\s*)${cookieName(provider)}=([A-Za-z0-9_-]+)`).exec(
+      const started = new RegExp(`(?:^|;\\s*)${cookieName(provider)}=([A-Za-z0-9_.-]+)`).exec(
         request.headers.cookie ?? '',
       )?.[1];
-      if (!nonce || !safeEqual(nonce, state.n)) return fail('cookie_mismatch');
+      const state = started ? readStart(client.signingKey, started) : undefined;
+      if (!state || state.p !== provider) return fail('invalid_cookie');
+      if (state.e * 1000 <= now().getTime()) return fail('state_expired');
+      if (!query?.state || !safeEqual(query.state, state.n)) return fail('state_mismatch');
 
       if (query?.error) {
         return query.error === 'access_denied' ? finish('denied') : fail('provider_error');
@@ -183,7 +186,10 @@ export async function integrationRoutes(
         });
         // リフレッシュトークンが無いと、1時間で使えなくなる
         if (!tokens.refreshToken) return fail('no_refresh_token');
-        await calendar.secrets.put(state.u, provider, {
+        // 連携のたびに新しい保存先を作る（前の連携のものは、行を書き換えたあとで消す）
+        const previous = await repos.calendarIntegrations.findByProvider(state.u, provider);
+        const secretName = calendar.secrets.newName(state.u, provider);
+        await calendar.secrets.create(secretName, {
           refreshToken: tokens.refreshToken,
           accessToken: tokens.accessToken,
           expiresAt: new Date(now().getTime() + tokens.expiresInSeconds * 1000).toISOString(),
@@ -192,13 +198,19 @@ export async function integrationRoutes(
           await repos.calendarIntegrations.upsert({
             userId: state.u,
             provider,
-            secretName: calendar.secrets.name(state.u, provider),
+            secretName,
             scope: client.scope,
           });
         } catch (error) {
           // 行を作れなかった（この間に退会したなど）ら、置いたシークレットを残さない
-          await calendar.secrets.delete(state.u, provider).catch(() => {});
+          await calendar.secrets.delete(secretName).catch(() => {});
           throw error;
+        }
+        if (previous) {
+          // 再連携：前の保存先はもう使わない。消せなくても、連携そのものは済んでいる
+          await calendar.secrets.delete(previous.secretName).catch(() => {
+            request.log.warn({ provider }, 'previous calendar secret not deleted');
+          });
         }
       } catch (error) {
         // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
@@ -223,18 +235,19 @@ export async function integrationRoutes(
     const userId = request.user.sub;
     const { provider } = parseInput(ProviderParam, request.params);
     const repos = db && repositories(db);
-    if (repos && (await repos.calendarIntegrations.findByProvider(userId, provider))) {
+    const row = await repos?.calendarIntegrations.findByProvider(userId, provider);
+    if (repos && row) {
       if (calendar) {
         const client = await calendar.provider(provider);
         if (client?.revoke) {
           try {
-            const tokens = await calendar.secrets.get(userId, provider);
+            const tokens = await calendar.secrets.get(row.secretName);
             if (tokens) await client.revoke(tokens.refreshToken);
           } catch {
             request.log.warn({ provider }, 'calendar token revoke failed');
           }
         }
-        await calendar.secrets.delete(userId, provider);
+        await calendar.secrets.delete(row.secretName);
       }
       await repos.calendarIntegrations.delete(userId, provider);
     }

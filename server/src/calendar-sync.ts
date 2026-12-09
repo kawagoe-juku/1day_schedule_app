@@ -3,6 +3,7 @@
  * calendar_event を入れ替える（保存済みの内容に頼らない）。
  * トークンは Secrets Manager から読み、期限が近ければ更新する。ログ・DB にトークンを出さない。
  */
+import { createHash } from 'node:crypto';
 import {
   TokenRejectedError,
   createGoogleCalendar,
@@ -112,6 +113,8 @@ export function createCalendarDeps(
 const REFRESH_MARGIN_MS = 60_000;
 const DAY_MS = 24 * 3600_000;
 const MAX_TEXT = 255;
+/** 取り込みの間に、連携が解除・やり直しされた（結果は捨てた） */
+const SUPERSEDED = 'superseded';
 const jstMidnight = (date: string) => new Date(`${date}T00:00:00+09:00`).getTime();
 
 /** 1つの連携を取り込む。失敗の理由を返す（成功なら undefined） */
@@ -127,22 +130,29 @@ async function syncOne(
    * 再連携が要る状態にする（次回からは、再連携まで連携先を呼ばない）。
    * 取り込み済みの予定も消す（切れた連携の古い予定を、計画や API に出さない）
    */
-  const reject = async (reason: string) => {
-    await deps.db.transaction(async (tx) => {
+  const reject = (reason: string) =>
+    deps.db.transaction(async (tx) => {
       const repos = repositories(tx);
+      if (!(await isCurrent(repos))) return SUPERSEDED;
       await repos.calendarIntegrations.update(userId, provider, {
         status: 'error',
         lastError: reason,
       });
       await repos.calendarEvents.deleteByIntegration(integration.id);
+      return reason;
     });
-    return reason;
-  };
+  /**
+   * この取り込みの間に、連携が解除・やり直しされていないか（保存先の名前は、連携のたびに変わる）。
+   * 変わっていたら、古い連携の結果（予定・状態）を新しい連携に書かない
+   */
+  const isCurrent = async (repos: ReturnType<typeof repositories>) =>
+    (await repos.calendarIntegrations.findByProvider(userId, provider))?.secretName ===
+    integration.secretName;
 
   if (integration.status === 'error') return 'needs_reconnect';
   const client = await deps.provider(provider);
   if (!client) return 'not_configured';
-  let tokens = await deps.secrets.get(userId, provider);
+  let tokens = await deps.secrets.get(integration.secretName);
   if (!tokens) return reject('secret_missing');
   try {
     if (Date.parse(tokens.expiresAt) - now < REFRESH_MARGIN_MS) {
@@ -153,8 +163,9 @@ async function syncOne(
         accessToken: fresh.accessToken,
         expiresAt: new Date(now + fresh.expiresInSeconds * 1000).toISOString(),
       };
-      // 無ければ作らない（更新の間に解除・退会されていたら、消したシークレットを作り直さない）
-      await deps.secrets.update(userId, provider, tokens);
+      // 自分の連携の保存先にだけ書く。無ければ作らない（更新の間に解除・再連携・退会されていたら、
+      // 古い名前は消えているので失敗し、この結果は捨てられる。新しい連携の値は上書きしない）
+      await deps.secrets.update(integration.secretName, tokens);
     }
     const events = await client.listEvents(
       tokens.accessToken,
@@ -172,7 +183,11 @@ async function syncOne(
         const end = Math.max(e.end.getTime(), start);
         // 長さの無い予定（開始＝終了）は、開始の日に入れる
         if (start >= dayEnd || (start < dayStart && end <= dayStart)) continue;
-        const externalEventId = e.id.slice(0, MAX_TEXT);
+        // 長すぎる ID は切らずに、固定長のダイジェストにする（切ると、別の予定が同じキーになりうる）
+        const externalEventId =
+          e.id.length > MAX_TEXT
+            ? `sha256:${createHash('sha256').update(e.id).digest('hex')}`
+            : e.id;
         rows.set(`${date} ${externalEventId}`, {
           userId,
           calendarIntegrationId: integration.id,
@@ -186,8 +201,9 @@ async function syncOne(
         });
       }
     }
-    await deps.db.transaction(async (tx) => {
+    return await deps.db.transaction(async (tx) => {
       const repos = repositories(tx);
+      if (!(await isCurrent(repos))) return SUPERSEDED;
       // 連携先から消えた予定を残さないよう、その日の分を入れ替える
       for (const date of dates) {
         await repos.calendarEvents.deleteByIntegrationAndDate(integration.id, date);
@@ -197,8 +213,8 @@ async function syncOne(
         lastSyncedAt: new Date(now),
         lastError: null,
       });
+      return undefined;
     });
-    return undefined;
   } catch (error) {
     if (error instanceof TokenRejectedError) return reject('token_rejected');
     // 一時的な失敗（タイムアウト・5xx など）では状態を変えない（次回また試す）。

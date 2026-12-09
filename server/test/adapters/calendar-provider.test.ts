@@ -276,6 +276,117 @@ describe('予定の取得', () => {
     });
   });
 
+  it('Microsoft：終日が UTC に直されて返っても（日本の 12/10 終日＝12/9 15:00Z から）、日本時間の日付にする', async () => {
+    const { api, outlook } = setup();
+    api.on('GET', MS_EVENTS, () =>
+      json({
+        value: [
+          {
+            id: 'm4',
+            subject: '休暇',
+            isAllDay: true,
+            start: { dateTime: '2026-12-09T15:00:00.0000000', timeZone: 'UTC' },
+            end: { dateTime: '2026-12-10T15:00:00.0000000', timeZone: 'UTC' },
+          },
+        ],
+      }),
+    );
+    expect(await outlook.listEvents('ACCESS', FROM, TO)).toMatchObject([
+      {
+        id: 'm4',
+        isAllDay: true,
+        start: new Date('2026-12-10T00:00:00+09:00'),
+        end: new Date('2026-12-11T00:00:00+09:00'),
+      },
+    ]);
+    // 時刻を変える指定（Prefer）には頼らない
+    expect(api.calls[0]!.headers.get('prefer')).toBeNull();
+  });
+
+  const googleItem = (id: string) => ({
+    id,
+    start: { dateTime: '2026-12-09T10:00:00+09:00' },
+    end: { dateTime: '2026-12-09T11:00:00+09:00' },
+  });
+  const graphItem = (id: string) => ({
+    id,
+    start: { dateTime: '2026-12-09T01:00:00.0000000', timeZone: 'UTC' },
+    end: { dateTime: '2026-12-09T02:00:00.0000000', timeZone: 'UTC' },
+  });
+
+  it('Google：nextPageToken をたどって全ページを取る', async () => {
+    const { api, google } = setup();
+    api.on(
+      'GET',
+      GOOGLE_EVENTS,
+      () => json({ items: [googleItem('p1')], nextPageToken: 'PAGE-2' }),
+      () => json({ items: [googleItem('p2')], nextPageToken: 'PAGE-3' }),
+      () => json({ items: [googleItem('p3')] }),
+    );
+    expect((await google.listEvents('ACCESS', FROM, TO)).map((e) => e.id)).toEqual([
+      'p1',
+      'p2',
+      'p3',
+    ]);
+    expect(api.calls.map((c) => c.url.searchParams.get('pageToken'))).toEqual([
+      null,
+      'PAGE-2',
+      'PAGE-3',
+    ]);
+    // 2ページ目以降も、同じ条件・同じ絞り込み
+    expect(api.calls[2]!.url.searchParams.get('timeMin')).toBe('2026-12-08T15:00:00.000Z');
+    expect(api.calls[0]!.url.searchParams.get('fields')).toContain('nextPageToken');
+  });
+
+  it('Microsoft：@odata.nextLink をたどって全ページを取る', async () => {
+    const { api, outlook } = setup();
+    api.on(
+      'GET',
+      MS_EVENTS,
+      () => json({ value: [graphItem('p1')], '@odata.nextLink': `${MS_EVENTS}?%24skip=100` }),
+      () => json({ value: [graphItem('p2')] }),
+    );
+    expect((await outlook.listEvents('ACCESS', FROM, TO)).map((e) => e.id)).toEqual(['p1', 'p2']);
+    expect(api.calls[1]!.url.toString()).toBe(`${MS_EVENTS}?%24skip=100`);
+    expect(api.calls[1]!.headers.get('authorization')).toBe('Bearer ACCESS');
+  });
+
+  it('Microsoft：次のページが Graph 以外のホストを指していたら、呼ばずに失敗する（トークンを送らない）', async () => {
+    for (const next of [
+      'https://evil.example.com/v1.0/me/calendarView?$skip=100',
+      'https://graph.microsoft.com.evil.example.com/v1.0/me/calendarView',
+      'http://graph.microsoft.com/v1.0/me/calendarView',
+      'not a url',
+    ]) {
+      const { api, outlook } = setup();
+      api.on('GET', MS_EVENTS, () => json({ value: [graphItem('p1')], '@odata.nextLink': next }));
+      const error = await outlook.listEvents('ACCESS', FROM, TO).catch((e: unknown) => e);
+      expect(error, next).toBeInstanceOf(ExternalApiError);
+      expect((error as ExternalApiError).kind).toBe('invalid_response');
+      expect(api.calls).toHaveLength(1);
+    }
+  });
+
+  it('途中のページで失敗したら全体が失敗（取れた分だけを返さない）。10ページを超えても失敗', async () => {
+    const { api, google } = setup();
+    api.on(
+      'GET',
+      GOOGLE_EVENTS,
+      () => json({ items: [googleItem('p1')], nextPageToken: 'PAGE-2' }),
+      () => status(503),
+    );
+    await expect(google.listEvents('ACCESS', FROM, TO)).rejects.toBeInstanceOf(ExternalApiError);
+
+    const endless = setup();
+    endless.api.on('GET', GOOGLE_EVENTS, () =>
+      json({ items: [googleItem('p')], nextPageToken: 'MORE' }),
+    );
+    const error = await endless.google.listEvents('ACCESS', FROM, TO).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ExternalApiError);
+    expect((error as ExternalApiError).kind).toBe('invalid_response');
+    expect(endless.api.calls).toHaveLength(10);
+  });
+
   it('401 は TokenRejectedError、5xx は ExternalApiError', async () => {
     const { api, google, outlook } = setup();
     api.on('GET', GOOGLE_EVENTS, () => status(401));
