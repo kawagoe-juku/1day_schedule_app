@@ -195,6 +195,9 @@ class _FrequentStationsFieldState extends ConsumerState<FrequentStationsField> {
           if (widget.withLabels)
             for (final station in stations)
               Padding(
+                // 行を消しても、ほかの駅のラベルの入力が入れ替わらないよう、駅ごとに見分ける
+                // （同じ名前で駅コードの違う駅がある）
+                key: ValueKey(station.stationCode ?? station.stationName),
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Row(
                   children: [
@@ -202,8 +205,9 @@ class _FrequentStationsFieldState extends ConsumerState<FrequentStationsField> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: TextFormField(
-                        // 行を消しても、ほかの駅の入力が入れ替わらないよう、駅ごとに見分ける
-                        key: Key('station-label-${station.stationName}'),
+                        key: Key(
+                          'station-label-${station.stationCode ?? station.stationName}',
+                        ),
                         initialValue: station.label,
                         maxLength: FrequentStationsField.labelMaxLength,
                         decoration: const InputDecoration(

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:ai_schedule_app/api/generated/api.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:ai_schedule_app/widgets/suggestion_field.dart';
@@ -154,7 +156,7 @@ void main() {
 
     await _choose(tester, 'profile-station', '新宿', '新宿');
     expect(find.textContaining('2/20件'), findsOneWidget);
-    await enter(tester, 'station-label-新宿', ' 勤務先 ');
+    await enter(tester, 'station-label-00004254', ' 勤務先 ');
     await tester.pump();
     await tester.tap(find.byTooltip('東京を削除'));
     await tester.pumpAndSettle();
@@ -163,6 +165,55 @@ void main() {
     expect(bodyOf(_saved(env).single)['frequentStations'], [
       _station('00004254', '新宿', '勤務先'),
     ]);
+  });
+
+  testWidgets('同じ名前で駅コードの違う駅の先頭を消しても、残った駅のラベルは変わらない', (tester) async {
+    final env = await _pump(
+      tester,
+      prepare: (env) => env.frequentStations = [
+        _station('code-a', '大久保', '自宅'),
+        _station('code-b', '大久保', '勤務先'),
+      ],
+    );
+
+    await tester.tap(find.byTooltip('大久保を削除').first);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(TextFormField, '勤務先'), findsOneWidget);
+    expect(find.widgetWithText(TextFormField, '自宅'), findsNothing);
+
+    await _tap(tester, 'profile-save');
+    expect(bodyOf(_saved(env).single)['frequentStations'], [
+      _station('code-b', '大久保', '勤務先'),
+    ]);
+  });
+
+  testWidgets('保存中は、入力を変えられない。失敗したら、また変えられる', (tester) async {
+    final env = await _pump(tester);
+    bool locked() => tester
+        .widget<AbsorbPointer>(find.byKey(const Key('profile-fields')))
+        .absorbing;
+    expect(locked(), isFalse);
+
+    final reply = Completer<ResponseBody>();
+    env.failures['/api/profile'] = (_) => reply.future;
+    final save = find.byKey(const Key('profile-save'));
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.tap(save);
+    await tester.pump(const Duration(seconds: 1));
+    expect(_saved(env), hasLength(1));
+    expect(locked(), isTrue);
+    // 押しても、駅は消えない
+    await tester.tap(find.byTooltip('東京を削除'), warnIfMissed: false);
+    await tester.pump();
+    expect(find.textContaining('1/20件'), findsOneWidget);
+
+    reply.complete(errorResponse(500, 'INTERNAL_ERROR', 'テスト用の失敗'));
+    await tester.pumpAndSettle();
+    expect(locked(), isFalse);
+    await tester.tap(find.byTooltip('東京を削除'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('0/20件'), findsOneWidget);
   });
 
   testWidgets('駅は20件まで。21件目は追加できない旨を出す（IT-151）', (tester) async {

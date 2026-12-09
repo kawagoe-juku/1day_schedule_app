@@ -178,68 +178,83 @@ class _ProfileFormState extends ConsumerState<_ProfileForm> {
             ],
           ),
         ),
-        HomeAddressField(
-          fieldKey: const Key('profile-home-address'),
-          controller: _homeAddress,
-          errorText: _homeError,
-          hint: '変更するときは、住所を入力し、表示された候補から選んでください。',
-          onTyped: () => setState(() {
-            _homePlaceId = null;
-            _homeError = null;
-          }),
-          onSelected: (placeId) => setState(() {
-            _homePlaceId = placeId;
-            _homeError = null;
-          }),
-        ),
-        FrequentStationsField(
-          fieldKey: const Key('profile-station'),
-          stations: _stations,
-          withLabels: true,
-          errorText: _stationError,
-          hint:
-              '駅名を入力し、候補から選ぶと登録されます（${_stations.length}/$maxFrequentStations件）。',
-          onTyped: () {
-            if (_stationError != null) setState(() => _stationError = null);
-          },
-          onChanged: (stations) => setState(() {
-            _stations = stations;
-            _stationError = null;
-          }),
-        ),
-        FormFieldFrame(
-          label: '徒歩速度',
-          child: DropdownButtonFormField<WalkingSpeed>(
-            key: const Key('profile-walking-speed'),
-            initialValue: _walkingSpeed,
-            items: [
-              for (final speed in WalkingSpeed.values)
-                DropdownMenuItem(
-                  value: speed,
-                  child: Text(walkingSpeedLabel(speed)),
+        // 送信中は入力できないようにする（送信に入らない変更が、保存後の画面遷移で消えるのを防ぐ）
+        AbsorbPointer(
+          key: const Key('profile-fields'),
+          absorbing: _submitting,
+          child: ExcludeFocus(
+            excluding: _submitting,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                HomeAddressField(
+                  fieldKey: const Key('profile-home-address'),
+                  controller: _homeAddress,
+                  errorText: _homeError,
+                  hint: '変更するときは、住所を入力し、表示された候補から選んでください。',
+                  onTyped: () => setState(() {
+                    _homePlaceId = null;
+                    _homeError = null;
+                  }),
+                  onSelected: (placeId) => setState(() {
+                    _homePlaceId = placeId;
+                    _homeError = null;
+                  }),
                 ),
-            ],
-            onChanged: (speed) {
-              if (speed != null) setState(() => _walkingSpeed = speed);
-            },
-          ),
-        ),
-        FormFieldFrame(
-          label: '準備時間（分）',
-          errorText: _preparationTimeError,
-          footer: const FieldHint(
-            '外出の準備にかかる時間の目安です（$preparationTimeMin〜$preparationTimeMax分）。',
-          ),
-          child: TextField(
-            key: const Key('profile-preparation-time'),
-            controller: _preparationTime,
-            keyboardType: TextInputType.number,
-            inputFormatters: [LengthLimitingTextInputFormatter(4)],
-            onChanged: (_) {
-              if (_preparationTimeError != null) {
-                setState(() => _preparationTimeError = null);
-              }
-            },
+                FrequentStationsField(
+                  fieldKey: const Key('profile-station'),
+                  stations: _stations,
+                  withLabels: true,
+                  errorText: _stationError,
+                  hint:
+                      '駅名を入力し、候補から選ぶと登録されます（${_stations.length}/$maxFrequentStations件）。',
+                  onTyped: () {
+                    if (_stationError != null) {
+                      setState(() => _stationError = null);
+                    }
+                  },
+                  onChanged: (stations) => setState(() {
+                    _stations = stations;
+                    _stationError = null;
+                  }),
+                ),
+                FormFieldFrame(
+                  label: '徒歩速度',
+                  child: DropdownButtonFormField<WalkingSpeed>(
+                    key: const Key('profile-walking-speed'),
+                    initialValue: _walkingSpeed,
+                    items: [
+                      for (final speed in WalkingSpeed.values)
+                        DropdownMenuItem(
+                          value: speed,
+                          child: Text(walkingSpeedLabel(speed)),
+                        ),
+                    ],
+                    onChanged: (speed) {
+                      if (speed != null) setState(() => _walkingSpeed = speed);
+                    },
+                  ),
+                ),
+                FormFieldFrame(
+                  label: '準備時間（分）',
+                  errorText: _preparationTimeError,
+                  footer: const FieldHint(
+                    '外出の準備にかかる時間の目安です（$preparationTimeMin〜$preparationTimeMax分）。',
+                  ),
+                  child: TextField(
+                    key: const Key('profile-preparation-time'),
+                    controller: _preparationTime,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: [LengthLimitingTextInputFormatter(4)],
+                    onChanged: (_) {
+                      if (_preparationTimeError != null) {
+                        setState(() => _preparationTimeError = null);
+                      }
+                    },
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
         if (_submitError case final message?)
