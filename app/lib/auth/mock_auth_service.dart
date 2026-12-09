@@ -82,5 +82,8 @@ class MockAuthService implements AuthService {
   Future<void> requestEmailChange({required String email}) async {}
 
   @override
+  Future<void> resendEmailChangeCode() async {}
+
+  @override
   Future<void> confirmEmailChange({required String code}) async {}
 }

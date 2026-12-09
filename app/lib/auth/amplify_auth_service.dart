@@ -150,6 +150,13 @@ class AmplifyAuthService implements AuthService {
   });
 
   @override
+  Future<void> resendEmailChangeCode() => _guard(() async {
+    await Amplify.Auth.sendUserAttributeVerificationCode(
+      userAttributeKey: AuthUserAttributeKey.email,
+    );
+  });
+
+  @override
   Future<void> confirmEmailChange({required String code}) => _guard(() async {
     await Amplify.Auth.confirmUserAttribute(
       userAttributeKey: AuthUserAttributeKey.email,
