@@ -102,6 +102,11 @@ export interface PlaceSearch {
   maxResults?: number;
   /** true なら、今営業している場所だけ */
   openNow?: boolean;
+  /**
+   * この種類の場所だけに絞る（Places API (New) の Table A の種類名。例：drugstore）。
+   * 言葉だけでは、店ではない地点（番地だけの住所など）が返ることがある
+   */
+  includedType?: string;
   /** basic なら、営業時間を取得しない（料金の区分が下がる）。既定は営業時間つき */
   fields?: 'basic' | 'hours';
 }
@@ -337,7 +342,15 @@ export function createGoogleMapsClient(options: GoogleMapsClientOptions): Google
       }
     },
 
-    async searchPlaces({ query, near, radiusMeters = 1000, maxResults = 10, openNow, fields }) {
+    async searchPlaces({
+      query,
+      near,
+      radiusMeters = 1000,
+      maxResults = 10,
+      openNow,
+      includedType,
+      fields,
+    }) {
       const res = await requestJson(
         {
           service: SERVICE,
@@ -356,6 +369,7 @@ export function createGoogleMapsClient(options: GoogleMapsClientOptions): Google
             regionCode: 'jp',
             maxResultCount: Math.min(Math.max(maxResults, 1), 20),
             ...(openNow ? { openNow: true } : {}),
+            ...(includedType ? { includedType, strictTypeFiltering: true } : {}),
             ...(near
               ? {
                   locationBias: {

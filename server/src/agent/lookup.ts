@@ -22,7 +22,7 @@ import {
   type Travel,
 } from './compose.js';
 import { pointProgramOf } from './point-chains.js';
-import { STORE_LABEL, type StoreCategory } from './prompts.js';
+import { STORE_LABEL, STORE_TYPE, type StoreCategory } from './prompts.js';
 
 export type Spot = Omit<Store, 'openingPeriods' | 'pointProgramCode'>;
 
@@ -118,12 +118,15 @@ export async function findStores(
       const label = stop.category === 'other' ? undefined : STORE_LABEL[stop.category];
       const query = [stop.chain, label].filter(Boolean).join(' ');
       if (!query) return [];
+      // チェーン名があっても種類で絞る（同じ名前の別の業種・店ではない地点を除く）
+      const includedType = STORE_TYPE[stop.category];
       const stat = { returned: 0, far: 0, noHours: 0, closed: 0, chain: !!stop.chain };
       stats[stop.id] = stat;
       const results = await Promise.allSettled(
         anchors.map((anchor) =>
           maps.searchPlaces({
             query,
+            includedType,
             near: anchor.location,
             radiusMeters: STORE_RADIUS_METERS,
             maxResults: 10,
@@ -153,7 +156,8 @@ export async function findStores(
           });
           if (hoursUnknown) stat.noHours += 1;
           else if (when.length === 0) stat.closed += 1;
-          if (when.length === 0) return [];
+          // 種類で絞れない検索では、営業時間の分からない地点は使わない（店かどうかを確かめられない）
+          if (when.length === 0 || (hoursUnknown && !includedType)) return [];
           const store: Store = {
             placeId: place.placeId,
             name: place.name,
