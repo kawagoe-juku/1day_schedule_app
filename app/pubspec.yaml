@@ -32,3 +32,14 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+  # 日本語フォント（Noto Sans JP のサブセット）。作り方は assets/fonts/README.md
+  assets:
+    - assets/fonts/OFL.txt
+  fonts:
+    - family: NotoSansJP
+      fonts:
+        - asset: assets/fonts/NotoSansJP-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/NotoSansJP-SemiBold.ttf
+          weight: 600

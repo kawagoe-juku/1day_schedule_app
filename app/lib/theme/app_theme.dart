@@ -71,6 +71,8 @@ ThemeData buildAppTheme() {
   );
 
   return ThemeData(
+    // 同梱の日本語フォント（最初の表示で文字が「□」にならないようにする）
+    fontFamily: 'NotoSansJP',
     colorScheme: colorScheme,
     scaffoldBackgroundColor: AppColors.background,
     dividerColor: AppColors.border,
