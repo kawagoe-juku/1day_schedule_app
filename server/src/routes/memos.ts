@@ -83,24 +83,28 @@ export async function memoRoutes(app: FastifyInstance, opts: RecordRouteOptions)
     const { memoId } = parseInput(MemoId, request.params);
     const body = parseInput(MemoUpdate, request.body);
     const { memos } = repos();
-    const current = await memos.findById(request.user.sub, memoId);
-    if (!current || current.createdAt <= since()) throw notFound();
+    // 読み取りから更新までに同じメモが変わっていたら、読み直して確かめ直す（古い行数でチェックを保存しない）
+    for (;;) {
+      const current = await memos.findById(request.user.sub, memoId);
+      if (!current || current.createdAt <= since()) throw notFound();
 
-    // 行の番号は、本文を \n で分けた添字（0始まり。空行も数える）
-    const lineCount = (body.memoText ?? current.memoText).split('\n').length;
-    if (body.checkedLines?.some((line) => line >= lineCount)) {
-      throw validationError([{ field: 'checkedLines', message: '本文に無い行は指定できません' }]);
+      // 行の番号は、本文を \n で分けた添字（0始まり。空行も数える）
+      const lineCount = (body.memoText ?? current.memoText).split('\n').length;
+      if (body.checkedLines?.some((line) => line >= lineCount)) {
+        throw validationError([{ field: 'checkedLines', message: '本文に無い行は指定できません' }]);
+      }
+      // 本文だけを変えたときは、行数を超えるチェックを落とす
+      const checkedLines = (body.checkedLines ?? current.checkedLines)
+        .filter((line) => line < lineCount)
+        .sort((a, b) => a - b);
+      const updated = await memos.update(
+        request.user.sub,
+        memoId,
+        { memoText: body.memoText, checkedLines },
+        current,
+      );
+      if (updated) return toMemo(updated);
     }
-    // 本文だけを変えたときは、行数を超えるチェックを落とす
-    const checkedLines = (body.checkedLines ?? current.checkedLines)
-      .filter((line) => line < lineCount)
-      .sort((a, b) => a - b);
-    const updated = await memos.update(request.user.sub, memoId, {
-      memoText: body.memoText,
-      checkedLines,
-    });
-    if (!updated) throw notFound();
-    return toMemo(updated);
   });
 
   app.delete('/api/memos/:memoId', async (request, reply) => {

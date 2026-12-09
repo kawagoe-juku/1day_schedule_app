@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, lt } from 'drizzle-orm';
+import { and, desc, eq, gt, lt, sql } from 'drizzle-orm';
 import type { DbExecutor } from '../client.js';
 import { memo } from '../schema.js';
 
@@ -34,11 +34,24 @@ export const memoRepository = (db: DbExecutor) => ({
       .orderBy(desc(memo.createdAt), desc(memo.id));
   },
 
-  async update(userId: string, id: number, values: MemoUpdate): Promise<Memo | undefined> {
+  /** read を渡すと、読み取った時点から本文・チェックが変わっていないときだけ更新する */
+  async update(
+    userId: string,
+    id: number,
+    values: MemoUpdate,
+    read?: Pick<Memo, 'memoText' | 'checkedLines'>,
+  ): Promise<Memo | undefined> {
     const rows = await db
       .update(memo)
       .set(values)
-      .where(and(eq(memo.id, id), eq(memo.userId, userId)))
+      .where(
+        and(
+          eq(memo.id, id),
+          eq(memo.userId, userId),
+          read && eq(memo.memoText, read.memoText),
+          read && sql`${memo.checkedLines} = ${JSON.stringify(read.checkedLines)}::jsonb`,
+        ),
+      )
       .returning();
     return rows[0];
   },

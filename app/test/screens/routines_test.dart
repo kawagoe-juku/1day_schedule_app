@@ -254,7 +254,7 @@ void main() {
     expect(find.text('今日はスキップ'), findsNothing);
   });
 
-  testWidgets('スキップを続けて2回押しても、1回だけ送る', (tester) async {
+  testWidgets('スキップの保存中は、そのルーティンを編集できず、続けて押しても1回だけ送る', (tester) async {
     final env = await _pump(tester, routines: [_routine(1, '通院')]);
 
     final reply = Completer<ResponseBody>();
@@ -265,10 +265,14 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(env.requestsTo('$_path/1/skip', method: 'PUT'), hasLength(1));
     expect(tester.widget<OutlinedButton>(skip).onPressed, isNull);
+    OutlinedButton edit() =>
+        tester.widget<OutlinedButton>(find.byKey(const Key('routine-edit-1')));
+    expect(edit().onPressed, isNull);
 
     reply.complete(errorResponse(500, 'INTERNAL_ERROR', 'テスト用の失敗'));
     await tester.pumpAndSettle();
     expect(tester.widget<OutlinedButton>(skip).onPressed, isNotNull);
+    expect(edit().onPressed, isNotNull);
   });
 
   testWidgets('取得に失敗したら、エラーと再試行を出す（IT-121）', (tester) async {

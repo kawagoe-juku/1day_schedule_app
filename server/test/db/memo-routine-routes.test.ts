@@ -42,6 +42,17 @@ describe('メモ・ルーティンの API（実際の DB に保存する）', ()
     (await send('GET', url, undefined, headers)).json().items as Record<string, unknown>[];
 
   describe('メモ', () => {
+    it('同じメモへの更新が重なっても、本文に無い行のチェックは保存しない', async () => {
+      const { id } = (await send('POST', '/api/memos', { memoText: '卵\nパン\n牛乳' })).json();
+      // 両方が3行の本文を読んでから、本文を1行にする更新が先に保存される
+      const [shorten, check] = await Promise.all([
+        send('PUT', `/api/memos/${id}`, { memoText: '卵' }),
+        send('PUT', `/api/memos/${id}`, { checkedLines: [2] }),
+      ]);
+      expect([shorten.statusCode, check.statusCode]).toEqual([200, 400]);
+      expect((await list('/api/memos'))[0]).toMatchObject({ memoText: '卵', checkedLines: [] });
+    });
+
     it('作成・一覧・本文の更新・チェック・削除ができる', async () => {
       const created = await send('POST', '/api/memos', { memoText: '卵\r\nパン\n牛乳' });
       expect(created.statusCode).toBe(201);

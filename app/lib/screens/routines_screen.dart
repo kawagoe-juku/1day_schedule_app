@@ -177,10 +177,16 @@ class _RoutinesScreenState extends ConsumerState<RoutinesScreen> {
                     OutlinedButton(
                       key: Key('routine-edit-${routine.id}'),
                       style: small,
-                      onPressed: () => setState(() {
-                        _editing = routine;
-                        _formOpen = true;
-                      }),
+                      // スキップの保存中に開くと、遅れて届いた応答が編集後の内容を古い内容で上書きする
+                      onPressed: _busy.contains(routine.id)
+                          ? null
+                          : () {
+                              if (_busy.contains(routine.id)) return;
+                              setState(() {
+                                _editing = routine;
+                                _formOpen = true;
+                              });
+                            },
                       child: const Text('編集'),
                     ),
                     OutlinedButton(

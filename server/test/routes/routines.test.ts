@@ -53,6 +53,8 @@ describe('ルーティンの API（入力の確かめ）', () => {
       { routineName: '' },
       { routineName: '   ' },
       { routineName: 'あ'.repeat(256) },
+      { routineName: '😀'.repeat(256) },
+      { routineName: '通院', locationName: '😀'.repeat(256) },
       { routineName: '通院\n' + '\u0000' },
       { routineName: '通院', locationName: 'あ'.repeat(256) },
       { routineName: '通院', memo: 'x' },
@@ -62,6 +64,8 @@ describe('ルーティンの API（入力の確かめ）', () => {
     // 正しい入力は確かめを通り、DB が無いので 500 になる
     for (const body of [
       { routineName: 'あ'.repeat(255) },
+      // 文字数は符号位置で数える（絵文字1つが1文字）
+      { routineName: '😀'.repeat(255), locationName: '😀'.repeat(255) },
       { routineName: '通院', locationName: '', startTime: '00:00', endTime: '23:59' },
     ]) {
       expect((await send('POST', '/api/routines', body)).statusCode).toBe(500);

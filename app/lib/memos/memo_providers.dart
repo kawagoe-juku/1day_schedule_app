@@ -7,19 +7,22 @@ const memoTextMaxLength = 255;
 
 /// 本文を編集したあとの、チェック済みの行番号。
 ///
-/// チェックは行番号で持つので、行の追加・削除でずれる。チェック済みだった行と同じ文の行を、
-/// 新しい本文で上から順に探して引き継ぐ（見つからないものは外す）。
+/// チェックは行番号で持つので、行の追加・削除でずれる。同じ文の行どうしを、チェックの無い行も含めて
+/// 上から出てきた順に対応させ、チェック済みだった行の相手に引き継ぐ（相手が無いものは外す）。
 List<int> carryChecks(Memo before, String newText) {
-  final oldLines = before.memoText.split('\n');
   final newLines = newText.split('\n');
-  final carried = <int>{};
-  for (final line in before.checkedLines.toList()..sort()) {
-    if (line >= oldLines.length) continue;
-    for (var i = 0; i < newLines.length; i++) {
-      if (newLines[i] == oldLines[line] && carried.add(i)) break;
-    }
+  final taken = <int>{};
+  final carried = <int>[];
+  for (final (line, text) in before.memoText.split('\n').indexed) {
+    final match = [
+      for (final (i, other) in newLines.indexed)
+        if (other == text && !taken.contains(i)) i,
+    ].firstOrNull;
+    if (match == null) continue;
+    taken.add(match);
+    if (before.checkedLines.contains(line)) carried.add(match);
   }
-  return carried.toList()..sort();
+  return carried..sort();
 }
 
 /// メモの一覧（新しい順）。取り直すときは `ref.invalidate(memosProvider)`。

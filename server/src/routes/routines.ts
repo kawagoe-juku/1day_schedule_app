@@ -15,11 +15,16 @@ const timeOfDay = () =>
   z.string().refine((value) => HH_MM.test(value), {
     message: 'HH:mm（24時間制）で入力してください',
   });
+/** 名称・場所。文字数は、DB（varchar(255)）と同じく符号位置で数える（絵文字1つが1文字） */
+const name = () =>
+  text()
+    .trim()
+    .refine((value) => [...value].length <= 255, { message: '255文字以内で入力してください' });
 /** API 仕様（openapi.yaml）の RoutineInput。時刻は、両方あるか両方無いか。開始は終了より前 */
 const RoutineInput = z
   .strictObject({
-    routineName: text().trim().min(1).max(255),
-    locationName: text().trim().max(255).optional(),
+    routineName: name().min(1),
+    locationName: name().optional(),
     startTime: timeOfDay().optional(),
     endTime: timeOfDay().optional(),
   })

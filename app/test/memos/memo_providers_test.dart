@@ -27,9 +27,16 @@ void main() {
       expect(carryChecks(memo, 'パン'), isEmpty);
     });
 
-    test('同じ文の行が複数あるときは、上から順に対応させる', () {
-      expect(carryChecks(_memo('卵\n卵\n卵', [0, 2]), '卵\n卵\n卵'), [0, 1]);
+    test('同じ文の行が複数あるときは、チェックの無い行も含めて上から順に対応させる', () {
+      final memo = _memo('卵\n卵\n卵', [0, 2]);
+      // 本文を変えなければ、チェックは動かない
+      expect(carryChecks(memo, '卵\n卵\n卵'), [0, 2]);
+      expect(carryChecks(memo, 'パン\n卵\n卵\n卵'), [1, 3]);
+      expect(carryChecks(memo, '卵\n卵\nパン\n卵\n卵'), [0, 3]);
+      // 行を減らすと、上から残った行に対応する（3つ目は相手が無いので外れる）
+      expect(carryChecks(memo, '卵\n卵'), [0]);
       expect(carryChecks(_memo('卵\n卵', [0, 1]), '卵'), [0]);
+      expect(carryChecks(_memo('卵\nパン\n卵', [2]), '卵\n卵\nパン'), [1]);
     });
 
     test('本文に無い行番号のチェックは無視する', () {
