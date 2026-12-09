@@ -540,13 +540,16 @@ async function advance(
     });
 
     // 選択の検証：候補に無い番号は使わない。AI が選ばなかった立寄りは、最初の候補（置く場所ごとの最寄り）にする
+    const logged = (candidate?: string) =>
+      candidate === undefined ? null : /^c\d+$/.test(candidate) ? candidate : 'invalid';
     deps.log?.(
       {
         stops: stops.map((stop) => ({
           id: stop.id,
           category: stop.category,
           candidates: found.candidates.filter((c) => c.stopId === stop.id).length,
-          chosen: decisions.stopovers.find((s) => s.stopId === stop.id)?.candidate ?? null,
+          // AI が番号の代わりに店名などを書いても、ログには出さない
+          chosen: logged(decisions.stopovers.find((s) => s.stopId === stop.id)?.candidate),
         })),
       },
       'stopover selection',

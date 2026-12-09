@@ -342,7 +342,10 @@ describe('整合性チェック', () => {
       interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }),
       decide: (data) => ({
         ...decide(data),
-        stopovers: [{ stopId: 's2', candidate: 'c99', when: 'after' }],
+        stopovers: [
+          { stopId: 's2', candidate: 'c99', when: 'after' },
+          { stopId: 's3', candidate: 'Costco', when: 'after' },
+        ],
       }),
     });
     const logs: Record<string, unknown>[] = [];
@@ -352,12 +355,12 @@ describe('整合性チェック', () => {
     expect(
       outcome.composed?.items.filter((i) => i.itemType === 'stopover').map((i) => i.sourceId),
     ).toEqual(expect.arrayContaining(['s2', 's3']));
-    // 調査用の記録には、件数と選ばれた番号だけを出す
+    // 調査用の記録には、件数と選ばれた番号だけを出す（番号の形でない値は出さない）
     expect(logs).toEqual([
       {
         stops: [
           { id: 's2', category: 'supermarket', candidates: 2, chosen: 'c99' },
-          { id: 's3', category: 'drugstore', candidates: 2, chosen: null },
+          { id: 's3', category: 'drugstore', candidates: 2, chosen: 'invalid' },
         ],
       },
     ]);
