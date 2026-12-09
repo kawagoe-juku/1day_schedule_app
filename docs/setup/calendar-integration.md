@@ -56,15 +56,22 @@ OAuth クライアントを Google・Microsoft に登録し、その値（クラ
 
 ## 3. 登録したあと
 
-- 設定画面の「Google カレンダーと連携」「Outlook カレンダーと連携」から連携できる。連携すると、Secrets Manager に `ai-schedule-app/<stage>/integration/<利用者ID>/<google|outlook>/<連携ごとの乱数>` ができる（解除・再連携・退会で消える。値は開かない）。連携のたびに別の名前にするのは、消した直後に同じ名前で作り直せないこと（Secrets Manager の削除はすぐには終わらない）と、前の連携のトークンの更新が遅れて届いても新しい連携の値を上書きしないようにするため。
-- うまくいかないときは、サーバのログ（CloudWatch Logs）の `calendar integration unavailable`・`calendar integration callback failed` を見る。理由の種類だけが出る（例：`oauth_client_not_found`＝未登録・名前違い、`oauth_client_invalid_shape`＝キー名の違い、`oauth_client_AccessDeniedException`＝権限、`invalid_cookie`・`state_mismatch`＝始めたブラウザと違う（開始時の Cookie が無い・合わない）、`TokenRejectedError`＝認可コード・リダイレクト URI・verifier が合わない（`invalid_grant`）、`…exchangeCode failed: http 400`＝リダイレクト URI やシークレットの違い）。トークンや認可コードは出ない。
+- 設定画面の「Google カレンダーと連携」「Outlook カレンダーと連携」から連携できる。連携すると、設定の「カレンダー予定の利用に同意」もオンになる。
+- トークンは、KMS の鍵（`alias/ai-schedule-app/<stage>/integration-token`。App スタックが作るので、手作業は無い）で暗号化して DB（`calendar_integration.token_ciphertext`）に置く。Secrets Manager には、利用者ごとのシークレットはできない。解除・退会で行ごと消え、再連携では上書きされる。
+- 解除・退会のときは、Google 側の許可も取り消す（Google アカウントの「第三者によるアクセス」から消える）。Microsoft には取り消しの API が無いので、アプリ側のトークンを消すだけ（利用者が Microsoft アカウントの「アプリとサービス」から外せる）。取り消しに失敗しても、解除・退会は完了する。
+- うまくいかないときは、サーバのログ（CloudWatch Logs）の `calendar integration unavailable`・`calendar integration callback failed` を見る。理由の種類だけが出る（例：`oauth_client_not_found`＝未登録・名前違い、`oauth_client_invalid_shape`＝キー名の違い、`oauth_client_AccessDeniedException`＝権限、`invalid_cookie`・`state_mismatch`＝始めたブラウザと違う（開始時の Cookie が無い・合わない）、`TokenRejectedError`＝認可コード・リダイレクト URI・verifier が合わない（`invalid_grant`）、`…exchangeCode failed: http 400`＝リダイレクト URI やシークレットの違い、`kms.generateDataKey failed: …`・`kms.decrypt failed: …`＝鍵を使えない（権限・鍵の無効化・一時的な失敗）、`token_unreadable`＝保存済みのトークンを復号できない（再連携で直る））。トークンや認可コードは出ない。
 - stg・prod を作るときは、同じ形で `ai-schedule-app/<stage>/google-oauth-client`・`ai-schedule-app/<stage>/microsoft-oauth-client` を登録し、リダイレクト URI にその環境の URL を足す。
 
-## 4. 費用（Secrets Manager。東京）
+## 4. 費用（東京）
 
-- シークレット1つにつき月 $0.40（日割り）、API 1万回につき $0.05。
-- OAuth クライアント2つで月 $0.80。利用者のトークンは、連携1つにつき月 $0.40（解除・退会で消える）。
-- 連携している利用者が増えると比例して増える（1,000 連携で月 約 $400）。本番公開の前に、保管の方式を見直すかを決める。
+| 項目 | 月額 |
+| --- | --- |
+| KMS の鍵（環境ごとに1つ） | $1.00 |
+| KMS の呼び出し（計画1回で `Decrypt` 1〜2回、トークンの更新時に `GenerateDataKey` 1回） | 月 2万回まで無料。超えた分は 1万回 $0.03 |
+| Secrets Manager：OAuth クライアント2つ（登録した時点から） | $0.80 |
+
+- 利用者ごとのトークンは DB に置くので、連携が何件に増えても費用は変わらない。
+- 鍵の自動ローテーションは無効（有効にすると、1年ごとに＋$1、最大 $3/月。切り替えは `infra/README.md`）。
 
 ## 5. アクセスログに残るもの
 

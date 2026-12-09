@@ -19,7 +19,8 @@
 | D8 | 選択肢の値 | 日本語（'遅い' 等）ではなく、API と同じ英字コード（`slow`/`normal`/`fast` 等）で保存し、CHECK 制約を付ける | API 仕様の決定（2026-10-15）に合わせ、変換処理をなくす | 承認（2026-11-10） |
 | D9 | ルーティンの単発スキップ（U5） | `is_skipped` を廃止し、`skipped_date date`（スキップした日。日本時間）を追加。`skippedToday` は「`skipped_date` = 今日」で判定 | `is_skipped` では翌日に自動で解除できない | 承認（2026-11-10） |
 | D10 | 生成回数の保存先（U6） | 新しいテーブル `generation_quota`（利用者×日付ごとの回数）を追加（2.11） | 13秒打ち切り（502）は数えないなど、計画の件数とは一致しない。計画を物理削除しても回数が戻らないよう、計画とは別に持つ | 承認（2026-11-10） |
-| D11 | カレンダー連携のトークン | `access_token_secret_arn`・`refresh_token_secret_arn`・`token_expires_at`・`external_account_id` を廃止し、`secret_name` 1列に集約 | エンティティ定義の回答（2026-08-31）で決定済み | 承認（2026-11-10） |
+| D11 | カレンダー連携のトークン | `access_token_secret_arn`・`refresh_token_secret_arn`・`token_expires_at`・`external_account_id` を廃止し、`secret_name` 1列に集約 | エンティティ定義の回答（2026-08-31）で決定済み | 承認（2026-11-10）。D12 で変更 |
+| D12 | カレンダー連携のトークンの保存先 | トークン本体を Secrets Manager ではなく、**DB に暗号化して保存**する（AES-256-GCM のエンベロープ暗号。鍵は環境ごとの KMS の鍵）。`secret_name` を廃止し、`token_ciphertext text` を追加。元の設計資料（`docs/Alli/` のエンティティ定義・DB 定義書）の「OAuth トークン本体は Secrets Manager」は、この行で読み替える | Secrets Manager は連携1つにつき月 $0.40 かかり、連携の数に比例する。KMS の鍵は月 $1 で固定 | 前田さんの決定（2026-12-09） |
 
 ## 2. 追加・変更するカラム
 
@@ -103,7 +104,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 変更 | provider | varchar(10) | NO | - | CHECK: google / outlook |
 | **追加** | status | varchar(20) | NO | `'connected'` | status。CHECK: connected / error（未連携は行なし＝not_connected） |
-| **追加** | secret_name | varchar(255) | NO | - | Secrets Manager の名前（例：`integration/{user_id}/google`）。API には出さない |
+| **追加** | token_ciphertext | text | NO | - | 暗号化したトークン（D12）。API・ログには出さない |
 | **追加** | scope | varchar(255) | YES | NULL | 許可されたスコープ |
 | **追加** | connected_at | timestamptz | NO | now() | connectedAt |
 | **追加** | last_synced_at | timestamptz | YES | NULL | lastSyncedAt |

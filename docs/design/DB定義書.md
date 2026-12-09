@@ -158,7 +158,7 @@ AI とのやり取りの要約と判定結果（プロンプト全文は保存�
 
 ### 2.8 calendar_integration（カレンダー連携）
 
-Google Calendar／Outlook との連携設定。トークン本体は Secrets Manager に置く（D11）。未連携は行なし、解除時は行を削除する。
+Google Calendar／Outlook との連携設定。トークン本体は、KMS の鍵で暗号化してこの表に置く（D11・D12）。未連携は行なし、解除時は行を削除する。
 
 | カラム名 | 論理名 | データ型 | NULL | デフォルト | 説明 |
 | --- | --- | --- | --- | --- | --- |
@@ -166,7 +166,7 @@ Google Calendar／Outlook との連携設定。トークン本体は Secrets Man
 | user_id | 利用者ID | varchar(64) | NO | - | FOREIGN KEY → user.id |
 | provider | プロバイダー | varchar(10) | NO | - | CHECK: google / outlook |
 | status | 連携状態 | varchar(20) | NO | `'connected'` | CHECK: connected / error |
-| secret_name | シークレット名 | varchar(255) | NO | - | Secrets Manager の名前（例：`integration/{user_id}/google`）。API には出さない |
+| token_ciphertext | 暗号化したトークン | text | NO | - | `v1.<暗号化されたデータキー>.<IV>.<暗号文>.<タグ>`（AES-256-GCM。データキーは KMS）。中身はアクセストークン・リフレッシュトークン・期限。API・ログには出さない |
 | scope | 許可されたスコープ | varchar(255) | YES | NULL | |
 | connected_at | 連携日時 | timestamptz | NO | now() | API の connectedAt |
 | last_synced_at | 最終同期日時 | timestamptz | YES | NULL | API の lastSyncedAt |
