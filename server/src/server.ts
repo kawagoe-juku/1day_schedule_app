@@ -5,6 +5,7 @@ import { mockCognito, mockVerifier } from './adapters/mock.js';
 import { createAi } from './agent/ai.js';
 import { createMockAi } from './agent/mock-ai.js';
 import { buildApp, toLoggableError } from './app.js';
+import { createCalendarDeps } from './calendar-sync.js';
 import { loadConfig } from './config.js';
 import { createDb } from './db/client.js';
 import { migrateOnStart } from './db/migration-client.js';
@@ -43,6 +44,11 @@ const app = await buildApp({
     navitime: agentClients.navitime,
   },
   records: { db: db?.db },
+  integrations: createCalendarDeps(config, db?.db, {
+    http: { timeoutMs: 2000, retries: 0, metrics },
+    // 理由は種類だけ（トークン・予定の中身は入らない）
+    onFailure: (failure) => app.log.warn(failure, 'calendar integration unavailable'),
+  }),
   users: db ? userRepository(db.db) : undefined,
   external: createExternalClients(config),
   verifier: config.MOCK_EXTERNAL ? mockVerifier : undefined,
@@ -56,7 +62,9 @@ const app = await buildApp({
       : undefined,
 });
 if (config.MOCK_EXTERNAL) {
-  app.log.warn('MOCK_EXTERNAL=true：外部サービス（AI・地図・乗換・認証）をモックで動かしています');
+  app.log.warn(
+    'MOCK_EXTERNAL=true：外部サービス（AI・地図・乗換・認証・カレンダー）をモックで動かしています',
+  );
 }
 
 let shuttingDown = false;

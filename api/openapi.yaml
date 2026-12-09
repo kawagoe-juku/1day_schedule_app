@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AIスケジュール外出支援サービス API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     Webアプリ（Flutter Web）向けのREST API。単一のサーバで `/api/*`（APIサービス）と
     `/agent/*`（AI連携基盤）を提供する。
@@ -621,7 +621,9 @@ paths:
       tags: [calendar]
       operationId: listCalendarEvents
       summary: 当日のカレンダー予定（キャッシュ）を取得する
-      description: カレンダー予定の利用同意がOFFの場合は空配列を返す。
+      description: |
+        カレンダー予定の利用同意がOFFの場合は空配列を返す。
+        返すのは、最後に計画を作ったときに取り込んだ内容（ここでは連携先へ取りにいかない）。
       responses:
         '200':
           description: 当日の予定
@@ -655,6 +657,8 @@ paths:
       description: |
         返却した `authorizationUrl` にブラウザを遷移させる。同意後はプロバイダから
         `GET /api/integrations/{provider}/callback` にリダイレクトされる。
+        応答の Cookie（HttpOnly・10分）で、開始したブラウザとコールバックを結び付ける。
+        連携が使えない環境（OAuth クライアントが未登録など）では `501 FEATURE_DISABLED` を返す。
       responses:
         '200':
           description: 認可URL
@@ -666,11 +670,15 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '501':
+          $ref: '#/components/responses/FeatureDisabled'
     delete:
       tags: [calendar]
       operationId: deleteIntegration
       summary: 外部連携を解除する
-      description: トークン（Secrets Manager）と当日予定キャッシュを削除する。
+      description: |
+        トークン（Secrets Manager）と予定キャッシュを削除する。Google は連携先の許可も取り消す。
+        トークンの削除に失敗したときは `502` を返し、連携は残る（もう一度解除できる）。
       responses:
         '204':
           description: 解除した（未連携でも204）
@@ -678,6 +686,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '502':
+          $ref: '#/components/responses/ExternalServiceError'
   /api/integrations/{provider}/callback:
     parameters:
       - $ref: '#/components/parameters/Provider'
@@ -686,8 +696,9 @@ paths:
       operationId: integrationCallback
       summary: OAuthコールバック（プロバイダからのリダイレクト先）
       description: |
-        ブラウザのリダイレクトで呼ばれるためJWTは不要。`state` で開始時のユーザーと照合する。
-        処理後、Webアプリの設定画面（またはオンボーディングStep5）へ302でリダイレクトする。
+        ブラウザのリダイレクトで呼ばれるためJWTは不要。`state`（署名つき・10分）と開始時の Cookie で、
+        開始したユーザー・ブラウザと照合する。成功・拒否・失敗のどれでも、Webアプリの設定画面
+        （`/settings`。固定）へ302でリダイレクトする。
       security: []
       parameters:
         - name: code
@@ -697,7 +708,7 @@ paths:
             type: string
         - name: state
           in: query
-          required: true
+          required: false
           schema:
             type: string
         - name: error
@@ -713,6 +724,8 @@ paths:
             Location:
               schema:
                 type: string
+        '400':
+          $ref: '#/components/responses/ValidationError'
 
   # ---------------------------------------------------------------- /api settings
   /api/privacy-settings:
@@ -1779,7 +1792,7 @@ components:
     # ------------------------------------------------ カレンダー連携
     CalendarEvent:
       type: object
-      required: [id, provider, title, startTime, endTime]
+      required: [id, provider, title, isAllDay, startTime, endTime]
       properties:
         id:
           $ref: '#/components/schemas/Id'
@@ -1787,6 +1800,9 @@ components:
           $ref: '#/components/schemas/CalendarProvider'
         title:
           type: string
+        isAllDay:
+          type: boolean
+          description: 終日の予定（startTime・endTime は、その日の 0:00 と翌日 0:00）
         startTime:
           $ref: '#/components/schemas/DateTime'
         endTime:

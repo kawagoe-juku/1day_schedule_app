@@ -1,0 +1,804 @@
+/**
+ * カレンダー連携の API を、実際の DB で確かめる（連携先とシークレットは代用品。実物は呼ばない）。
+ * 取り込みは実際にコミットするので、useTestDb（テストごとの巻き戻し）は使わず、
+ * このファイル専用の利用者 ID を使って、終わったら消す。
+ */
+import { createHash } from 'node:crypto';
+import { Writable } from 'node:stream';
+import { like } from 'drizzle-orm';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  TokenRejectedError,
+  type CalendarProviderClient,
+  type ProviderEvent,
+  type ProviderTokens,
+} from '../../src/adapters/calendar-provider.js';
+import { ExternalApiError } from '../../src/adapters/http.js';
+import { memoryIntegrationSecrets } from '../../src/adapters/integration-secrets.js';
+import { buildApp, loggerOptions } from '../../src/app.js';
+import { createCalendarDeps } from '../../src/calendar-sync.js';
+import { loadConfig } from '../../src/config.js';
+import { createDb, type DbConnection } from '../../src/db/client.js';
+import type { CalendarProvider } from '../../src/db/repositories/calendar-integration-repository.js';
+import { repositories } from '../../src/db/repositories/index.js';
+import { user } from '../../src/db/schema.js';
+import { fakeAi, fakeMaps, fakeNavitime, HOME, INPUT, NOW } from '../helpers/agent-fakes.js';
+import { schemaErrors } from '../helpers/openapi.js';
+import { fakeCognito, fakeVerifier } from '../helpers/route-app.js';
+import { testDatabaseUrl } from '../helpers/test-db.js';
+
+const BASE = 'https://app.example.com';
+const config = loadConfig({ NODE_ENV: 'test', PUBLIC_BASE_URL: BASE });
+const U1 = 'integ-test-user-1';
+const U2 = 'integ-test-user-2';
+const auth = (userId = U1) => ({ authorization: `Bearer token-${userId}` });
+const SIGNING_KEY = 'SIGNING-KEY-VALUE';
+const TOKENS: ProviderTokens = {
+  accessToken: 'ACCESS-TOKEN-VALUE',
+  refreshToken: 'REFRESH-TOKEN-VALUE',
+  expiresInSeconds: 3600,
+};
+const SECRET_VALUES = /SIGNING-KEY-VALUE|ACCESS-TOKEN-VALUE|REFRESH-TOKEN-VALUE|AUTH-CODE-VALUE/;
+
+let conn: DbConnection;
+let app: FastifyInstance | undefined;
+const clean = () => conn.db.delete(user).where(like(user.id, 'integ-test-%'));
+beforeAll(async () => {
+  conn = createDb(testDatabaseUrl(), { maxConnections: 5 });
+  await clean();
+});
+afterEach(async () => {
+  await app?.close();
+  app = undefined;
+  await clean();
+});
+afterAll(async () => {
+  await conn.close();
+});
+
+/** 連携先の代用。同意画面の URL に state と code_challenge を載せ、呼ばれた内容を記録する */
+function fakeProvider() {
+  const state = {
+    tokens: TOKENS as ProviderTokens,
+    exchangeError: undefined as Error | undefined,
+    revokeError: undefined as Error | undefined,
+    events: [] as ProviderEvent[],
+    listError: undefined as Error | undefined,
+  };
+  const exchanges: { code: string; codeVerifier: string; redirectUri: string }[] = [];
+  const revoked: string[] = [];
+  const client: CalendarProviderClient = {
+    scope: 'test.scope',
+    signingKey: SIGNING_KEY,
+    authorizationUrl: ({ state: s, codeChallenge, redirectUri }) =>
+      `https://provider.example.com/auth?${new URLSearchParams({ state: s, code_challenge: codeChallenge, redirect_uri: redirectUri })}`,
+    async exchangeCode(params) {
+      exchanges.push(params);
+      if (state.exchangeError) throw state.exchangeError;
+      return state.tokens;
+    },
+    refresh: async () => state.tokens,
+    async listEvents() {
+      if (state.listError) throw state.listError;
+      return state.events;
+    },
+    async revoke(token) {
+      revoked.push(token);
+      if (state.revokeError) throw state.revokeError;
+    },
+  };
+  return { client, state, exchanges, revoked };
+}
+
+async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
+  const repos = repositories(conn.db);
+  await repos.users.ensure(U1);
+  await repos.users.update(U1, { homeLatitude: HOME.lat, homeLongitude: HOME.lng });
+  const secrets = memoryIntegrationSecrets();
+  const secretState: { deleteError?: Error; putError?: Error } = {};
+  const provider = fakeProvider();
+  let time = NOW.getTime();
+  const logs: string[] = [];
+  const stream = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      logs.push(chunk.toString());
+      done();
+    },
+  });
+  const { ai } = fakeAi({});
+  const cognito = fakeCognito();
+  app = await buildApp({
+    config: { ...config, PUBLIC_BASE_URL: options.baseUrl ?? BASE },
+    verifier: fakeVerifier,
+    cognito: cognito.client,
+    records: { db: conn.db, now: () => new Date(time) },
+    plans: {
+      db: conn.db,
+      ai,
+      googleMaps: fakeMaps().maps,
+      navitime: fakeNavitime,
+      now: () => new Date(time),
+    },
+    integrations: {
+      db: conn.db,
+      secrets: {
+        ...secrets,
+        async put(...args) {
+          if (secretState.putError) throw secretState.putError;
+          await secrets.put(...args);
+        },
+        async delete(...args) {
+          if (secretState.deleteError) throw secretState.deleteError;
+          await secrets.delete(...args);
+        },
+      },
+      provider: async () => ((options.configured ?? true) ? provider.client : undefined),
+      now: () => new Date(time),
+    },
+    logger: { ...loggerOptions('info'), stream },
+  });
+  const server = app;
+  const call = (
+    method: 'GET' | 'POST' | 'DELETE',
+    url: string,
+    headers: Record<string, string> = auth(),
+  ) => server.inject({ method, url, headers });
+  /** 連携を始めて、同意画面の URL に載った state と、Cookie の値を取り出す */
+  const start = async (p: CalendarProvider = 'google', userId = U1) => {
+    const response = await call('POST', `/api/integrations/${p}`, auth(userId));
+    const url = new URL(response.json().authorizationUrl as string);
+    const setCookie = response.headers['set-cookie'] as string;
+    return {
+      response,
+      state: url.searchParams.get('state')!,
+      codeChallenge: url.searchParams.get('code_challenge')!,
+      setCookie,
+      cookie: setCookie.split(';')[0]!,
+    };
+  };
+  /** 連携先から戻ってきたブラウザの要求（認証ヘッダーは無い） */
+  const callback = (
+    query: Record<string, string>,
+    cookie: string | undefined,
+    p: CalendarProvider = 'google',
+  ) =>
+    server.inject({
+      method: 'GET',
+      url: `/api/integrations/${p}/callback?${new URLSearchParams(query)}`,
+      headers: cookie ? { cookie } : {},
+    });
+  const connect = async (p: CalendarProvider = 'google') => {
+    const started = await start(p);
+    return callback({ code: 'AUTH-CODE-VALUE', state: started.state }, started.cookie, p);
+  };
+  const list = async (userId = U1) =>
+    (await call('GET', '/api/integrations', auth(userId))).json().items as {
+      provider: string;
+      status: string;
+      connectedAt: string | null;
+      lastSyncedAt: string | null;
+    }[];
+  return {
+    repos,
+    secrets,
+    secretState,
+    provider,
+    cognito,
+    call,
+    start,
+    callback,
+    connect,
+    list,
+    logs: () => logs.join(''),
+    advance: (ms: number) => (time += ms),
+  };
+}
+const locationOf = (response: { headers: Record<string, unknown> }) =>
+  response.headers.location as string;
+
+describe('GET /api/integrations', () => {
+  it('google・outlook の2件を必ず返す。未連携は not_connected', async () => {
+    const t = await setup();
+    const response = await t.call('GET', '/api/integrations');
+    expect(response.json()).toEqual({
+      items: [
+        { provider: 'google', status: 'not_connected', connectedAt: null, lastSyncedAt: null },
+        { provider: 'outlook', status: 'not_connected', connectedAt: null, lastSyncedAt: null },
+      ],
+    });
+    expect(schemaErrors('IntegrationList', response.json())).toEqual([]);
+  });
+
+  it('連携済み・エラーの状態を返す。シークレットの名前・エラーの内容・ほかの利用者の連携は出さない', async () => {
+    const t = await setup();
+    await t.connect('google');
+    await t.connect('outlook');
+    await t.repos.calendarIntegrations.update(U1, 'outlook', {
+      status: 'error',
+      lastError: 'token_rejected',
+    });
+    const response = await t.call('GET', '/api/integrations');
+    expect(response.json().items).toEqual([
+      {
+        provider: 'google',
+        status: 'connected',
+        connectedAt: expect.stringMatching(/\+09:00$/),
+        lastSyncedAt: null,
+      },
+      expect.objectContaining({ provider: 'outlook', status: 'error' }),
+    ]);
+    expect(schemaErrors('IntegrationList', response.json())).toEqual([]);
+    expect(response.body).not.toMatch(/integration\/|token_rejected|secret/i);
+    expect((await t.list(U2)).map((i) => i.status)).toEqual(['not_connected', 'not_connected']);
+  });
+
+  it('認証なしは 401', async () => {
+    const t = await setup();
+    for (const [method, url] of [
+      ['GET', '/api/integrations'],
+      ['POST', '/api/integrations/google'],
+      ['DELETE', '/api/integrations/google'],
+      ['GET', '/api/calendar/events'],
+    ] as const) {
+      expect((await t.call(method, url, {})).statusCode).toBe(401);
+    }
+  });
+});
+
+describe('POST /api/integrations/{provider}（連携の開始）', () => {
+  it('同意画面の URL（state・code_challenge・固定のリダイレクト URI）と、Cookie を返す', async () => {
+    const t = await setup();
+    const { response, state, codeChallenge, setCookie } = await t.start();
+    expect(response.statusCode).toBe(200);
+    expect(schemaErrors('IntegrationStart', response.json())).toEqual([]);
+    const url = new URL(response.json().authorizationUrl as string);
+    expect(url.searchParams.get('redirect_uri')).toBe(`${BASE}/api/integrations/google/callback`);
+    expect(codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // state は「中身.署名」。中身は利用者・プロバイダー・乱数・期限（10分後）
+    const [body, signature] = state.split('.');
+    expect(signature).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const payload = JSON.parse(Buffer.from(body!, 'base64url').toString()) as {
+      u: string;
+      p: string;
+      n: string;
+      e: number;
+    };
+    expect(payload).toMatchObject({ u: U1, p: 'google', e: NOW.getTime() / 1000 + 600 });
+    expect(setCookie).toBe(
+      `oauth_n=${payload.n}; HttpOnly; SameSite=Lax; Path=/api/integrations; Max-Age=600; Secure`,
+    );
+  });
+
+  it('毎回、別の乱数になる。http の手元では Secure を付けない', async () => {
+    const t = await setup({ baseUrl: 'http://localhost:8080' });
+    const first = await t.start();
+    const second = await t.start();
+    expect(first.cookie).not.toBe(second.cookie);
+    expect(first.state).not.toBe(second.state);
+    expect(first.setCookie).not.toContain('Secure');
+  });
+
+  it('知らないプロバイダーは 400', async () => {
+    const t = await setup();
+    const response = await t.call('POST', '/api/integrations/yahoo');
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('連携先が未設定なら 501。Cookie も出さない', async () => {
+    const t = await setup({ configured: false });
+    const response = await t.call('POST', '/api/integrations/google');
+    expect(response.statusCode).toBe(501);
+    expect(response.json().error.code).toBe('FEATURE_DISABLED');
+    expect(response.headers['set-cookie']).toBeUndefined();
+  });
+});
+
+describe('GET /api/integrations/{provider}/callback', () => {
+  it('成功：トークンをシークレットに置き、連携の行を作り、設定画面へ 302。Cookie を消す', async () => {
+    const t = await setup();
+    const { state, cookie, codeChallenge } = await t.start();
+    // 認証ヘッダーなしで通る
+    const response = await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie);
+    expect(response.statusCode).toBe(302);
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=connected`);
+    expect(response.headers['set-cookie']).toContain('oauth_n=; ');
+    expect(response.headers['set-cookie']).toContain('Max-Age=0');
+
+    // 交換には、開始時の code_challenge に合う verifier と、同じリダイレクト URI を使う
+    expect(t.provider.exchanges).toHaveLength(1);
+    const exchange = t.provider.exchanges[0]!;
+    expect(exchange.code).toBe('AUTH-CODE-VALUE');
+    expect(exchange.redirectUri).toBe(`${BASE}/api/integrations/google/callback`);
+    expect(createHash('sha256').update(exchange.codeVerifier).digest('base64url')).toBe(
+      codeChallenge,
+    );
+
+    expect(await t.secrets.get(U1, 'google')).toEqual({
+      refreshToken: 'REFRESH-TOKEN-VALUE',
+      accessToken: 'ACCESS-TOKEN-VALUE',
+      expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
+    });
+    expect(await t.repos.calendarIntegrations.findByProvider(U1, 'google')).toMatchObject({
+      status: 'connected',
+      secretName: t.secrets.name(U1, 'google'),
+      scope: 'test.scope',
+    });
+    // DB にトークンを置かない
+    expect(
+      JSON.stringify(await t.repos.calendarIntegrations.findByProvider(U1, 'google')),
+    ).not.toMatch(SECRET_VALUES);
+  });
+
+  it('同意を拒否したら denied。連携先は呼ばず、何も作らない', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    const response = await t.callback({ error: 'access_denied', state }, cookie);
+    expect(response.statusCode).toBe(302);
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=denied`);
+    expect(t.provider.exchanges).toEqual([]);
+    expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
+  });
+
+  it('state・Cookie が合わなければ error。連携先を呼ばず、何も作らない', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    const other = await t.start('outlook');
+    const [body, signature] = state.split('.');
+    const forged = Buffer.from(
+      JSON.stringify({
+        ...(JSON.parse(Buffer.from(body!, 'base64url').toString()) as object),
+        u: U2,
+      }),
+    ).toString('base64url');
+    const cases: [string, Record<string, string>, string | undefined, CalendarProvider?][] = [
+      ['中身を書き換えた state', { code: 'c', state: `${forged}.${signature}` }, cookie],
+      ['署名を変えた state', { code: 'c', state: `${body}.${'A'.repeat(43)}` }, cookie],
+      ['署名の無い state', { code: 'c', state: body! }, cookie],
+      ['state なし', { code: 'c' }, cookie],
+      ['Cookie なし', { code: 'c', state }, undefined],
+      ['別の開始の Cookie', { code: 'c', state }, other.cookie],
+      ['別のプロバイダーの state', { code: 'c', state }, cookie, 'outlook'],
+      ['code なし', { state }, cookie],
+      ['拒否以外のエラー', { error: 'server_error', state }, cookie],
+      ['Cookie の無い拒否', { error: 'access_denied', state }, undefined],
+    ];
+    for (const [name, query, cookieHeader, provider] of cases) {
+      const response = await t.callback(query, cookieHeader, provider);
+      expect(response.statusCode, name).toBe(302);
+      expect(locationOf(response), name).toBe(`${BASE}/settings?integration=error`);
+    }
+    expect(t.provider.exchanges).toEqual([]);
+    expect(t.secrets.store.size).toBe(0);
+    expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
+    expect(await t.repos.calendarIntegrations.listByUser(U2)).toEqual([]);
+  });
+
+  it('10分を過ぎた state は error', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    t.advance(600_000);
+    const response = await t.callback({ code: 'c', state }, cookie);
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+    expect(t.provider.exchanges).toEqual([]);
+  });
+
+  it('交換の失敗・リフレッシュトークンなし・保存の失敗は error。連携の行を作らない', async () => {
+    const t = await setup();
+    const attempt = async () => {
+      const { state, cookie } = await t.start();
+      return locationOf(await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie));
+    };
+    t.provider.state.exchangeError = new TokenRejectedError();
+    expect(await attempt()).toBe(`${BASE}/settings?integration=error`);
+    t.provider.state.exchangeError = new ExternalApiError(
+      'google-calendar',
+      'exchangeCode',
+      'timeout',
+    );
+    expect(await attempt()).toBe(`${BASE}/settings?integration=error`);
+    t.provider.state.exchangeError = undefined;
+    t.provider.state.tokens = { accessToken: 'ACCESS-TOKEN-VALUE', expiresInSeconds: 3600 };
+    expect(await attempt()).toBe(`${BASE}/settings?integration=error`);
+    expect(t.secrets.store.size).toBe(0);
+    t.provider.state.tokens = TOKENS;
+    t.secretState.putError = new ExternalApiError('secrets-manager', 'putSecretValue', 'http', 400);
+    expect(await attempt()).toBe(`${BASE}/settings?integration=error`);
+    expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
+    expect(t.logs()).toContain('google-calendar.exchangeCode failed: timeout');
+    expect(t.logs()).toContain('no_refresh_token');
+  });
+
+  it('戻り先は固定。外から渡された URL へは飛ばさない', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    const extras = {
+      redirect: 'https://evil.example.com/',
+      redirect_uri: 'https://evil.example.com/',
+      return_to: '//evil.example.com',
+      next: 'https://evil.example.com/',
+    };
+    const failed = await t.callback({ ...extras, state: 'x' }, cookie);
+    expect(locationOf(failed)).toBe(`${BASE}/settings?integration=error`);
+    const succeeded = await t.callback({ ...extras, code: 'AUTH-CODE-VALUE', state }, cookie);
+    expect(locationOf(succeeded)).toBe(`${BASE}/settings?integration=connected`);
+  });
+
+  it('知らないプロバイダーは 400。連携が使えない環境では error で戻す', async () => {
+    const t = await setup({ configured: false });
+    const invalid = await t.call('GET', '/api/integrations/yahoo/callback?code=c&state=s', {});
+    expect(invalid.statusCode).toBe(400);
+    const response = await t.callback({ code: 'c', state: 's' }, 'oauth_n=abc');
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+  });
+
+  it('連携を始めたあとで退会した利用者には、何も作らない', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    await t.repos.users.delete(U1);
+    const response = await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie);
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+    expect(t.provider.exchanges).toEqual([]);
+    expect(t.secrets.store.size).toBe(0);
+  });
+
+  it('トークン・認可コード・state・署名の鍵を、ログにも応答にも出さない', async () => {
+    const t = await setup();
+    const { response: started, state, cookie } = await t.start();
+    const responses = [
+      started,
+      await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie),
+      await t.callback({ code: 'AUTH-CODE-VALUE', state }, undefined),
+      await t.callback({ code: 'AUTH-CODE-VALUE', state: `${state}x` }, cookie),
+      await t.call('GET', '/api/integrations'),
+    ];
+    t.secretState.deleteError = new ExternalApiError(
+      'secrets-manager',
+      'deleteSecret',
+      'http',
+      500,
+    );
+    responses.push(await t.call('DELETE', '/api/integrations/google'));
+    const logs = t.logs();
+    expect(logs).toContain('/api/integrations/google/callback');
+    expect(logs).toContain('cookie_mismatch');
+    expect(logs).not.toMatch(SECRET_VALUES);
+    expect(logs).not.toContain(state);
+    expect(logs).not.toContain(state.split('.')[1]);
+    expect(logs).not.toContain(cookie.split('=')[1]);
+    // 応答：state が出てよいのは、開始の応答（同意画面の URL）だけ
+    for (const response of responses) {
+      const text = response.body + JSON.stringify(response.headers);
+      expect(text).not.toMatch(SECRET_VALUES);
+      if (response !== started) expect(text).not.toContain(state);
+    }
+  });
+});
+
+describe('DELETE /api/integrations/{provider}（解除）', () => {
+  it('連携先の許可を取り消し、シークレット・連携の行・取り込んだ予定を消して 204（IT-137）', async () => {
+    const t = await setup();
+    await t.connect();
+    const integration = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
+    await t.repos.calendarEvents.upsertMany([
+      {
+        userId: U1,
+        calendarIntegrationId: integration.id,
+        externalEventId: 'e1',
+        eventTitle: '定例',
+        eventDate: '2026-11-25',
+        startTime: NOW,
+        endTime: NOW,
+      },
+    ]);
+    const response = await t.call('DELETE', '/api/integrations/google');
+    expect(response.statusCode).toBe(204);
+    expect(t.provider.revoked).toEqual(['REFRESH-TOKEN-VALUE']);
+    expect(t.secrets.store.size).toBe(0);
+    expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
+    expect(await t.repos.calendarEvents.listByUserAndDate(U1, '2026-11-25')).toEqual([]);
+    expect((await t.list()).map((i) => i.status)).toEqual(['not_connected', 'not_connected']);
+  });
+
+  it('未連携でも 204。知らないプロバイダーは 400。ほかの利用者の連携は消さない', async () => {
+    const t = await setup();
+    await t.connect();
+    await t.repos.users.ensure(U2);
+    expect((await t.call('DELETE', '/api/integrations/outlook')).statusCode).toBe(204);
+    expect((await t.call('DELETE', '/api/integrations/google', auth(U2))).statusCode).toBe(204);
+    expect((await t.call('DELETE', '/api/integrations/yahoo')).statusCode).toBe(400);
+    expect((await t.list())[0]!.status).toBe('connected');
+    expect(t.secrets.store.size).toBe(1);
+    expect(t.provider.revoked).toEqual([]);
+  });
+
+  it('シークレットの削除に失敗したら 502 で、連携の行を残す（もう一度解除できる）', async () => {
+    const t = await setup();
+    await t.connect();
+    t.secretState.deleteError = new ExternalApiError(
+      'secrets-manager',
+      'deleteSecret',
+      'http',
+      500,
+    );
+    const response = await t.call('DELETE', '/api/integrations/google');
+    expect(response.statusCode).toBe(502);
+    expect(response.json().error.code).toBe('EXTERNAL_SERVICE_ERROR');
+    expect((await t.list())[0]!.status).toBe('connected');
+    t.secretState.deleteError = undefined;
+    expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
+    expect((await t.list())[0]!.status).toBe('not_connected');
+  });
+
+  it('連携先での取り消しに失敗しても、解除は続ける', async () => {
+    const t = await setup();
+    await t.connect();
+    t.provider.state.revokeError = new ExternalApiError('google-calendar', 'revoke', 'http', 400);
+    expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
+    expect(t.secrets.store.size).toBe(0);
+    expect((await t.list())[0]!.status).toBe('not_connected');
+  });
+
+  it('解除のあと、もう一度連携できる。連携日時は新しくなり、エラーの状態も戻る（IT-138）', async () => {
+    const t = await setup();
+    await t.connect();
+    const first = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
+    await t.call('DELETE', '/api/integrations/google');
+    t.advance(60_000);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(locationOf(await t.connect())).toBe(`${BASE}/settings?integration=connected`);
+    const second = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
+    expect(second.connectedAt.getTime()).toBeGreaterThan(first.connectedAt.getTime());
+
+    // 連携が切れた状態からの再連携（解除を挟まない）
+    await t.repos.calendarIntegrations.update(U1, 'google', {
+      status: 'error',
+      lastError: 'token_rejected',
+    });
+    await t.connect();
+    expect(await t.repos.calendarIntegrations.findByProvider(U1, 'google')).toMatchObject({
+      status: 'connected',
+      lastError: null,
+    });
+  });
+});
+
+describe('GET /api/calendar/events', () => {
+  const seed = async (t: Awaited<ReturnType<typeof setup>>) => {
+    await t.connect('google');
+    await t.connect('outlook');
+    const [google, outlook] = await t.repos.calendarIntegrations.listByUser(U1);
+    const row = (calendarIntegrationId: number, id: string, date: string, extra: object = {}) => ({
+      userId: U1,
+      calendarIntegrationId,
+      externalEventId: id,
+      eventTitle: id,
+      eventDate: date,
+      startTime: new Date(`${date}T10:00:00+09:00`),
+      endTime: new Date(`${date}T11:00:00+09:00`),
+      ...extra,
+    });
+    await t.repos.calendarEvents.upsertMany([
+      row(google!.id, 'yesterday', '2026-11-24'),
+      row(google!.id, 'today-g', '2026-11-25', { location: '渋谷駅' }),
+      row(outlook!.id, 'today-o', '2026-11-25', {
+        isAllDay: true,
+        startTime: new Date('2026-11-25T00:00:00+09:00'),
+        endTime: new Date('2026-11-26T00:00:00+09:00'),
+      }),
+      row(google!.id, 'tomorrow', '2026-11-26'),
+    ]);
+  };
+
+  it('同意が OFF なら空', async () => {
+    const t = await setup();
+    await seed(t);
+    expect((await t.call('GET', '/api/calendar/events')).json()).toEqual({ items: [] });
+  });
+
+  it('同意が ON なら、保存済みの今日の分だけを返す（昨日・明日は出さない。IT-141）', async () => {
+    const t = await setup();
+    await seed(t);
+    await t.repos.users.update(U1, { calendarUsageConsent: true });
+    const response = await t.call('GET', '/api/calendar/events');
+    expect(schemaErrors('CalendarEventList', response.json())).toEqual([]);
+    expect(response.json().items).toMatchObject([
+      {
+        provider: 'outlook',
+        title: 'today-o',
+        isAllDay: true,
+        startTime: '2026-11-25T00:00:00+09:00',
+        endTime: '2026-11-26T00:00:00+09:00',
+        location: null,
+      },
+      {
+        provider: 'google',
+        title: 'today-g',
+        isAllDay: false,
+        startTime: '2026-11-25T10:00:00+09:00',
+        endTime: '2026-11-25T11:00:00+09:00',
+        location: '渋谷駅',
+      },
+    ]);
+    // ここでは連携先へ取りにいかない。ほかの利用者には見えない
+    expect(
+      (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!.lastSyncedAt,
+    ).toBeNull();
+    await t.repos.users.ensure(U2);
+    await t.repos.users.update(U2, { calendarUsageConsent: true });
+    expect((await t.call('GET', '/api/calendar/events', auth(U2))).json()).toEqual({ items: [] });
+  });
+});
+
+describe('計画生成・退会とのつながり', () => {
+  const options = async () => {
+    const response = await app!.inject({
+      method: 'POST',
+      url: '/agent/plans',
+      headers: auth(),
+      payload: { inputText: INPUT },
+    });
+    return response.json() as {
+      warnings: string[];
+      clarification: { options: { label: string }[] } | null;
+    };
+  };
+  const EVENT: ProviderEvent = {
+    id: 'g1',
+    title: '歯医者',
+    isAllDay: false,
+    start: new Date('2026-11-25T19:00:00+09:00'),
+    end: new Date('2026-11-25T20:00:00+09:00'),
+    location: '新宿駅',
+  };
+
+  it('計画を作るたびに連携先から取り直し、取った予定が計画に入る（IT-050・070）', async () => {
+    const t = await setup();
+    await t.connect();
+    await t.repos.users.update(U1, { calendarUsageConsent: true });
+    t.provider.state.events = [EVENT];
+    const first = await options();
+    expect(first.clarification!.options.map((o) => o.label)).toContain('歯医者');
+    expect((await t.list())[0]!.lastSyncedAt).toBe('2026-11-25T09:00:00+09:00');
+
+    // 連携先で予定が消えたら、次の計画には入らない（保存済みの内容に頼らない）
+    t.provider.state.events = [];
+    const second = await options();
+    expect(second.clarification?.options.map((o) => o.label) ?? []).not.toContain('歯医者');
+  });
+
+  it('同意が OFF なら、連携していても連携先を呼ばず、予定を使わない', async () => {
+    const t = await setup();
+    await t.connect();
+    t.provider.state.events = [EVENT];
+    t.provider.state.listError = new Error('呼ばれないはず');
+    const plan = await options();
+    expect(plan.warnings).toEqual([]);
+    expect((await t.list())[0]!.lastSyncedAt).toBeNull();
+  });
+
+  it('トークンが拒否されたら、予定なしで計画を作り、連携は error になる（IT-140）', async () => {
+    const t = await setup();
+    await t.connect();
+    await t.repos.users.update(U1, { calendarUsageConsent: true });
+    t.provider.state.listError = new TokenRejectedError();
+    const plan = await options();
+    expect(plan.warnings).toEqual([
+      'カレンダーの予定を取得できなかったため、予定なしで計画を作りました',
+    ]);
+    expect((await t.list())[0]!.status).toBe('error');
+  });
+
+  it('退会すると、その利用者のトークンが消える', async () => {
+    const t = await setup();
+    await t.connect('google');
+    await t.connect('outlook');
+    const response = await t.call('DELETE', '/api/account');
+    expect(response.statusCode).toBe(204);
+    expect(t.secrets.store.size).toBe(0);
+  });
+});
+
+describe('OAuth クライアントが未登録の環境（実物の組み立て）', () => {
+  it('サーバは起動し、「連携する」だけが 501。一覧・予定・計画はこれまでどおり動く', async () => {
+    const repos = repositories(conn.db);
+    await repos.users.ensure(U1);
+    await repos.users.update(U1, {
+      homeLatitude: HOME.lat,
+      homeLongitude: HOME.lng,
+      calendarUsageConsent: true,
+    });
+    const requested: string[] = [];
+    const failures: object[] = [];
+    // Secrets Manager の代用：何も登録されていない
+    const integrations = createCalendarDeps(
+      {
+        MOCK_EXTERNAL: false,
+        INTEGRATION_SECRET_PREFIX: 'ai-schedule-app/test/integration/',
+        GOOGLE_OAUTH_SECRET_NAME: 'ai-schedule-app/google-oauth-client',
+        MS_OAUTH_SECRET_NAME: 'ai-schedule-app/microsoft-oauth-client',
+        AWS_REGION: 'ap-northeast-1',
+      },
+      conn.db,
+      {
+        secretsClient: {
+          async send(command) {
+            requested.push((command as { input: { SecretId: string } }).input.SecretId);
+            throw Object.assign(new Error('not found'), {
+              name: 'ResourceNotFoundException',
+              $metadata: { httpStatusCode: 400 },
+            });
+          },
+        },
+        onFailure: (failure) => failures.push(failure),
+      },
+    );
+    expect(integrations).toBeDefined();
+    app = await buildApp({
+      config,
+      verifier: fakeVerifier,
+      records: { db: conn.db },
+      plans: {
+        db: conn.db,
+        ai: fakeAi({}).ai,
+        googleMaps: fakeMaps().maps,
+        navitime: fakeNavitime,
+        now: () => NOW,
+      },
+      integrations,
+      logger: false,
+    });
+    const call = (method: 'GET' | 'POST', url: string, payload?: object) =>
+      app!.inject({ method, url, headers: auth(), payload });
+
+    for (const provider of ['google', 'outlook']) {
+      const response = await call('POST', `/api/integrations/${provider}`);
+      expect(response.statusCode).toBe(501);
+      expect(response.json().error.code).toBe('FEATURE_DISABLED');
+    }
+    // 60 秒は読み直さない（2回押しても、Secrets Manager は1回ずつ）
+    await call('POST', '/api/integrations/google');
+    expect(requested).toEqual([
+      'ai-schedule-app/google-oauth-client',
+      'ai-schedule-app/microsoft-oauth-client',
+    ]);
+    expect(failures).toEqual([
+      { provider: 'google', reason: 'oauth_client_not_found' },
+      { provider: 'outlook', reason: 'oauth_client_not_found' },
+    ]);
+
+    expect((await call('GET', '/api/health')).statusCode).toBe(200);
+    expect((await call('GET', '/api/integrations')).json().items).toHaveLength(2);
+    expect((await call('GET', '/api/calendar/events')).json()).toEqual({ items: [] });
+    const plan = await call('POST', '/agent/plans', { inputText: INPUT });
+    expect(plan.statusCode).toBe(201);
+    expect(plan.json().warnings).toEqual([]);
+  });
+
+  it('設定が無い環境（手元）では、連携に使うものを作らない。モックのときは実物を呼ばない', () => {
+    const base = {
+      MOCK_EXTERNAL: false,
+      INTEGRATION_SECRET_PREFIX: undefined,
+      GOOGLE_OAUTH_SECRET_NAME: undefined,
+      MS_OAUTH_SECRET_NAME: undefined,
+      AWS_REGION: 'ap-northeast-1',
+    };
+    expect(createCalendarDeps(base, conn.db)).toBeUndefined();
+    expect(
+      createCalendarDeps({ ...base, INTEGRATION_SECRET_PREFIX: 'p/' }, undefined),
+    ).toBeUndefined();
+    const mock = createCalendarDeps(
+      { ...base, MOCK_EXTERNAL: true, INTEGRATION_SECRET_PREFIX: 'p/' },
+      conn.db,
+      {
+        secretsClient: {
+          send: async () => {
+            throw new Error('呼ばれないはず');
+          },
+        },
+      },
+    );
+    expect(mock!.secrets.name('u', 'google')).toBe('mock/integration/u/google');
+  });
+});

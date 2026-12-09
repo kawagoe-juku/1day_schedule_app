@@ -3,9 +3,23 @@
  * calendar_event を入れ替える（保存済みの内容に頼らない）。
  * トークンは Secrets Manager から読み、期限が近ければ更新する。ログ・DB にトークンを出さない。
  */
-import { TokenRejectedError, type CalendarProviderClient } from './adapters/calendar-provider.js';
-import { ExternalApiError } from './adapters/http.js';
-import type { IntegrationSecrets } from './adapters/integration-secrets.js';
+import {
+  TokenRejectedError,
+  createGoogleCalendar,
+  createOutlookCalendar,
+  type CalendarProviderClient,
+} from './adapters/calendar-provider.js';
+import { ExternalApiError, type HttpOptions } from './adapters/http.js';
+import {
+  CALENDAR_PROVIDERS,
+  createIntegrationSecrets,
+  createOAuthClientLoader,
+  memoryIntegrationSecrets,
+  type IntegrationSecrets,
+  type SecretsClient,
+} from './adapters/integration-secrets.js';
+import { mockCalendarProvider } from './adapters/mock.js';
+import type { Config } from './config.js';
 import { storedCalendar, type CalendarSource } from './agent/context.js';
 import type { Db } from './db/client.js';
 import type { NewCalendarEvent } from './db/repositories/calendar-event-repository.js';
@@ -23,6 +37,75 @@ export interface CalendarDeps {
   now?: () => Date;
   /** 取り込めなかった連携を知らせる（理由は種類だけ。トークン・予定の中身は渡さない） */
   onFailure?: (failure: { provider: CalendarProvider; reason: string }) => void;
+}
+
+/**
+ * 設定から、連携に使うものを組み立てる。使えない環境（DB なし・INTEGRATION_SECRET_PREFIX なし）では undefined。
+ * OAuth クライアントはここでは読まない（使うときに読む。未登録でもサーバは起動し、「連携する」だけが使えない）
+ */
+export function createCalendarDeps(
+  config: Pick<
+    Config,
+    | 'MOCK_EXTERNAL'
+    | 'INTEGRATION_SECRET_PREFIX'
+    | 'GOOGLE_OAUTH_SECRET_NAME'
+    | 'MS_OAUTH_SECRET_NAME'
+    | 'AWS_REGION'
+  >,
+  db: Db | undefined,
+  options: {
+    /** 連携先の呼び出し方（計画の期限に収めるため、短いタイムアウト・リトライなしにする） */
+    http?: HttpOptions;
+    /** テスト用。Secrets Manager の呼び出し口 */
+    secretsClient?: SecretsClient;
+    /** 取り込めなかった・OAuth クライアントを読めなかったときに知らせる（理由は種類だけ） */
+    onFailure?: (failure: { provider: CalendarProvider; reason: string }) => void;
+  } = {},
+): CalendarDeps | undefined {
+  if (!db) return undefined;
+  const { onFailure } = options;
+  // モックのときは、設定があっても実物を呼ばない
+  if (config.MOCK_EXTERNAL) {
+    return {
+      db,
+      secrets: memoryIntegrationSecrets(),
+      provider: async (provider) => mockCalendarProvider(provider),
+      onFailure,
+    };
+  }
+  if (!config.INTEGRATION_SECRET_PREFIX) return undefined;
+  const aws = { region: config.AWS_REGION, client: options.secretsClient };
+  const clients = {
+    google: {
+      secretName: config.GOOGLE_OAUTH_SECRET_NAME,
+      keys: { id: 'GOOGLE_CLIENT_ID', secret: 'GOOGLE_CLIENT_SECRET' },
+      create: createGoogleCalendar,
+    },
+    outlook: {
+      secretName: config.MS_OAUTH_SECRET_NAME,
+      keys: { id: 'MS_CLIENT_ID', secret: 'MS_CLIENT_SECRET' },
+      create: createOutlookCalendar,
+    },
+  };
+  const providerOf = (secretName: string) =>
+    CALENDAR_PROVIDERS.find((p) => clients[p].secretName === secretName);
+  const load = createOAuthClientLoader({
+    ...aws,
+    onFailure(secretName, reason) {
+      const provider = providerOf(secretName);
+      if (provider) onFailure?.({ provider, reason: `oauth_client_${reason}` });
+    },
+  });
+  return {
+    db,
+    secrets: createIntegrationSecrets({ prefix: config.INTEGRATION_SECRET_PREFIX, ...aws }),
+    async provider(provider) {
+      const { secretName, keys, create } = clients[provider];
+      const client = secretName ? await load(secretName, keys) : undefined;
+      return client && create(client, options.http);
+    },
+    onFailure,
+  };
 }
 
 /** アクセストークンの期限まで、この時間を切っていたら更新する */

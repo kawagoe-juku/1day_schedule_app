@@ -8,6 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CognitoTokenRejectedError } from '../../src/adapters/cognito.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
+import { memoryIntegrationSecrets } from '../../src/adapters/integration-secrets.js';
 import { buildApp } from '../../src/app.js';
 import { loadConfig } from '../../src/config.js';
 import { createDb, type Db, type DbConnection } from '../../src/db/client.js';
@@ -125,10 +126,15 @@ async function setup(db: Db = conn.db) {
     verifier: fakeVerifier,
     cognito: cognito.client,
     records: { db },
-    secrets: {
-      async deleteAll(userId) {
-        cognito.actions.push(`secrets:${userId}`);
-        if (state.secretsFail) throw state.secretsFail;
+    integrations: {
+      db,
+      provider: async () => undefined,
+      secrets: {
+        ...memoryIntegrationSecrets(),
+        async deleteAll(userId) {
+          cognito.actions.push(`secrets:${userId}`);
+          if (state.secretsFail) throw state.secretsFail;
+        },
       },
     },
     logger: false,

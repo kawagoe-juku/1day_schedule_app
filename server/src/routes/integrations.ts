@@ -1,0 +1,249 @@
+/**
+ * カレンダー連携の API（連携の一覧・開始・コールバック・解除、今日の予定）。
+ * OAuth は認可コード＋PKCE。state は署名つきでサーバに保存せず、Cookie で始めたブラウザに結び付ける。
+ * トークン・認可コード・state・クライアントシークレットは、ログにも応答にも出さない
+ * （コールバックの失敗は理由の種類だけをログに残し、画面へは決まった3つの結果だけを返す）。
+ */
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { ExternalApiError } from '../adapters/http.js';
+import { CALENDAR_PROVIDERS } from '../adapters/integration-secrets.js';
+import { jstDate, toIso } from '../agent/time.js';
+import type { CalendarDeps } from '../calendar-sync.js';
+import type { Db } from '../db/client.js';
+import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
+import { repositories } from '../db/repositories/index.js';
+import { featureDisabled, unauthorized } from '../errors.js';
+import { parseInput } from '../validation.js';
+
+export interface IntegrationRouteOptions {
+  /** DB が未設定の環境では undefined（一覧は未連携、予定は空を返す） */
+  db?: Db;
+  /** 連携に使うもの。使えない環境では undefined（「連携する」は 501） */
+  calendar?: CalendarDeps;
+  /** 利用者から見たこのアプリの URL（リダイレクト URI と、連携後の戻り先） */
+  publicBaseUrl: string;
+  /** テスト用。現在時刻 */
+  now?: () => Date;
+}
+
+const ProviderParam = z.object({ provider: z.enum(CALENDAR_PROVIDERS) });
+const CallbackQuery = z.object({
+  code: z.string().optional(),
+  state: z.string().optional(),
+  error: z.string().optional(),
+});
+const StatePayload = z.object({ u: z.string(), p: z.string(), n: z.string(), e: z.number() });
+
+/** 連携を始めてから、コールバックが戻るまでに待つ時間 */
+const STATE_TTL_SECONDS = 600;
+const COOKIE = 'oauth_n';
+const COOKIE_PATH = '/api/integrations';
+/** 連携後に戻る画面（固定。外から渡された URL へは飛ばさない） */
+const RETURN_PATH = '/settings';
+
+const hmac = (key: string, value: string) =>
+  createHmac('sha256', key).update(value).digest('base64url');
+/** PKCE の verifier。保存せず、開始時とコールバックで同じ計算をする */
+const codeVerifier = (key: string, nonce: string) => hmac(key, `pkce.${nonce}`);
+const safeEqual = (a: string, b: string) =>
+  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+
+function signState(key: string, payload: z.infer<typeof StatePayload>): string {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${body}.${hmac(key, body)}`;
+}
+/** 署名を確かめて中身を返す。署名・形が違えば undefined（期限・プロバイダーは呼び出し側で確かめる） */
+function readState(key: string, state: string): z.infer<typeof StatePayload> | undefined {
+  const [body, signature, ...rest] = state.split('.');
+  if (!body || !signature || rest.length > 0 || !safeEqual(signature, hmac(key, body))) {
+    return undefined;
+  }
+  try {
+    return StatePayload.safeParse(JSON.parse(Buffer.from(body, 'base64url').toString())).data;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function integrationRoutes(
+  app: FastifyInstance,
+  opts: IntegrationRouteOptions,
+): Promise<void> {
+  const { calendar, publicBaseUrl } = opts;
+  const db = opts.db ?? calendar?.db;
+  const now = opts.now ?? calendar?.now ?? (() => new Date());
+  const redirectUri = (provider: CalendarProvider) =>
+    `${publicBaseUrl}/api/integrations/${provider}/callback`;
+  const cookie = (value: string, maxAge: number) =>
+    `${COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=${COOKIE_PATH}; Max-Age=${maxAge}` +
+    (publicBaseUrl.startsWith('https:') ? '; Secure' : '');
+
+  app.get('/api/integrations', async (request) => {
+    if (!request.user) throw unauthorized();
+    const rows = db ? await repositories(db).calendarIntegrations.listByUser(request.user.sub) : [];
+    return {
+      items: CALENDAR_PROVIDERS.map((provider) => {
+        const row = rows.find((r) => r.provider === provider);
+        return {
+          provider,
+          status: row?.status ?? 'not_connected',
+          connectedAt: row ? toIso(row.connectedAt) : null,
+          lastSyncedAt: row?.lastSyncedAt ? toIso(row.lastSyncedAt) : null,
+        };
+      }),
+    };
+  });
+
+  app.post('/api/integrations/:provider', async (request, reply) => {
+    if (!request.user) throw unauthorized();
+    const { provider } = parseInput(ProviderParam, request.params);
+    // 連携が使えない環境・OAuth クライアントが未登録の間は「準備中」として返す
+    const client = await calendar?.provider(provider);
+    if (!calendar || !client) throw featureDisabled();
+    // コールバックで連携の行を作れるよう、利用者の行を用意しておく
+    await repositories(calendar.db).users.ensure(request.user.sub);
+
+    const nonce = randomBytes(16).toString('base64url');
+    const state = signState(client.signingKey, {
+      u: request.user.sub,
+      p: provider,
+      n: nonce,
+      e: Math.floor(now().getTime() / 1000) + STATE_TTL_SECONDS,
+    });
+    const codeChallenge = createHash('sha256')
+      .update(codeVerifier(client.signingKey, nonce))
+      .digest('base64url');
+    void reply.header('set-cookie', cookie(nonce, STATE_TTL_SECONDS));
+    return {
+      authorizationUrl: client.authorizationUrl({
+        state,
+        codeChallenge,
+        redirectUri: redirectUri(provider),
+      }),
+    };
+  });
+
+  /**
+   * 連携先の同意画面から戻ってくる先（ブラウザの移動なので、認証ヘッダーは無い）。
+   * どの結果でも、設定画面へ 302 で戻す。state の署名・期限・Cookie を確かめるまで、連携先は呼ばない
+   */
+  app.get(
+    '/api/integrations/:provider/callback',
+    { config: { public: true } },
+    async (request, reply) => {
+      const { provider } = parseInput(ProviderParam, request.params);
+      const finish = (result: 'connected' | 'denied' | 'error'): FastifyReply =>
+        reply
+          .header('set-cookie', cookie('', 0))
+          .redirect(`${publicBaseUrl}${RETURN_PATH}?integration=${result}`);
+      const fail = (reason: string) => {
+        request.log.warn({ provider, reason }, 'calendar integration callback failed');
+        return finish('error');
+      };
+
+      const query = CallbackQuery.safeParse(request.query).data;
+      const client = await calendar?.provider(provider);
+      if (!calendar || !client) return fail('not_configured');
+      const state = query?.state ? readState(client.signingKey, query.state) : undefined;
+      if (!state || state.p !== provider) return fail('invalid_state');
+      if (state.e * 1000 <= now().getTime()) return fail('state_expired');
+      // 始めた人のブラウザでだけ完了できる（他人に自分のカレンダーを結び付けさせない）
+      const nonce = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]+)`).exec(
+        request.headers.cookie ?? '',
+      )?.[1];
+      if (!nonce || !safeEqual(nonce, state.n)) return fail('cookie_mismatch');
+
+      if (query?.error) {
+        return query.error === 'access_denied' ? finish('denied') : fail('provider_error');
+      }
+      if (!query?.code) return fail('no_code');
+      const repos = repositories(calendar.db);
+      try {
+        // 連携を始めたあとで退会していたら、何も作らない
+        if (!(await repos.users.findById(state.u))) return fail('user_gone');
+        const tokens = await client.exchangeCode({
+          code: query.code,
+          codeVerifier: codeVerifier(client.signingKey, state.n),
+          redirectUri: redirectUri(provider),
+        });
+        // リフレッシュトークンが無いと、1時間で使えなくなる
+        if (!tokens.refreshToken) return fail('no_refresh_token');
+        await calendar.secrets.put(state.u, provider, {
+          refreshToken: tokens.refreshToken,
+          accessToken: tokens.accessToken,
+          expiresAt: new Date(now().getTime() + tokens.expiresInSeconds * 1000).toISOString(),
+        });
+        await repos.calendarIntegrations.upsert({
+          userId: state.u,
+          provider,
+          secretName: calendar.secrets.name(state.u, provider),
+          scope: client.scope,
+        });
+      } catch (error) {
+        // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
+        return fail(
+          error instanceof ExternalApiError
+            ? error.message
+            : error instanceof Error
+              ? error.name
+              : 'failed',
+        );
+      }
+      return finish('connected');
+    },
+  );
+
+  /**
+   * 解除。連携先での取り消し（Google だけ。失敗しても続ける）→ シークレット → 行（予定も CASCADE で消える）の順。
+   * シークレットの削除で失敗したら 502 を返し、行を残す（もう一度解除できる）
+   */
+  app.delete('/api/integrations/:provider', async (request, reply) => {
+    if (!request.user) throw unauthorized();
+    const userId = request.user.sub;
+    const { provider } = parseInput(ProviderParam, request.params);
+    const repos = db && repositories(db);
+    if (repos && (await repos.calendarIntegrations.findByProvider(userId, provider))) {
+      if (calendar) {
+        const client = await calendar.provider(provider);
+        if (client?.revoke) {
+          try {
+            const tokens = await calendar.secrets.get(userId, provider);
+            if (tokens) await client.revoke(tokens.refreshToken);
+          } catch {
+            request.log.warn({ provider }, 'calendar token revoke failed');
+          }
+        }
+        await calendar.secrets.delete(userId, provider);
+      }
+      await repos.calendarIntegrations.delete(userId, provider);
+    }
+    return reply.code(204).send();
+  });
+
+  /** 保存済みの、今日（日本時間）の予定。ここでは連携先へ取りにいかない（取り直すのは計画を作るとき） */
+  app.get('/api/calendar/events', async (request) => {
+    if (!request.user) throw unauthorized();
+    if (!db) return { items: [] };
+    const repos = repositories(db);
+    const user = await repos.users.ensure(request.user.sub);
+    if (!user.calendarUsageConsent) return { items: [] };
+    const [events, integrations] = await Promise.all([
+      repos.calendarEvents.listByUserAndDate(user.id, jstDate(now())),
+      repos.calendarIntegrations.listByUser(user.id),
+    ]);
+    const providerOf = new Map(integrations.map((i) => [i.id, i.provider]));
+    return {
+      items: events.map((e) => ({
+        id: e.id,
+        provider: providerOf.get(e.calendarIntegrationId),
+        title: e.eventTitle,
+        isAllDay: e.isAllDay,
+        startTime: toIso(e.startTime),
+        endTime: toIso(e.endTime),
+        location: e.location,
+      })),
+    };
+  });
+}
