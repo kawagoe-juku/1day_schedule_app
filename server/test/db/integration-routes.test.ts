@@ -14,6 +14,7 @@ import {
   type ProviderEvent,
   type ProviderTokens,
 } from '../../src/adapters/calendar-provider.js';
+import { CognitoTokenRejectedError } from '../../src/adapters/cognito.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { localTokenCipher, tokenAad } from '../../src/adapters/token-cipher.js';
 import { buildApp, loggerOptions } from '../../src/app.js';
@@ -135,7 +136,13 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
           return cipher.decrypt(...args);
         },
       },
-      provider: async () => ((options.configured ?? true) ? provider.client : undefined),
+      // 実物と同じく、取り消しの API があるのは Google だけ
+      provider: async (p) =>
+        (options.configured ?? true)
+          ? p === 'google'
+            ? provider.client
+            : { ...provider.client, revoke: undefined }
+          : undefined,
       now: () => new Date(time),
     },
     logger: { ...loggerOptions('info'), stream },
@@ -858,14 +865,100 @@ describe('計画生成・退会とのつながり', () => {
     expect(events.map((e) => e.provider)).toEqual(['outlook']);
   });
 
-  it('退会すると、その利用者のトークンが消える', async () => {
+  it('退会すると、Google 側の許可を取り消してから、その利用者のトークン（連携の行）を消す', async () => {
     const t = await setup();
     await t.connect('google');
     await t.connect('outlook');
+    const seen: { actions: string[]; linked: number }[] = [];
+    const { revoke } = t.provider.client;
+    t.provider.client.revoke = async (token) => {
+      // 取り消しの時点：ログインの確認は済み、DB・Cognito はまだ消していない
+      seen.push({ actions: [...t.cognito.actions], linked: await t.linked() });
+      await revoke!(token);
+    };
     const response = await t.call('DELETE', '/api/account');
     expect(response.statusCode).toBe(204);
+    // 取り消すのは Google だけ（Microsoft には取り消しの API が無い）。リフレッシュトークンを渡す
+    expect(t.provider.revoked).toEqual(['REFRESH-TOKEN-VALUE']);
+    expect(seen).toEqual([{ actions: [`checkToken:${U1}:token-${U1}`], linked: 2 }]);
+    expect(await t.linked()).toBe(0);
+    expect(t.cognito.actions.at(-1)).toBe(`deleteUser:${U1}:token-${U1}`);
+  });
+
+  it('退会：Outlook だけの連携・連携なしでは、取り消しを呼ばない', async () => {
+    const t = await setup();
+    await t.connect('outlook');
+    expect((await t.call('DELETE', '/api/account')).statusCode).toBe(204);
+    expect(t.provider.revoked).toEqual([]);
     expect(await t.linked()).toBe(0);
   });
+
+  it('退会：ログインが切れていれば 401 で、取り消しも呼ばない', async () => {
+    const t = await setup();
+    await t.connect('google');
+    t.cognito.state.failWith = new CognitoTokenRejectedError('NotAuthorizedException');
+    t.cognito.state.failOn = 'checkToken';
+    expect((await t.call('DELETE', '/api/account')).statusCode).toBe(401);
+    expect(t.provider.revoked).toEqual([]);
+    expect(await t.linked()).toBe(1);
+  });
+
+  it('退会：取り消しの失敗・トークンを読めない・KMS の失敗でも、退会は成功する。ログに値を出さない', async () => {
+    const cases: [string, (t: Awaited<ReturnType<typeof setup>>) => unknown, string?][] = [
+      [
+        '連携先の失敗',
+        (t) => {
+          t.provider.state.revokeError = new ExternalApiError(
+            'google-calendar',
+            'revoke',
+            'http',
+            400,
+          );
+        },
+        'google-calendar.revoke failed: http 400',
+      ],
+      [
+        'KMS の失敗',
+        (t) => {
+          t.cipherState.decryptError = new ExternalApiError('kms', 'decrypt', 'timeout');
+        },
+        'kms.decrypt failed: timeout',
+      ],
+      [
+        '読めない値',
+        (t) => t.repos.calendarIntegrations.update(U1, 'google', { tokenCiphertext: 'broken' }),
+      ],
+    ];
+    for (const [name, arrange, logged] of cases) {
+      const t = await setup();
+      await t.connect('google');
+      await arrange(t);
+      expect((await t.call('DELETE', '/api/account')).statusCode, name).toBe(204);
+      expect(await t.linked(), name).toBe(0);
+      expect(t.cognito.actions.at(-1), name).toBe(`deleteUser:${U1}:token-${U1}`);
+      if (logged) {
+        expect(t.logs(), name).toContain('calendar token revoke failed');
+        expect(t.logs(), name).toContain(logged);
+      }
+      expect(t.logs(), name).not.toMatch(SECRET_VALUES);
+      await app!.close();
+      app = undefined;
+      await clean();
+    }
+  });
+
+  it('退会：取り消しの応答が返らなくても、3秒で打ち切って退会を続ける', async () => {
+    const t = await setup();
+    await t.connect('google');
+    t.provider.client.revoke = () => new Promise(() => {});
+    const startedAt = Date.now();
+    expect((await t.call('DELETE', '/api/account')).statusCode).toBe(204);
+    const elapsed = Date.now() - startedAt;
+    expect(elapsed).toBeGreaterThanOrEqual(2900);
+    expect(elapsed).toBeLessThan(4500);
+    expect(await t.linked()).toBe(0);
+    expect(t.logs()).toContain('"reason":"timeout"');
+  }, 10_000);
 });
 
 describe('OAuth クライアントが未登録の環境（実物の組み立て）', () => {
