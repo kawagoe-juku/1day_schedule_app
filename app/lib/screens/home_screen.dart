@@ -7,6 +7,7 @@ import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../api/generated/api.dart';
 import '../plans/plan_providers.dart';
+import '../plans/plan_store.dart';
 import '../routing/app_router.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_frame.dart';
@@ -31,6 +32,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// 送信中（二重送信を防ぐ）
   bool _busy = false;
 
+  /// 確認の途中だった計画があるかを確かめている間（再読み込みの直後）
+  bool _restoring = true;
+
   /// 確認中の計画（確認質問カードを出している間だけ）
   Plan? _clarifying;
 
@@ -48,9 +52,49 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   PlansClient get _plans => ref.read(apiProvider).plans;
 
   @override
+  void initState() {
+    super.initState();
+    _restore();
+  }
+
+  @override
   void dispose() {
     _input.dispose();
     super.dispose();
+  }
+
+  /// 確認質問の途中で画面を離れた（再読み込みした）計画があれば、続きの確認カードを出す。
+  Future<void> _restore() async {
+    final id = await PlanStore.pendingPlanId();
+    if (id != null && mounted) {
+      try {
+        final plan = await runPlanRequest(
+          (token) => _plans.getPlan(planId: id, cancelToken: token),
+        );
+        if (!mounted) return;
+        if (plan.status == PlanStatus.clarifying &&
+            plan.clarification != null) {
+          // 「入力をやり直す」で、元の入力文から直せるようにする
+          _input.text = plan.inputText;
+          _clarifying = plan;
+        } else {
+          await PlanStore.setPendingPlanId(null);
+        }
+      } on Object catch (error) {
+        // 通信できないだけなら残し、次に開いたときにもう一度確かめる
+        const temporary = {ApiErrorKind.network, ApiErrorKind.timeout};
+        if (!temporary.contains(ApiException.from(error).kind)) {
+          await PlanStore.setPendingPlanId(null);
+        }
+      }
+    }
+    if (mounted) setState(() => _restoring = false);
+  }
+
+  /// 確認カードを閉じ、途中の計画を忘れる。
+  void _leaveClarification() {
+    _clarifying = null;
+    PlanStore.setPendingPlanId(null);
   }
 
   void _generate() {
@@ -103,15 +147,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     rememberPurchaseItems(ref, plan);
     switch (plan.status) {
       case PlanStatus.completed:
+        PlanStore.setPendingPlanId(null);
         context.go(AppRoutes.planResult('${plan.id}'));
       case PlanStatus.clarifying when plan.clarification != null:
+        // 再読み込みしても続きから答えられるよう、計画の ID を覚える
+        PlanStore.setPendingPlanId(plan.id);
         setState(() {
           _clarifying = plan;
           _error = notice;
         });
       default:
         setState(() {
-          _clarifying = null;
+          _leaveClarification();
           _error = '計画を作れませんでした';
           _errorDetails = plan.warnings;
         });
@@ -136,7 +183,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             setState(() => _homeNotSet = true);
           case 'PLAN_EXPIRED':
             setState(() {
-              _clarifying = null;
+              _leaveClarification();
               _error = '対象日を過ぎたため、続けられません。もう一度入力してください';
             });
           case 'TOKEN_MISMATCH' || 'STATE_MISMATCH' || 'CONCURRENT_UPDATE'
@@ -148,7 +195,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     _plans.getPlan(planId: clarifying.id, cancelToken: token),
               );
               if (latest.status == PlanStatus.error) {
-                if (mounted) setState(() => _clarifying = null);
+                if (mounted) setState(_leaveClarification);
               } else {
                 _show(latest, notice: '確認の内容が更新されました。もう一度回答してください');
               }
@@ -158,6 +205,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           default:
             setState(() => _error = failure.message);
         }
+      case ApiErrorKind.notFound when clarifying != null:
+        setState(() {
+          _leaveClarification();
+          _error = '確認の途中の計画が見つかりません。もう一度入力してください';
+        });
       default:
         setState(() => _failure = failure);
     }
@@ -166,7 +218,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final wide = MediaQuery.sizeOf(context).width >= AppSizes.wideBreakpoint;
-    final main = _clarifying == null ? _buildInput() : _buildClarification();
+    final main = _restoring
+        ? const Center(child: CircularProgressIndicator())
+        : _clarifying == null
+        ? _buildInput()
+        : _buildClarification();
     final shortcuts = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -275,7 +331,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           onPressed: _busy
               ? null
               : () => setState(() {
-                  _clarifying = null;
+                  _leaveClarification();
                   _error = null;
                   _failure = null;
                 }),

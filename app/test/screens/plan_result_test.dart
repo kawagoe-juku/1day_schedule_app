@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:ai_schedule_app/api/generated/api.dart';
 import 'package:ai_schedule_app/plans/plan_providers.dart';
+import 'package:ai_schedule_app/plans/plan_store.dart';
 import 'package:ai_schedule_app/routing/app_router.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:ai_schedule_app/widgets/plan_timeline.dart';
@@ -366,8 +367,33 @@ void main() {
       tester,
       plan: planJson(status: 'clarifying', clarification: clarificationJson()),
     );
-    expect(find.textContaining('この計画は確認の途中です'), findsOneWidget);
+    expect(find.text('この計画は確認の途中です。ホームで続きの確認に答えてください'), findsOneWidget);
     expect(find.byKey(const Key('revise-input')), findsNothing);
+
+    // ホームへ進むと、その計画の確認カードが出る
+    await tester.tap(find.text('ホームへ'));
+    await tester.pumpAndSettle();
+    expectScreen('ホーム');
+    expect(find.text('「打ち合わせ」について、開始の時刻を教えてください'), findsOneWidget);
+    expect(await PlanStore.pendingPlanId(), 12);
+  });
+
+  testWidgets('再読み込みのあとも、ブラウザに残した買う品目を出し、修正のときに送る', (tester) async {
+    final env = TestEnvironment()..addUser(signedIn: true);
+    env.stored['plan.purchaseItems.12'] =
+        '[{"sourceId":"s1","items":["カレーの食材"]}]';
+    env.planHandler = (r) => planResponse(r, _plan());
+    await pumpApp(tester, env: env, initialLocation: '/plans/12');
+
+    await _tap(tester, 'expand-5');
+    expect(find.text('買うもの：カレーの食材'), findsOneWidget);
+    await _revise(tester, 'パンも買う');
+    expect(bodyOf(_sent(env).single)['purchaseItems'], [
+      {
+        'sourceId': 's1',
+        'items': ['カレーの食材'],
+      },
+    ]);
   });
 
   testWidgets('作れなかった計画は、理由を出す', (tester) async {

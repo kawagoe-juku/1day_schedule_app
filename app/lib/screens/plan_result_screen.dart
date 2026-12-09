@@ -8,6 +8,7 @@ import '../api/api_exception.dart';
 import '../api/generated/api.dart';
 import '../plans/plan_map_data.dart';
 import '../plans/plan_providers.dart';
+import '../plans/plan_store.dart';
 import '../routing/app_router.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_frame.dart';
@@ -210,7 +211,13 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
   }
 
   /// 計画を出せないとき（見つからない・確認の途中・作れなかった）
-  Widget _buildUnavailable(String message, [List<String> details = const []]) {
+  ///
+  /// [resumeId] があれば、ホームでその計画の確認質問の続きを出す。
+  Widget _buildUnavailable(
+    String message, {
+    List<String> details = const [],
+    int? resumeId,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -218,7 +225,10 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
         for (final detail in details) Text('・$detail'),
         const SizedBox(height: 16),
         FilledButton(
-          onPressed: () => context.go(AppRoutes.home),
+          onPressed: () async {
+            if (resumeId != null) await PlanStore.setPendingPlanId(resumeId);
+            if (mounted) context.go(AppRoutes.home);
+          },
           child: const Text('ホームへ'),
         ),
       ],
@@ -227,10 +237,13 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
 
   Widget _buildPlan(Plan plan) {
     if (plan.status == PlanStatus.clarifying) {
-      return _buildUnavailable('この計画は確認の途中です。ホームで入力し直してください');
+      return _buildUnavailable(
+        'この計画は確認の途中です。ホームで続きの確認に答えてください',
+        resumeId: plan.id,
+      );
     }
     if (plan.status != PlanStatus.completed) {
-      return _buildUnavailable('計画を作れませんでした', plan.warnings);
+      return _buildUnavailable('計画を作れませんでした', details: plan.warnings);
     }
     final wide = MediaQuery.sizeOf(context).width >= AppSizes.wideBreakpoint;
     final mapsKey = ref.watch(googleMapsKeyProvider);

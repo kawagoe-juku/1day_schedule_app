@@ -7,6 +7,7 @@ import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../api/generated/api.dart';
 import '../widgets/maps_script.dart';
+import 'plan_store.dart';
 
 /// 計画の API（生成・回答・修正・項目の削除）を待つ時間の上限（要件：15秒）。サーバは13秒で打ち切る。
 const planRequestTimeout = Duration(seconds: 15);
@@ -29,9 +30,18 @@ Future<Plan> runPlanRequest(Future<Plan> Function(CancelToken token) call) {
 }
 
 /// 行動計画。取り直すときは `ref.invalidate(planProvider(id))`。
-final planProvider = FutureProvider.autoDispose.family<Plan, int>(
-  (ref, id) => ref.watch(apiProvider).plans.getPlan(planId: id),
-);
+final planProvider = FutureProvider.autoDispose.family<Plan, int>((
+  ref,
+  id,
+) async {
+  // 再読み込みのあとは、ブラウザに残した買う品目を読み戻す
+  final memory = ref.read(purchaseItemsProvider);
+  if (!memory.containsKey(id)) {
+    final stored = await PlanStore.purchaseItems(id);
+    if (stored != null) memory.putIfAbsent(id, () => stored);
+  }
+  return ref.watch(apiProvider).plans.getPlan(planId: id);
+});
 
 /// 地図に使う、ブラウザ用の Google Maps のキー。未設定・取得できないときは null（簡易地図にする）。
 final googleMapsKeyProvider = FutureProvider<String?>((ref) async {
@@ -47,8 +57,8 @@ final googleMapsKeyProvider = FutureProvider<String?>((ref) async {
   }
 });
 
-/// 計画 ID ごとの買う品目。サーバは保存しないので、画面が持っておき、修正のときに送り返す
-/// （再読み込みで消える）。
+/// 計画 ID ごとの買う品目。サーバは保存しないので、画面が持っておき、修正のときに送り返す。
+/// 再読み込みしても使えるよう、ブラウザにも残す（[PlanStore]）。
 final purchaseItemsProvider = Provider<Map<int, List<PlanPurchaseItemsItem>>>(
   (ref) => {},
 );
@@ -56,7 +66,9 @@ final purchaseItemsProvider = Provider<Map<int, List<PlanPurchaseItemsItem>>>(
 /// 応答に買う品目があれば、覚えておく。
 void rememberPurchaseItems(WidgetRef ref, Plan plan) {
   final items = plan.purchaseItems;
-  if (items != null) ref.read(purchaseItemsProvider)[plan.id] = items;
+  if (items == null) return;
+  ref.read(purchaseItemsProvider)[plan.id] = items;
+  unawaited(PlanStore.savePurchaseItems(plan.id, items));
 }
 
 /// 日本時間の HH:mm（ブラウザの時刻帯に依存させない）。

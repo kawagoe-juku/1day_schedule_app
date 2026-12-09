@@ -12,6 +12,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api/fake_http_adapter.dart';
 import 'auth/fake_auth_service.dart';
@@ -23,6 +24,9 @@ const testPassword = 'Password1';
 class TestEnvironment {
   final auth = FakeAuthService();
   final activity = MemoryActivityStore();
+
+  /// 起動の時点でブラウザに残っている値（shared_preferences。キーは `flutter.` を付けない）
+  final stored = <String, Object>{};
 
   /// 現在時刻（テストの中で進められる）
   DateTime now = DateTime(2026, 11, 11, 12);
@@ -338,6 +342,8 @@ Future<TestEnvironment> pumpApp(
   String initialLocation = '/',
 }) async {
   final environment = env ?? (TestEnvironment()..addUser(signedIn: true));
+  // ブラウザに残す値（確認の途中の計画・買う品目）。テストごとに [TestEnvironment.stored] から始める
+  SharedPreferences.setMockInitialValues(environment.stored);
   tester.view.physicalSize = Size(width, 844);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
