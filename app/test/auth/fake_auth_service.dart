@@ -125,6 +125,22 @@ class FakeAuthService implements AuthService {
     final user = users[email];
     if (user != null) users[email] = (password: newPassword, confirmed: true);
   }
+
+  @override
+  Future<void> requestEmailChange({required String email}) async {
+    _record('requestEmailChange:$email');
+    if (users.containsKey(email)) {
+      throw const AuthFailure(AuthFailureKind.emailAlreadyUsed);
+    }
+  }
+
+  @override
+  Future<void> confirmEmailChange({required String code}) async {
+    _record('confirmEmailChange:$code');
+    if (code != validCode) {
+      throw const AuthFailure(AuthFailureKind.codeMismatch);
+    }
+  }
 }
 
 /// メモリ上の「最後に操作した時刻」。

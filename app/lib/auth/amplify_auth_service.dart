@@ -140,6 +140,22 @@ class AmplifyAuthService implements AuthService {
       confirmationCode: code,
     );
   });
+
+  @override
+  Future<void> requestEmailChange({required String email}) => _guard(() async {
+    await Amplify.Auth.updateUserAttribute(
+      userAttributeKey: AuthUserAttributeKey.email,
+      value: email,
+    );
+  });
+
+  @override
+  Future<void> confirmEmailChange({required String code}) => _guard(() async {
+    await Amplify.Auth.confirmUserAttribute(
+      userAttributeKey: AuthUserAttributeKey.email,
+      confirmationCode: code,
+    );
+  });
 }
 
 /// Amplify の例外を [AuthFailure] にそろえる。
@@ -159,7 +175,9 @@ AuthFailureKind authFailureKindOf(Object error) => switch (error) {
   // 未登録のメールアドレスも、Cognito の設定（存在を教えない）によりここに来る
   AuthNotAuthorizedException() ||
   UserNotFoundException() => AuthFailureKind.invalidCredentials,
-  UsernameExistsException() => AuthFailureKind.emailAlreadyUsed,
+  // AliasExists：ほかの利用者が使っているメールアドレスへ変更しようとした
+  UsernameExistsException() ||
+  AliasExistsException() => AuthFailureKind.emailAlreadyUsed,
   InvalidPasswordException() => AuthFailureKind.invalidPassword,
   CodeMismatchException() => AuthFailureKind.codeMismatch,
   ExpiredCodeException() => AuthFailureKind.codeExpired,

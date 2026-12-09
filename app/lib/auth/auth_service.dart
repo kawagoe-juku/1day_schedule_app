@@ -3,7 +3,7 @@ enum AuthFailureKind {
   /// メールアドレスまたはパスワードが違う（未登録のメールアドレスも同じ扱い）
   invalidCredentials,
 
-  /// 登録済みのメールアドレスでサインアップしようとした
+  /// 登録済みのメールアドレスでサインアップしようとした・登録済みのアドレスへ変更しようとした
   emailAlreadyUsed,
 
   /// パスワードが決まり（8文字以上・大文字・小文字・数字）を満たさない
@@ -126,4 +126,11 @@ abstract interface class AuthService {
     required String code,
     required String newPassword,
   });
+
+  /// ログイン中の利用者のメールアドレスを変える。成功すると、確認コードが新しいアドレスに届く。
+  /// 確認が済むまでは、元のアドレスでログインする。
+  Future<void> requestEmailChange({required String email});
+
+  /// 確認コードで、メールアドレスの変更を確定する。
+  Future<void> confirmEmailChange({required String code});
 }

@@ -130,7 +130,8 @@ export async function requestJson<T>(
 
     let json: unknown;
     try {
-      json = JSON.parse(text);
+      // 本文の無い成功（Cognito の DeleteUser など）は undefined として、応答の形の確かめに渡す
+      json = text === '' ? undefined : JSON.parse(text);
     } catch {
       throw fail('invalid_response', undefined, 'not json');
     }

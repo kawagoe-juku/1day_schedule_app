@@ -174,7 +174,54 @@ describe('findStores', () => {
       options,
     );
     expect(searches.map((s) => s.query)).toEqual(['マツモトキヨシ ドラッグストア', '無印良品']);
+    // チェーンの指定があっても、種類で絞る。other は絞らない
+    expect(searches.map((s) => s.includedType)).toEqual(['drugstore', undefined]);
     expect(candidates).toEqual([]);
+  });
+
+  it('店の種類ごとに、Google の種類で絞って検索する', async () => {
+    const { maps, searches } = fakeMaps({ search: () => [] });
+    const categories = [
+      'supermarket',
+      'drugstore',
+      'convenience',
+      'home_center',
+      'bakery',
+      'restaurant',
+    ] as const;
+    await findStores(
+      maps,
+      categories.map((category) => ({ id: category, category, chain: null })),
+      [anchors[0]!],
+      options,
+    );
+    expect(searches.map((s) => [s.query, s.includedType])).toEqual([
+      ['スーパー', 'supermarket'],
+      ['ドラッグストア', 'drugstore'],
+      ['コンビニ', 'convenience_store'],
+      ['ホームセンター', 'home_improvement_store'],
+      ['パン屋', 'bakery'],
+      ['レストラン', 'restaurant'],
+    ]);
+  });
+
+  it('種類で絞れない検索（other）では、営業時間が分からない地点を候補にしない', async () => {
+    const chainOnly = [{ id: 's1', category: 'other' as const, chain: '無印良品' }];
+    const { maps } = fakeMaps({
+      search: ({ near }) => (near === HOME ? [place('渋谷２丁目２４−２４', north(HOME, 100))] : []),
+    });
+    const none = await findStores(maps, chainOnly, anchors, options);
+    expect(none.candidates).toEqual([]);
+    expect(none.stats.s1).toMatchObject({ returned: 1, noHours: 1, closed: 0 });
+
+    // 営業を確かめられた店は、これまでどおり候補になる
+    const open = await findStores(
+      fakeMaps({ search: () => [place('無印良品 駅前', north(HOME, 100), allDay)] }).maps,
+      chainOnly,
+      [anchors[0]!],
+      options,
+    );
+    expect(open.candidates.map((c) => c.store.name)).toEqual(['無印良品 駅前']);
   });
 
   it('置ける場所が無ければ、候補も失敗も無し', async () => {

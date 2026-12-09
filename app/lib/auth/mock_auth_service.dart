@@ -76,4 +76,11 @@ class MockAuthService implements AuthService {
     required String code,
     required String newPassword,
   }) async {}
+
+  // メールアドレスは変えない（変えると、別の利用者のトークンになる）。確認コードは何でも通る
+  @override
+  Future<void> requestEmailChange({required String email}) async {}
+
+  @override
+  Future<void> confirmEmailChange({required String code}) async {}
 }

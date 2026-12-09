@@ -198,6 +198,14 @@ describe('Google Maps クライアント：正常', () => {
       openNow: true,
       locationBias: { circle: { center: { latitude: 35.658, longitude: 139.7016 }, radius: 800 } },
     });
+
+    // 種類を渡すと、その種類の場所だけに絞る（渡さなければ、上のとおり付けない）
+    await client.searchPlaces({ query: 'ドラッグストア', includedType: 'drugstore' });
+    expect(api.calls[1]?.body).toMatchObject({
+      textQuery: 'ドラッグストア',
+      includedType: 'drugstore',
+      strictTypeFiltering: true,
+    });
     expect(api.calls[0]?.headers.get('x-goog-fieldmask')).toContain('places.id');
   });
 

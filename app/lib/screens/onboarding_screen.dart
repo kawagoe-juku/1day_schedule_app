@@ -7,12 +7,12 @@ import '../api/api_exception.dart';
 import '../api/generated/api.dart';
 import '../auth/auth_service.dart';
 import '../auth/session_controller.dart';
+import '../profile/profile_fields.dart';
 import '../profile/profile_providers.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_frame.dart';
 import '../widgets/async_value_view.dart';
 import '../widgets/form_field_frame.dart';
-import '../widgets/suggestion_field.dart';
 import 'legal_dialog.dart';
 
 /// 2.2.1 初回オンボーディング画面（6ステップ）。
@@ -76,10 +76,7 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
   String? _homeError;
 
   // Step2 よく使う駅
-  final _stationInput = TextEditingController();
-  late final List<FrequentStation> _stations = [
-    ...widget.initial.frequentStations,
-  ];
+  late List<FrequentStation> _stations = widget.initial.frequentStations;
   String? _stationError;
 
   // Step3 徒歩速度・準備時間
@@ -114,7 +111,6 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
     _headingFocus.dispose();
     _homeFocus.dispose();
     _homeAddress.dispose();
-    _stationInput.dispose();
     _preparationTime.dispose();
     super.dispose();
   }
@@ -245,35 +241,6 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
     });
   }
 
-  Future<List<AddressSuggestionListItemsItem>> _searchAddresses(
-    String query,
-  ) async =>
-      (await ref.read(apiProvider).profile.suggestAddresses(q: query)).items;
-
-  Future<List<StationSuggestionListItemsItem>> _searchStations(
-    String query,
-  ) async =>
-      (await ref.read(apiProvider).profile.suggestStations(q: query)).items;
-
-  void _addStation(StationSuggestionListItemsItem station) {
-    setState(() {
-      if (_stations.length >= maxFrequentStations) {
-        _stationError = 'よく使う駅は$maxFrequentStations件まで登録できます。これ以上は追加できません';
-      } else if (_stations.any((s) => s.stationCode == station.stationCode)) {
-        _stationError = '「${station.stationName}」は登録済みです';
-      } else {
-        _stations.add(
-          FrequentStation(
-            stationCode: station.stationCode,
-            stationName: station.stationName,
-          ),
-        );
-        _stationError = null;
-        _stationInput.clear();
-      }
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
     final stepNumber = _step + 1;
@@ -380,96 +347,48 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
     'Step 6: 利用同意',
   ];
 
-  static const _homeLabel = '自宅住所';
-  static const _stationLabel = 'よく使う駅';
-
   Widget _buildHomeStep() {
-    return FormFieldFrame(
-      label: _homeLabel,
-      required: true,
+    return HomeAddressField(
+      fieldKey: const Key('onboarding-home-address'),
+      controller: _homeAddress,
+      focusNode: _homeFocus,
       errorText: _homeError,
-      labelsChild: false,
-      footer: const _Hint('住所を入力し、表示された候補から選んでください。出発時刻と経路の計算に使います。'),
-      child: SuggestionField<AddressSuggestionListItemsItem>(
-        fieldKey: const Key('onboarding-home-address'),
-        controller: _homeAddress,
-        focusNode: _homeFocus,
-        semanticLabel: FormFieldFrame.semanticLabelOf(
-          _homeLabel,
-          required: true,
-        ),
-        // 文字は入っているが候補を選んでいないとき（保存時に住所を確認できず戻されたときなど）は、
-        // 入力欄に移っただけで候補を出す
-        searchOnFocus: _homePlaceId == null,
-        onSubmitted: _next,
-        maxLength: homeAddressMaxLength,
-        hintText: '例：東京都千代田区丸の内1丁目',
-        search: _searchAddresses,
-        itemLabel: (item) => item.description,
-        onChanged: (_) {
-          // 書き換えたら、前に選んだ候補は無効にする（住所と座標がずれないように）
-          if (_homePlaceId != null || _homeError != null) {
-            setState(() {
-              _homePlaceId = null;
-              _homeError = null;
-            });
-          }
-        },
-        onSelected: (item) => setState(() {
-          _homeAddress.text = item.description;
-          _homePlaceId = item.placeId;
-          _homeError = null;
-        }),
-      ),
+      hint: '住所を入力し、表示された候補から選んでください。出発時刻と経路の計算に使います。',
+      // 文字は入っているが候補を選んでいないとき（保存時に住所を確認できず戻されたときなど）は、
+      // 入力欄に移っただけで候補を出す
+      searchOnFocus: _homePlaceId == null,
+      onSubmitted: _next,
+      onTyped: () {
+        // 書き換えたら、前に選んだ候補は無効にする（住所と座標がずれないように）
+        if (_homePlaceId != null || _homeError != null) {
+          setState(() {
+            _homePlaceId = null;
+            _homeError = null;
+          });
+        }
+      },
+      onSelected: (placeId) => setState(() {
+        _homePlaceId = placeId;
+        _homeError = null;
+      }),
     );
   }
 
   Widget _buildStationStep() {
-    return FormFieldFrame(
-      label: _stationLabel,
+    return FrequentStationsField(
+      fieldKey: const Key('onboarding-station'),
+      stations: _stations,
       errorText: _stationError,
-      labelsChild: false,
-      footer: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _Hint(
-            '駅名を入力し、候補から選ぶと登録されます（${_stations.length}/$maxFrequentStations件）。'
-            '登録しなくても先へ進めます。',
-          ),
-          if (_stations.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final station in _stations)
-                  InputChip(
-                    label: Text(station.stationName),
-                    deleteButtonTooltipMessage: '${station.stationName}を削除',
-                    onDeleted: () => setState(() {
-                      _stations.remove(station);
-                      _stationError = null;
-                    }),
-                  ),
-              ],
-            ),
-          ],
-        ],
-      ),
-      child: SuggestionField<StationSuggestionListItemsItem>(
-        fieldKey: const Key('onboarding-station'),
-        controller: _stationInput,
-        semanticLabel: FormFieldFrame.semanticLabelOf(_stationLabel),
-        maxLength: stationNameMaxLength,
-        hintText: '例：新宿',
-        search: _searchStations,
-        itemLabel: (item) => item.stationName,
-        itemDetail: (item) => item.prefecture,
-        onChanged: (_) {
-          if (_stationError != null) setState(() => _stationError = null);
-        },
-        onSelected: _addStation,
-      ),
+      hint:
+          '駅名を入力し、候補から選ぶと登録されます（${_stations.length}/$maxFrequentStations件）。'
+          '登録しなくても先へ進めます。',
+      onTyped: () {
+        if (_stationError != null) setState(() => _stationError = null);
+      },
+      onChanged: (stations) => setState(() {
+        _stations = stations;
+        _stationError = null;
+      }),
     );
   }
 
@@ -497,7 +416,7 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
         FormFieldFrame(
           label: '準備時間（分）',
           errorText: _preparationTimeError,
-          footer: const _Hint(
+          footer: const FieldHint(
             '外出の準備にかかる時間の目安です（$preparationTimeMin〜$preparationTimeMax分）。',
           ),
           child: TextField(
@@ -545,7 +464,7 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
         ),
         const SizedBox(height: 4),
         // 補足は選択肢のグループの外に置く（グループの読み上げ名に混ざらないように）
-        const _Hint('行動計画を作るときに重視する方針です。あとから設定画面で変更できます。'),
+        const FieldHint('行動計画を作るときに重視する方針です。あとから設定画面で変更できます。'),
       ],
     );
   }
@@ -567,7 +486,7 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
           child: Text('Outlook カレンダー連携'),
         ),
         const SizedBox(height: 8),
-        const _Hint('カレンダー連携は準備中です。連携しなくても先へ進めます。'),
+        const FieldHint('カレンダー連携は準備中です。連携しなくても先へ進めます。'),
       ],
     );
   }
@@ -676,21 +595,6 @@ class _ProgressBar extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-/// 入力欄の下に出す補足の文。
-class _Hint extends StatelessWidget {
-  const _Hint(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(
-      text,
-      style: const TextStyle(color: AppColors.textMuted, fontSize: 13),
     );
   }
 }

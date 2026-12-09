@@ -9,6 +9,7 @@ void main() {
       (AuthNotAuthorizedException('x'), AuthFailureKind.invalidCredentials),
       (UserNotFoundException('x'), AuthFailureKind.invalidCredentials),
       (UsernameExistsException('x'), AuthFailureKind.emailAlreadyUsed),
+      (AliasExistsException('x'), AuthFailureKind.emailAlreadyUsed),
       (InvalidPasswordException('x'), AuthFailureKind.invalidPassword),
       (CodeMismatchException('x'), AuthFailureKind.codeMismatch),
       (ExpiredCodeException('x'), AuthFailureKind.codeExpired),

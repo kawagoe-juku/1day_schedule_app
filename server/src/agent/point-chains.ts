@@ -7,6 +7,16 @@
  */
 import type { PointProgramCode } from '../db/repositories/point-program-repository.js';
 
+/** 画面に出す名前。並びは、設定画面に出す順 */
+export const POINT_PROGRAM_NAMES: Record<PointProgramCode, string> = {
+  rakuten: '楽天ポイント',
+  vpoint: 'Vポイント',
+  dpoint: 'dポイント',
+  ponta: 'Ponta',
+  waon: 'WAON POINT',
+  nanaco: 'nanaco',
+};
+
 export const POINT_CHAINS: Record<PointProgramCode, readonly string[]> = {
   rakuten: [
     'ファミリーマート',

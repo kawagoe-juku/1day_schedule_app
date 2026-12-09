@@ -45,6 +45,19 @@ export const STORE_LABEL = {
 } as const;
 export type StoreCategory = keyof typeof STORE_LABEL;
 
+/**
+ * 店の種類と、Google の場所の種類（Places API (New) の Table A）。店の検索を、この種類に絞る。
+ * other（種類の分からない買い物）は、絞らない
+ */
+export const STORE_TYPE: Partial<Record<StoreCategory, string>> = {
+  supermarket: 'supermarket',
+  drugstore: 'drugstore',
+  convenience: 'convenience_store',
+  home_center: 'home_improvement_store',
+  bakery: 'bakery',
+  restaurant: 'restaurant',
+};
+
 /** 仮定の文（最大3件、各80文字） */
 const assumptions = z
   .array(aiText(80))
