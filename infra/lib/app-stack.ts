@@ -36,7 +36,13 @@ import { API_PATHS, REPO_ROOT, lookupZone, removalPolicyOf, toRetentionDays } fr
 import { BEDROCK_MODEL_ID, PROJECT, type StageConfig } from './config.js';
 import { DATABASE_NAME } from './data-stack.js';
 import { APP_PORT } from './network-stack.js';
-import { EXTERNAL_SECRETS, originVerifySecretName, type ExternalSecret } from './secrets.js';
+import {
+  EXTERNAL_SECRETS,
+  integrationSecretPrefix,
+  oauthClientSecretName,
+  originVerifySecretName,
+  type ExternalSecret,
+} from './secrets.js';
 
 /** ALB のヘルスチェック先（DB に触れないエンドポイント） */
 const HEALTH_CHECK_PATH = '/api/health';
@@ -132,6 +138,12 @@ export class AppStack extends Stack {
       // DB 名は秘密ではないので通常の環境変数で渡す（ホスト・ユーザー・パスワードはシークレットから。ポートは既定の 5432）
       DB_NAME: DATABASE_NAME,
     };
+    // カレンダー連携（サーバだけが使う）。OAuth クライアントは名前だけを渡し、サーバが使うときに読む
+    const googleOAuthSecret = oauthClientSecretName(stage, 'google');
+    const microsoftOAuthSecret = oauthClientSecretName(stage, 'microsoft');
+    const integrationPrefix = integrationSecretPrefix(stage);
+    const secretArn = (name: string) =>
+      `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${name}`;
     const dbSecrets = {
       DB_HOST: EcsSecret.fromSecretsManager(props.dbSecret, 'host'),
       DB_USER: EcsSecret.fromSecretsManager(props.dbSecret, 'username'),
@@ -147,6 +159,10 @@ export class AppStack extends Stack {
         ...environment,
         // 起動時に未適用のマイグレーションを適用してから受付を始める（失敗した版は起動せず、前の版に戻る）
         DB_MIGRATE_ON_START: 'true',
+        PUBLIC_BASE_URL: `https://${appDomain}`,
+        INTEGRATION_SECRET_PREFIX: integrationPrefix,
+        GOOGLE_OAUTH_SECRET_NAME: googleOAuthSecret,
+        MS_OAUTH_SECRET_NAME: microsoftOAuthSecret,
       },
       secrets: {
         ...dbSecrets,
@@ -165,6 +181,29 @@ export class AppStack extends Stack {
           'arn:aws:bedrock:ap-northeast-1::foundation-model/anthropic.*',
           'arn:aws:bedrock:ap-northeast-3::foundation-model/anthropic.*',
         ],
+      }),
+    );
+
+    // カレンダー連携：OAuth クライアント2つは読むだけ（末尾の6文字は Secrets Manager が付ける）。
+    // 利用者のトークンは、この環境の integration/ 以下だけを作成・読み書き・削除できる。
+    taskDefinition.addToTaskRolePolicy(
+      new PolicyStatement({
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: [
+          secretArn(`${googleOAuthSecret}-??????`),
+          secretArn(`${microsoftOAuthSecret}-??????`),
+        ],
+      }),
+    );
+    taskDefinition.addToTaskRolePolicy(
+      new PolicyStatement({
+        actions: [
+          'secretsmanager:CreateSecret',
+          'secretsmanager:GetSecretValue',
+          'secretsmanager:PutSecretValue',
+          'secretsmanager:DeleteSecret',
+        ],
+        resources: [secretArn(`${integrationPrefix}*`)],
       }),
     );
 

@@ -81,6 +81,7 @@ describe('AppStack', () => {
       };
     };
     const c = td.Properties.ContainerDefinitions[0]!;
+    const envOf = (name: string) => c.Environment.find((e) => e.Name === name)?.Value;
     expect(c.PortMappings[0]!.ContainerPort).toBe(3000);
     expect(c.Secrets.map((s) => s.Name).sort()).toEqual([
       'DB_HOST',
@@ -105,19 +106,29 @@ describe('AppStack', () => {
     expect(c.Environment.find((e) => e.Name === 'DB_MIGRATE_ON_START')?.Value).toBe('true');
     // パスワードなどの値を環境変数に直接書いていない
     expect(envNames.some((n) => /PASSWORD|KEY$/.test(n))).toBe(false);
+    // カレンダー連携：OAuth クライアントは名前だけを渡す（ECS の secrets で注入すると、未登録のときに起動できない）
+    expect(envOf('PUBLIC_BASE_URL')).toBe('https://dev.super-ai-schedule-app.com');
+    expect(envOf('INTEGRATION_SECRET_PREFIX')).toBe('ai-schedule-app/dev/integration/');
+    expect(envOf('GOOGLE_OAUTH_SECRET_NAME')).toBe('ai-schedule-app/google-oauth-client');
+    expect(envOf('MS_OAUTH_SECRET_NAME')).toBe('ai-schedule-app/microsoft-oauth-client');
   });
 
-  it('タスクロールは Bedrock（jp. の Claude）と ECS Exec 用の通信だけ', () => {
-    const taskDef = Object.values(dev.findResources('AWS::ECS::TaskDefinition'))[0] as {
-      Properties: { TaskRoleArn: { 'Fn::GetAtt': [string, string] } };
-    };
+  // サーバのタスクロール（アプリ自身の権限）に付いた文
+  const taskRoleStatements = (t: Template) => {
+    const taskDef = Object.values(t.findResources('AWS::ECS::TaskDefinition')).find((td) =>
+      (td as { Properties: { Family: string } }).Properties.Family.endsWith('-server'),
+    ) as { Properties: { TaskRoleArn: { 'Fn::GetAtt': [string, string] } } };
     const taskRoleId = taskDef.Properties.TaskRoleArn['Fn::GetAtt'][0];
-    const statements = policies(dev)
+    return policies(t)
       .filter((p) => p.Properties.Roles.some((r) => r.Ref === taskRoleId))
       .flatMap((p) => p.Properties.PolicyDocument.Statement);
+  };
+
+  it('タスクロールは Bedrock（jp. の Claude）・カレンダー連携のシークレット・ECS Exec 用の通信だけ', () => {
+    const statements = taskRoleStatements(dev);
     const actions = statements.flatMap((s) => s.Action);
     // ECS Exec を有効にすると、CDK が通信（ssmmessages）の権限を付ける
-    expect(actions.every((a) => /^(bedrock|ssmmessages):/.test(a))).toBe(true);
+    expect(actions.every((a) => /^(bedrock|ssmmessages|secretsmanager):/.test(a))).toBe(true);
     const bedrock = statements.find((s) => JSON.stringify(s.Action).includes('bedrock'))!;
     expect(bedrock.Action).toEqual([
       'bedrock:InvokeModel',
@@ -130,10 +141,48 @@ describe('AppStack', () => {
     expect(resources).not.toMatch(/bedrock:\*:|inference-profile\/\*"/); // 全リージョン・全プロファイルを許可していない
   });
 
+  it('タスクロールが触れるシークレットは、OAuth クライアント2つ（読むだけ）とその環境の連携トークンだけ', () => {
+    const arn = (name: string) =>
+      `arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:${name}`;
+    const secretStatements = (t: Template) =>
+      taskRoleStatements(t)
+        .filter((s) => JSON.stringify(s.Action).includes('secretsmanager:'))
+        .map((s) => ({ actions: [s.Action].flat().sort(), resources: [s.Resource].flat() }));
+    const tokenActions = [
+      'secretsmanager:CreateSecret',
+      'secretsmanager:DeleteSecret',
+      'secretsmanager:GetSecretValue',
+      'secretsmanager:PutSecretValue',
+    ];
+    expect(secretStatements(dev)).toEqual([
+      {
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: [
+          arn('ai-schedule-app/google-oauth-client-??????'),
+          arn('ai-schedule-app/microsoft-oauth-client-??????'),
+        ],
+      },
+      { actions: tokenActions, resources: [arn('ai-schedule-app/dev/integration/*')] },
+    ]);
+    // 本番は本番の名前だけ（dev のトークンや、DB・外部 API キーのシークレットには届かない）
+    expect(secretStatements(prod)).toEqual([
+      {
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: [
+          arn('ai-schedule-app/prod/google-oauth-client-??????'),
+          arn('ai-schedule-app/prod/microsoft-oauth-client-??????'),
+        ],
+      },
+      { actions: tokenActions, resources: [arn('ai-schedule-app/prod/integration/*')] },
+    ]);
+  });
+
   it('実行ロールは注入するシークレット（DB・外部 API キー2つ）だけを読める', () => {
+    const own = new Set(taskRoleStatements(dev));
     const resources = policies(dev)
       .flatMap((p) => p.Properties.PolicyDocument.Statement)
-      .filter((s) => JSON.stringify(s.Action).includes('secretsmanager:GetSecretValue'))
+      .filter((s) => !own.has(s))
+      .filter((s) => JSON.stringify(s.Action).includes('secretsmanager:'))
       .flatMap((s) => s.Resource);
     expect(resources).toHaveLength(3);
     expect(JSON.stringify(resources)).not.toContain('"*"');
@@ -293,6 +342,13 @@ describe('AppStack', () => {
         ),
       );
       expect(bedrock).toHaveLength(1);
+      // カレンダー連携のシークレットの権限も、サーバのタスクロールだけ
+      const tokens = policies(enabled).filter((p) =>
+        p.Properties.PolicyDocument.Statement.some((s) =>
+          [s.Action].flat().includes('secretsmanager:PutSecretValue'),
+        ),
+      );
+      expect(tokens).toHaveLength(1);
 
       // Scheduler のロールが動かせるのは、バッチのタスク定義だけ
       const logicalId = (name: string) =>
