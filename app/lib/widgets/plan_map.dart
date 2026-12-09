@@ -250,11 +250,11 @@ class _MapPainter extends CustomPainter {
         maxLines: 1,
         ellipsis: '…',
       )..layout(maxWidth: 120);
-      // ラベルは、枠からはみ出さない位置に置く
-      final dx = math.max(
-        0.0,
-        math.min(center.dx + 9, size.width - label.width),
-      );
+      // ラベルはピンの右に置く。枠からはみ出すときは左に置く
+      final right = center.dx + 9;
+      final dx = right + label.width <= size.width
+          ? right
+          : math.max(0.0, center.dx - 9 - label.width);
       label.paint(canvas, Offset(dx, center.dy - label.height / 2));
     }
   }

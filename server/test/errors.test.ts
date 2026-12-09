@@ -28,6 +28,27 @@ describe('共通エラー形式', () => {
     });
   });
 
+  it('本文の無い DELETE に知らない Content-Type が付いていても受け付ける（本番は 415 のまま）', async () => {
+    const request = {
+      method: 'DELETE',
+      url: '/api/test-delete',
+      headers: { 'content-type': 'application/octet-stream' },
+    } as const;
+    const app = await start();
+    app.delete('/api/test-delete', { config: { public: true } }, async () => ({ ok: true }));
+    expect((await app.inject(request)).statusCode).toBe(200);
+    await app.close();
+
+    const production = await buildApp({
+      config: { ...config, NODE_ENV: 'production' },
+      logger: false,
+    });
+    production.delete('/api/test-delete', { config: { public: true } }, async () => ({ ok: true }));
+    const res = await production.inject(request);
+    await production.close();
+    expect(res.statusCode).toBe(415);
+  });
+
   it('AppErrorはステータスとコードをそのまま返す', async () => {
     const app = await start();
     app.get('/api/test-rate', { config: { public: true } }, async () => {

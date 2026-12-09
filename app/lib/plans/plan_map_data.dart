@@ -78,7 +78,8 @@ List<LatLng> decodePolyline(String encoded) {
       result |= (byte & 0x1f) << shift;
       shift += 5;
     } while (byte >= 0x20 && index < encoded.length);
-    return result.isOdd ? ~(result >> 1) : result >> 1;
+    // ビットの反転（~）は使わない（ブラウザでは符号なし 32 ビットになり、負の値を作れない）
+    return result.isOdd ? -(result >> 1) - 1 : result >> 1;
   }
 
   while (index < encoded.length) {

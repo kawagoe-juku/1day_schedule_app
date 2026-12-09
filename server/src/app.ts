@@ -104,6 +104,14 @@ export async function buildApp({
     },
   });
 
+  if (config.NODE_ENV !== 'production') {
+    // 手元の画面の開発サーバ（flutter run の転送）は、本文の無い DELETE も「本文あり・種類なし」
+    // （Transfer-Encoding: chunked）で送ってくる。415 にならないよう、知らない種類は本文なしとして受け付ける
+    app.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, _body, done) =>
+      done(null, undefined),
+    );
+  }
+
   app.addHook('onSend', async (request, reply) => {
     reply.header('x-request-id', request.id);
   });
