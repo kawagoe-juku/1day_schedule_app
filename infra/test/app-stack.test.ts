@@ -108,7 +108,12 @@ describe('AppStack', () => {
     expect(envNames.some((n) => /PASSWORD|KEY$/.test(n))).toBe(false);
     // カレンダー連携：OAuth クライアントは名前だけを渡す（ECS の secrets で注入すると、未登録のときに起動できない）
     expect(envOf('PUBLIC_BASE_URL')).toBe('https://dev.super-ai-schedule-app.com');
-    expect(envOf('INTEGRATION_SECRET_PREFIX')).toBe('ai-schedule-app/dev/integration/');
+    // トークンの暗号化に使う鍵は ARN で渡す（鍵そのものは KMS の外に出ない）
+    const [keyId] = Object.keys(dev.findResources('AWS::KMS::Key'));
+    expect(c.Environment.find((e) => e.Name === 'INTEGRATION_KMS_KEY_ID')?.Value).toEqual({
+      'Fn::GetAtt': [keyId, 'Arn'],
+    });
+    expect(envNames).not.toContain('INTEGRATION_SECRET_PREFIX');
     expect(envOf('GOOGLE_OAUTH_SECRET_NAME')).toBe('ai-schedule-app/google-oauth-client');
     expect(envOf('MS_OAUTH_SECRET_NAME')).toBe('ai-schedule-app/microsoft-oauth-client');
   });
@@ -124,11 +129,11 @@ describe('AppStack', () => {
       .flatMap((p) => p.Properties.PolicyDocument.Statement);
   };
 
-  it('タスクロールは Bedrock（jp. の Claude）・カレンダー連携のシークレット・ECS Exec 用の通信だけ', () => {
+  it('タスクロールは Bedrock（jp. の Claude）・カレンダー連携（OAuth クライアントの読み取りと鍵）・ECS Exec 用の通信だけ', () => {
     const statements = taskRoleStatements(dev);
     const actions = statements.flatMap((s) => s.Action);
     // ECS Exec を有効にすると、CDK が通信（ssmmessages）の権限を付ける
-    expect(actions.every((a) => /^(bedrock|ssmmessages|secretsmanager):/.test(a))).toBe(true);
+    expect(actions.every((a) => /^(bedrock|ssmmessages|secretsmanager|kms):/.test(a))).toBe(true);
     const bedrock = statements.find((s) => JSON.stringify(s.Action).includes('bedrock'))!;
     expect(bedrock.Action).toEqual([
       'bedrock:InvokeModel',
@@ -141,19 +146,13 @@ describe('AppStack', () => {
     expect(resources).not.toMatch(/bedrock:\*:|inference-profile\/\*"/); // 全リージョン・全プロファイルを許可していない
   });
 
-  it('タスクロールが触れるシークレットは、OAuth クライアント2つ（読むだけ）とその環境の連携トークンだけ', () => {
+  it('タスクロールが触れるシークレットは、OAuth クライアント2つ（読むだけ）だけ。integration/ 以下の権限は無い', () => {
     const arn = (name: string) =>
       `arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:${name}`;
     const secretStatements = (t: Template) =>
       taskRoleStatements(t)
         .filter((s) => JSON.stringify(s.Action).includes('secretsmanager:'))
         .map((s) => ({ actions: [s.Action].flat().sort(), resources: [s.Resource].flat() }));
-    const tokenActions = [
-      'secretsmanager:CreateSecret',
-      'secretsmanager:DeleteSecret',
-      'secretsmanager:GetSecretValue',
-      'secretsmanager:PutSecretValue',
-    ];
     expect(secretStatements(dev)).toEqual([
       {
         actions: ['secretsmanager:GetSecretValue'],
@@ -162,9 +161,8 @@ describe('AppStack', () => {
           arn('ai-schedule-app/microsoft-oauth-client-??????'),
         ],
       },
-      { actions: tokenActions, resources: [arn('ai-schedule-app/dev/integration/*')] },
     ]);
-    // 本番は本番の名前だけ（dev のトークンや、DB・外部 API キーのシークレットには届かない）
+    // 本番は本番の名前だけ（dev のものや、DB・外部 API キーのシークレットには届かない）
     expect(secretStatements(prod)).toEqual([
       {
         actions: ['secretsmanager:GetSecretValue'],
@@ -173,8 +171,65 @@ describe('AppStack', () => {
           arn('ai-schedule-app/prod/microsoft-oauth-client-??????'),
         ],
       },
-      { actions: tokenActions, resources: [arn('ai-schedule-app/prod/integration/*')] },
     ]);
+    // 利用者ごとのシークレットを作る・書く・消す権限は、どのロールにも無い
+    for (const t of [dev, prod]) {
+      const all = JSON.stringify(policies(t));
+      expect(all).not.toMatch(/secretsmanager:(CreateSecret|PutSecretValue|DeleteSecret)/);
+      expect(all).not.toContain('/integration/');
+    }
+  });
+
+  it('カレンダー連携の鍵（KMS）は環境ごとに1つ。自動ローテーションは無効（費用を月 $1 に固定）', () => {
+    for (const [t, stage, policy] of [
+      [dev, 'dev', 'Delete'],
+      [prod, 'prod', 'Retain'],
+    ] as const) {
+      t.resourceCountIs('AWS::KMS::Key', 1);
+      // 対称鍵（既定）。消す環境でも、7日は取り消せる
+      t.hasResource('AWS::KMS::Key', {
+        Properties: { EnableKeyRotation: false, PendingWindowInDays: 7 },
+        DeletionPolicy: policy,
+        UpdateReplacePolicy: policy,
+      });
+      const key = Object.values(t.findResources('AWS::KMS::Key'))[0] as {
+        Properties: { KeySpec?: string; KeyUsage?: string };
+      };
+      expect(key.Properties.KeySpec ?? 'SYMMETRIC_DEFAULT').toBe('SYMMETRIC_DEFAULT');
+      expect(key.Properties.KeyUsage ?? 'ENCRYPT_DECRYPT').toBe('ENCRYPT_DECRYPT');
+      t.resourceCountIs('AWS::KMS::Alias', 1);
+      t.hasResourceProperties('AWS::KMS::Alias', {
+        AliasName: `alias/ai-schedule-app/${stage}/integration-token`,
+      });
+    }
+  });
+
+  it('鍵を使えるのはサーバのタスクロールだけ：データキーをもらう・戻すの2つ、この鍵だけ、暗号化コンテキストの条件つき', () => {
+    for (const t of [dev, prod]) {
+      const [keyId] = Object.keys(t.findResources('AWS::KMS::Key'));
+      const kms = taskRoleStatements(t).filter((s) => JSON.stringify(s.Action).includes('kms:'));
+      expect(kms).toEqual([
+        {
+          Action: ['kms:Decrypt', 'kms:GenerateDataKey'],
+          Effect: 'Allow',
+          Resource: { 'Fn::GetAtt': [keyId, 'Arn'] },
+          Condition: { StringEquals: { 'kms:EncryptionContext:purpose': 'calendar-token' } },
+        },
+      ]);
+      // ほかのロール（実行ロール・バッチ・Scheduler）には、KMS の権限が無い
+      const withKms = policies(t).filter((p) =>
+        p.Properties.PolicyDocument.Statement.some((s) =>
+          JSON.stringify(s.Action).includes('kms:'),
+        ),
+      );
+      expect(withKms).toHaveLength(1);
+      // 鍵のポリシーは、アカウントの IAM に委ねる既定のものだけ（特定のロール・外部のアカウントを足していない）
+      const key = Object.values(t.findResources('AWS::KMS::Key'))[0] as {
+        Properties: { KeyPolicy: { Statement: { Action: unknown; Principal: unknown }[] } };
+      };
+      expect(key.Properties.KeyPolicy.Statement).toHaveLength(1);
+      expect(JSON.stringify(key.Properties.KeyPolicy.Statement[0]!.Principal)).toContain(':root');
+    }
   });
 
   it('実行ロールは注入するシークレット（DB・外部 API キー2つ）だけを読める', () => {
@@ -342,10 +397,10 @@ describe('AppStack', () => {
         ),
       );
       expect(bedrock).toHaveLength(1);
-      // カレンダー連携のシークレットの権限も、サーバのタスクロールだけ
+      // カレンダー連携の鍵（KMS）の権限も、サーバのタスクロールだけ（バッチには付けない）
       const tokens = policies(enabled).filter((p) =>
         p.Properties.PolicyDocument.Statement.some((s) =>
-          [s.Action].flat().includes('secretsmanager:PutSecretValue'),
+          [s.Action].flat().includes('kms:Decrypt'),
         ),
       );
       expect(tokens).toHaveLength(1);
