@@ -10,8 +10,9 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { ExternalApiError } from '../adapters/http.js';
 import { CALENDAR_PROVIDERS } from '../adapters/integration-secrets.js';
+import { tokenAad } from '../adapters/token-cipher.js';
 import { jstDate, toIso } from '../agent/time.js';
-import type { CalendarDeps } from '../calendar-sync.js';
+import { REVOKE_TIMEOUT_MS, withinDeadline, type CalendarDeps } from '../calendar-sync.js';
 import type { Db } from '../db/client.js';
 import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
 import { repositories } from '../db/repositories/index.js';
@@ -186,38 +187,29 @@ export async function integrationRoutes(
         });
         // リフレッシュトークンが無いと、1時間で使えなくなる
         if (!tokens.refreshToken) return fail('no_refresh_token');
-        // 連携のたびに新しい保存先を作る（前の連携のものは、行を書き換えたあとで消す）
-        const previous = await repos.calendarIntegrations.findByProvider(state.u, provider);
-        const secretName = calendar.secrets.newName(state.u, provider);
-        await calendar.secrets.create(secretName, {
-          refreshToken: tokens.refreshToken,
-          accessToken: tokens.accessToken,
-          expiresAt: new Date(now().getTime() + tokens.expiresInSeconds * 1000).toISOString(),
+        const tokenCiphertext = await calendar.cipher.encrypt(
+          {
+            refreshToken: tokens.refreshToken,
+            accessToken: tokens.accessToken,
+            expiresAt: new Date(now().getTime() + tokens.expiresInSeconds * 1000).toISOString(),
+          },
+          tokenAad(state.u, provider),
+        );
+        // 再連携では、行の上書きで前のトークンが消える。前の連携（別のアカウントかもしれない）の
+        // 取り込み済みの予定も、行の書き換えと一緒に消す。最終取得の時刻も空に戻る（upsert）
+        await calendar.db.transaction(async (tx) => {
+          const inTx = repositories(tx);
+          const row = await inTx.calendarIntegrations.upsert({
+            userId: state.u,
+            provider,
+            tokenCiphertext,
+            scope: client.scope,
+          });
+          await inTx.calendarEvents.deleteByIntegration(row.id);
+          // 連携したら、予定を計画に使う（「カレンダー予定の利用」の同意をオンにする。再連携でも同じ。
+          // 解除してもオフには戻さない。使いたくなければ、設定でオフにできる）
+          await inTx.users.update(state.u, { calendarUsageConsent: true });
         });
-        try {
-          // 再連携では、前の連携（別のアカウントかもしれない）の取り込み済みの予定を、行の書き換えと一緒に消す。
-          // 最終取得の時刻も空に戻る（upsert）
-          await calendar.db.transaction(async (tx) => {
-            const inTx = repositories(tx);
-            const row = await inTx.calendarIntegrations.upsert({
-              userId: state.u,
-              provider,
-              secretName,
-              scope: client.scope,
-            });
-            await inTx.calendarEvents.deleteByIntegration(row.id);
-          });
-        } catch (error) {
-          // 行を作れなかった（この間に退会したなど）ら、置いたシークレットを残さない
-          await calendar.secrets.delete(secretName).catch(() => {});
-          throw error;
-        }
-        if (previous) {
-          // 再連携：前の保存先はもう使わない。消せなくても、連携そのものは済んでいる
-          await calendar.secrets.delete(previous.secretName).catch(() => {
-            request.log.warn({ provider }, 'previous calendar secret not deleted');
-          });
-        }
       } catch (error) {
         // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
         return fail(
@@ -233,8 +225,7 @@ export async function integrationRoutes(
   );
 
   /**
-   * 解除。連携先での取り消し（Google だけ。失敗しても続ける）→ シークレット → 行（予定も CASCADE で消える）の順。
-   * シークレットの削除で失敗したら 502 を返し、行を残す（もう一度解除できる）
+   * 解除。連携先での取り消し（Google だけ。失敗しても・3秒を超えても続ける）→ 行（トークンも、予定も CASCADE で消える）の順
    */
   app.delete('/api/integrations/:provider', async (request, reply) => {
     if (!request.user) throw unauthorized();
@@ -243,17 +234,25 @@ export async function integrationRoutes(
     const repos = db && repositories(db);
     const row = await repos?.calendarIntegrations.findByProvider(userId, provider);
     if (repos && row) {
-      if (calendar) {
-        const client = await calendar.provider(provider);
-        if (client?.revoke) {
-          try {
-            const tokens = await calendar.secrets.get(row.secretName);
-            if (tokens) await client.revoke(tokens.refreshToken);
-          } catch {
-            request.log.warn({ provider }, 'calendar token revoke failed');
+      const revoke = async (signal: AbortSignal) => {
+        try {
+          const client = await calendar?.provider(provider);
+          if (calendar && client?.revoke) {
+            const tokens = await calendar.cipher.decrypt(
+              row.tokenCiphertext,
+              tokenAad(userId, provider),
+              signal,
+            );
+            // 期限を過ぎていたら、取り消しを始めない（遅れて届いた取り消しが、その間の再連携の許可まで消さないように）
+            if (tokens && !signal.aborted) await client.revoke(tokens.refreshToken, signal);
           }
+        } catch {
+          if (!signal.aborted) request.log.warn({ provider }, 'calendar token revoke failed');
         }
-        await calendar.secrets.delete(row.secretName);
+      };
+      // 待ちきれなければ、取り消しをあきらめて行を消す（期限のあとは、取り消しの要求を送らない・中断する）
+      if (!(await withinDeadline(revoke, REVOKE_TIMEOUT_MS))) {
+        request.log.warn({ provider, reason: 'timeout' }, 'calendar token revoke failed');
       }
       await repos.calendarIntegrations.delete(userId, provider);
     }

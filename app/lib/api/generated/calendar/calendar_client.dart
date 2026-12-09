@@ -145,8 +145,8 @@ class CalendarClient {
 
   /// 外部連携を解除する
   ///
-  /// トークン（Secrets Manager）と予定キャッシュを削除する。Google は連携先の許可も取り消す。
-  /// トークンの削除に失敗したときは `502` を返し、連携は残る（もう一度解除できる）。
+  /// トークン（DB に暗号化して保存したもの）と予定キャッシュを削除する。Google は連携先の許可も取り消す
+  /// （取り消しに失敗しても、解除は `204` で完了する）。
   Future<void> deleteIntegration({
     Map<String, Object?> extra = const {
       "openapi.servers": [
@@ -195,6 +195,7 @@ class CalendarClient {
   /// ブラウザのリダイレクトで呼ばれるためJWTは不要。`state`（乱数）と開始時の Cookie（署名つき・10分）で、
   /// 開始したユーザー・ブラウザと照合する。成功・拒否・失敗のどれでも、Webアプリの設定画面
   /// （`/settings`。固定）へ302でリダイレクトする。
+  /// 成功したときは、設定の「カレンダー予定の利用」の同意（`calendarUsageConsent`）もオンにする。
   Future<void> integrationCallback({
     Map<String, Object?> extra = const {
       "openapi.servers": [

@@ -17,7 +17,9 @@ TypeScript の CDK アプリ。ルートの npm workspaces に含まれる。ア
 - **カレンダー連携の OAuth クライアント**：Secrets Manager に次を登録する（名前の規則は外部 API キーと同じ。手順は [`docs/setup/calendar-integration.md`](../docs/setup/calendar-integration.md)）。**ECS の `secrets` では注入しない**（注入すると未登録のときにサーバが起動できないため）。サーバは名前だけを環境変数で受け取り、使うときに読む。未登録の間は「連携する」だけが使えず（501）、登録後は再デプロイなしで使える。
   - `ai-schedule-app/google-oauth-client`（キー `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`）
   - `ai-schedule-app/microsoft-oauth-client`（キー `MS_CLIENT_ID`・`MS_CLIENT_SECRET`）
-  - 利用者ごとのトークンは、サーバが `ai-schedule-app/<stage>/integration/<userId>/<provider>/<連携ごとの乱数>` として作り、解除・再連携・退会で消す（連携1つにつき月 $0.40）。サーバのタスクロールが触れるのは、上の2つ（読むだけ）とこの `integration/` 以下だけ。
+  - 利用者ごとのトークンは Secrets Manager には置かない。App スタックが作る KMS の鍵（`alias/ai-schedule-app/<stage>/integration-token`。月 $1、手作業なし）で暗号化して、DB に置く。サーバのタスクロールは、上の2つのシークレット（読むだけ）と、この鍵の `GenerateDataKey`・`Decrypt`（暗号化コンテキスト `purpose=calendar-token` のときだけ）を使える。
+  - 鍵の自動ローテーションは無効にしてある（費用を月 $1 に固定するため）。有効にするには `lib/app-stack.ts` の `INTEGRATION_KEY_ROTATION` を `true` にする（1年ごとに＋$1、最大 $3/月。古い暗号文はそのまま読める）。
+  - **鍵を消すと、保存済みのトークンは二度と読めない**（利用者は再連携が要る）。`retainOnDelete` の環境では、スタックを消しても鍵は残る。それ以外の環境でも、削除は7日の待ち時間のあとに行われる。
 - **CDK CLI**：`cdk` コマンドはグローバルに導入したもの（`npm i -g aws-cdk`）を使う。自動デプロイは `npx aws-cdk@2` を使う。
 - テスト（vitest）も `cdk.json` の推奨設定（feature flags）で synth する（`vitest.config.ts`）。
 
@@ -132,6 +134,7 @@ curl -H "Authorization: Bearer $TOKEN" https://dev.super-ai-schedule-app.com/api
 - **CloudFront → ALB のヘッダー**（`X-Origin-Verify`、シークレット `ai-schedule-app/<stage>/origin-verify`）：値はデプロイ時に CloudFront と ALB の両方へ読み込まれる。手で値を変えると両者が食い違い `/api` が 404 になるため、ローテーションはしない。変えるときは App と Web を続けてデプロイする。
 - **証明書の受け渡し**：CloudFront 用証明書（us-east-1）は、CertCloudFront の出力値を東京の Web スタックが参照する。証明書を作り直すと ARN が変わるので、続けて Web もデプロイする。この参照は CloudFormation が依存を守らないため、削除は Web → CertCloudFront の順に行う。
 - **dev の作り直し**：シークレットは削除後も最大30日は同じ名前で作れない。すぐ作り直すときは `aws secretsmanager delete-secret --secret-id <名前> --force-delete-without-recovery` で完全に削除する。
+  - App スタックを消すと、連携トークンの鍵は 7 日の削除待ちになる。保存済みのトークンを読めるようにしたい場合は、その間に KMS で削除を取り消す。取り消さなければ、利用者は再連携が要る。
 - **RDS の CA 証明書**：`server/Dockerfile` はビルド時に AWS の CA バンドルを取得し、checksum で検証する。AWS がバンドルを更新するとビルドが失敗するので、新しい checksum（`sha256sum`）に差し替える。
 - **削除バッチの定期実行**：作成から7日を過ぎたメモと、前日以前のカレンダー予定を消すバッチ（`server/src/batch/cleanup.ts`）。`lib/config.ts` の `app.cleanupSchedule` を `true` にした環境にだけ、EventBridge Scheduler（毎日 03:00 日本時間）とバッチ用の ECS タスク定義（サーバと同じイメージ・DB のシークレットだけ）ができる。いまは3環境とも無効で、AWS のリソースは増えない。
   - 有効にすると増える費用（概算）：Scheduler は無料枠内（月30回）。Fargate は 0.25 vCPU・0.5 GB を1日1分弱で、月に数円未満。dev は、止まっていた Aurora が毎日1回起きるぶん（月に数十円程度）。stg・prod は DB が常時起動なので増えない。

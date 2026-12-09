@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AIスケジュール外出支援サービス API
-  version: 0.5.0
+  version: 0.6.0
   description: |
     Webアプリ（Flutter Web）向けのREST API。単一のサーバで `/api/*`（APIサービス）と
     `/agent/*`（AI連携基盤）を提供する。
@@ -29,8 +29,10 @@ info:
     - ログイン状態の確認のため `GET /api/session`（トークンの利用者と有効期限）を追加。DB を使わない。
     - ログイン失敗によるアカウントロック：要件は「なし」だが、Cognito 標準の連続失敗時の一時停止
       （数秒〜数分で自動解除）は無効にできないため受け入れる。
-    - 無操作1日でのセッション終了：Cognito のリフレッシュトークンの有効期間（ログインから1日）で代用する。
-      最後の操作からではなく、ログインから1日で再ログインが必要になる。
+    - セッションの終了：次の2つのうち、早いほう。
+      画面は、無操作が24時間続くとログアウトする（要件 3.3.1 のとおり。変更なし）。
+      Cognito のリフレッシュトークンの有効期間は、ログインから30日（2026-12-09 の決定で、1日から変更した）。
+      操作を続けていても、ログインから30日で再ログインが必要になる。
 servers:
   - url: /
     description: 同一オリジン（CloudFront経由）
@@ -677,8 +679,8 @@ paths:
       operationId: deleteIntegration
       summary: 外部連携を解除する
       description: |
-        トークン（Secrets Manager）と予定キャッシュを削除する。Google は連携先の許可も取り消す。
-        トークンの削除に失敗したときは `502` を返し、連携は残る（もう一度解除できる）。
+        トークン（DB に暗号化して保存したもの）と予定キャッシュを削除する。Google は連携先の許可も取り消す
+        （取り消しに失敗しても、解除は `204` で完了する）。
       responses:
         '204':
           description: 解除した（未連携でも204）
@@ -686,8 +688,6 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '502':
-          $ref: '#/components/responses/ExternalServiceError'
   /api/integrations/{provider}/callback:
     parameters:
       - $ref: '#/components/parameters/Provider'
@@ -699,6 +699,7 @@ paths:
         ブラウザのリダイレクトで呼ばれるためJWTは不要。`state`（乱数）と開始時の Cookie（署名つき・10分）で、
         開始したユーザー・ブラウザと照合する。成功・拒否・失敗のどれでも、Webアプリの設定画面
         （`/settings`。固定）へ302でリダイレクトする。
+        成功したときは、設定の「カレンダー予定の利用」の同意（`calendarUsageConsent`）もオンにする。
       security: []
       parameters:
         - name: code

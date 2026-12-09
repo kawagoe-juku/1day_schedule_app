@@ -36,10 +36,6 @@ export function oauthClientSecretName(
   return stage === 'dev' ? `ai-schedule-app/${name}` : `ai-schedule-app/${stage}/${name}`;
 }
 
-/** 利用者ごとの連携トークンのシークレット名の前半（サーバが `<userId>/<provider>` を続けて作る） */
-export const integrationSecretPrefix = (stage: string): string =>
-  `ai-schedule-app/${stage}/integration/`;
-
 /** DB の認証情報（Data スタックが自動生成する） */
 export const dbSecretName = (stage: string): string => `ai-schedule-app/${stage}/db`;
 

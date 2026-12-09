@@ -262,7 +262,7 @@ describe('リポジトリ', () => {
       repos().calendarIntegrations.upsert({
         userId: U1,
         provider: 'google',
-        secretName: `integration/${U1}/google`,
+        tokenCiphertext: `cipher-${U1}`,
         scope: 'calendar.readonly',
       });
     const event = (calendarIntegrationId: number, externalEventId: string, start: string) => ({

@@ -24,6 +24,7 @@ import {
   TargetType,
 } from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import { PolicyStatement } from 'aws-cdk-lib/aws-iam';
+import { Key } from 'aws-cdk-lib/aws-kms';
 import { Schedule, ScheduleExpression } from 'aws-cdk-lib/aws-scheduler';
 import { EcsRunFargateTask } from 'aws-cdk-lib/aws-scheduler-targets';
 import { LogGroup } from 'aws-cdk-lib/aws-logs';
@@ -38,7 +39,6 @@ import { DATABASE_NAME } from './data-stack.js';
 import { APP_PORT } from './network-stack.js';
 import {
   EXTERNAL_SECRETS,
-  integrationSecretPrefix,
   oauthClientSecretName,
   originVerifySecretName,
   type ExternalSecret,
@@ -50,6 +50,12 @@ const HEALTH_CHECK_PATH = '/api/health';
 export const originDomain = (appDomain: string): string => `origin.${appDomain}`;
 /** CloudFront だけが ALB への要求に付けるヘッダー（値は Secrets Manager で自動生成） */
 export const ORIGIN_VERIFY_HEADER = 'X-Origin-Verify';
+/**
+ * カレンダー連携の鍵（KMS）の自動ローテーション（年1回）。
+ * 費用を月 $1 に固定するため無効にしている（有効にすると、1年ごとに＋$1、最大 $3/月）。
+ * true にするだけで有効になる（古い暗号文は、そのまま復号できる）
+ */
+const INTEGRATION_KEY_ROTATION = false;
 
 export interface AppStackProps extends StackProps {
   readonly config: StageConfig;
@@ -141,7 +147,15 @@ export class AppStack extends Stack {
     // カレンダー連携（サーバだけが使う）。OAuth クライアントは名前だけを渡し、サーバが使うときに読む
     const googleOAuthSecret = oauthClientSecretName(stage, 'google');
     const microsoftOAuthSecret = oauthClientSecretName(stage, 'microsoft');
-    const integrationPrefix = integrationSecretPrefix(stage);
+    // 利用者ごとのトークンは、この鍵で暗号化して DB に置く（鍵は KMS の外に出ない）。
+    // 鍵を消すと保存済みのトークンは読めなくなる（利用者は再連携が要る）ので、残す環境では残す
+    const integrationKey = new Key(this, 'IntegrationTokenKey', {
+      alias: `alias/ai-schedule-app/${stage}/integration-token`,
+      description: `Calendar integration token encryption (${stage})`,
+      enableKeyRotation: INTEGRATION_KEY_ROTATION,
+      removalPolicy: removalPolicyOf(retainOnDelete),
+      pendingWindow: Duration.days(7),
+    });
     const secretArn = (name: string) =>
       `arn:aws:secretsmanager:${this.region}:${this.account}:secret:${name}`;
     const dbSecrets = {
@@ -160,7 +174,7 @@ export class AppStack extends Stack {
         // 起動時に未適用のマイグレーションを適用してから受付を始める（失敗した版は起動せず、前の版に戻る）
         DB_MIGRATE_ON_START: 'true',
         PUBLIC_BASE_URL: `https://${appDomain}`,
-        INTEGRATION_SECRET_PREFIX: integrationPrefix,
+        INTEGRATION_KMS_KEY_ID: integrationKey.keyArn,
         GOOGLE_OAUTH_SECRET_NAME: googleOAuthSecret,
         MS_OAUTH_SECRET_NAME: microsoftOAuthSecret,
       },
@@ -184,8 +198,7 @@ export class AppStack extends Stack {
       }),
     );
 
-    // カレンダー連携：OAuth クライアント2つは読むだけ（末尾の6文字は Secrets Manager が付ける）。
-    // 利用者のトークンは、この環境の integration/ 以下だけを作成・読み書き・削除できる。
+    // カレンダー連携：OAuth クライアント2つは読むだけ（末尾の6文字は Secrets Manager が付ける）
     taskDefinition.addToTaskRolePolicy(
       new PolicyStatement({
         actions: ['secretsmanager:GetSecretValue'],
@@ -195,15 +208,13 @@ export class AppStack extends Stack {
         ],
       }),
     );
+    // トークンの暗号化：この鍵で、データキーをもらう・戻すだけ（Encrypt・ReEncrypt・鍵の管理は付けない）。
+    // サーバが付ける暗号化コンテキスト（固定値）のときだけ通す
     taskDefinition.addToTaskRolePolicy(
       new PolicyStatement({
-        actions: [
-          'secretsmanager:CreateSecret',
-          'secretsmanager:GetSecretValue',
-          'secretsmanager:PutSecretValue',
-          'secretsmanager:DeleteSecret',
-        ],
-        resources: [secretArn(`${integrationPrefix}*`)],
+        actions: ['kms:GenerateDataKey', 'kms:Decrypt'],
+        resources: [integrationKey.keyArn],
+        conditions: { StringEquals: { 'kms:EncryptionContext:purpose': 'calendar-token' } },
       }),
     );
 

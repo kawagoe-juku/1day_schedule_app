@@ -105,25 +105,25 @@ npm run dev:mock       # サーバ：MOCK_EXTERNAL=true
 npm run app:dev:mock   # 画面：--dart-define=MOCK_AUTH=true
 ```
 
-- サーバ（`MOCK_EXTERNAL=true`）：AI（Bedrock）・Google Maps・乗換案内・認証（Cognito）・カレンダー連携（Google・Outlook・Secrets Manager）をモックに替える。`server/.env` にキーがあっても実物は呼ばない。起動時のログに「モックで動かしています」と出る。
+- サーバ（`MOCK_EXTERNAL=true`）：AI（Bedrock）・Google Maps・乗換案内・認証（Cognito）・カレンダー連携（Google・Outlook・Secrets Manager・KMS）をモックに替える。`server/.env` にキーがあっても実物は呼ばない。起動時のログに「モックで動かしています」と出る。
   - AI は入力文を正規表現で粗く読む（時刻、「◯◯駅」、待ち合わせ・打ち合わせ・歯医者などの語、カレーの食材・牛乳・パン・洗剤などの買う物）。読み取りの質は実物と違う。
   - 場所は 東京・渋谷・新宿・品川・横浜 の各駅だけを知っている（ほかは近くの仮の候補を2件）。店は近くに2件（終日営業）。電車は「徒歩 → モック線 → 乗換 → モック中央線 → 徒歩」の固定の形。
   - 認証は `mock-` で始まるトークンをそのまま利用者の ID として通す。画面が作るトークンは `mock-<メールアドレスの英数字以外を - にした先頭24文字>-<メールアドレスのハッシュ16桁>`（メールアドレスが違えば別の利用者。64文字以内）。サーバは、メールアドレスとして利用者ごとに `<ID の mock- より後>@mock.invalid` を返す。
   - ブラウザ用の地図のキー（`GOOGLE_MAPS_BROWSER_KEY`）は、設定してあっても画面に返さない（簡易地図になる）。
-  - カレンダー連携は、同意画面を出さずにすぐ連携できる（設定画面の「Google カレンダーと連携」→ すぐ「カレンダーと連携しました」）。予定は、今日の2件（「（モック）定例ミーティング」10:00〜11:00・渋谷駅、終日の予定）と明日の1件（「（モック）歯医者」14:00〜15:00）。Outlook は件名に「Outlook」が入る。計画に使うには、設定画面で「カレンダー予定の利用に同意」をオンにして保存する。トークンはメモリに置くので、サーバを再起動すると次の計画の生成で「連携が切れました」になり、再連携を試せる。
+  - カレンダー連携は、同意画面を出さずにすぐ連携できる（設定画面の「Google カレンダーと連携」→ すぐ「カレンダーと連携しました」）。予定は、今日の2件（「（モック）定例ミーティング」10:00〜11:00・渋谷駅、終日の予定）と明日の1件（「（モック）歯医者」14:00〜15:00）。Outlook は件名に「Outlook」が入る。連携すると「カレンダー予定の利用に同意」がオンになり、次の計画から予定が使われる。トークンは、起動ごとに変わる手元の鍵で暗号化して DB に置くので、サーバを再起動すると次の計画の生成で「連携が切れました」になり、再連携を試せる。
 - 画面（`MOCK_AUTH=true`）：どのメールアドレス・パスワードでもログインできる。メールアドレスを変えると別の利用者になる（初回設定からやり直せる）。
 - 既定は OFF。認証を外す設定なので、`NODE_ENV=production` または `APP_STAGE` が `local` 以外（AWS 上は dev も該当）ではサーバが起動せず、画面は `APP_ENV=local` 以外では動かない。開発環境（dev）は常に実物で動く。
 - モックのサーバは、`HOST` の指定によらず、この端末（127.0.0.1）からだけ受け付ける。
 
 ## カレンダー連携（Google・Outlook）
 
-設定画面から連携すると、計画を作るたびに連携先から今日・明日の予定を取り直して、計画に反映する（同意「カレンダー予定の利用」がオンのときだけ）。
+設定画面から連携すると、計画を作るたびに連携先から今日・明日の予定を取り直して、計画に反映する（同意「カレンダー予定の利用」がオンのときだけ。連携すると同意もオンになる）。
 
 - OAuth は認可コード＋PKCE。読み取りだけのスコープ（Google `calendar.events.readonly`、Microsoft `Calendars.Read offline_access`）。戻り先は設定画面（`/settings?integration=connected|denied|error`）に固定。
-- トークンは Secrets Manager（`ai-schedule-app/<stage>/integration/<userId>/<provider>/<連携ごとの乱数>`）に置き、DB には名前だけを置く。解除・再連携・退会で消す。トークン・認可コード・state は、サーバのログにも応答にも出さない（ALB のアクセスログに残るものは `docs/setup/calendar-integration.md` の 5 章）。
+- トークンは暗号化して DB（`calendar_integration.token_ciphertext`）に置く。AES-256-GCM のエンベロープ暗号で、データキーは環境ごとの KMS の鍵（`alias/ai-schedule-app/<stage>/integration-token`）からもらう。利用者・連携先を AAD に入れるので、暗号文を別の行へ写しても読めない。解除・退会は行の削除で消え、再連携は上書きする。解除と退会では、Google 側の許可も取り消す（Microsoft には取り消しの API が無い）。平文のトークン・認可コード・state は、サーバのログにも応答にも出さない（ALB のアクセスログに残るものは `docs/setup/calendar-integration.md` の 5 章）。
 - OAuth クライアント（ID とシークレット）は Secrets Manager に手動で登録する（手順：[`docs/setup/calendar-integration.md`](docs/setup/calendar-integration.md)）。サーバは使うときに読むので、**未登録でもサーバは起動し、「連携する」だけが `501`（画面は「現在ご利用いただけません」）になる**。登録後は、再デプロイなしで1分ほどで使える。
-- 設定値（`server/src/config.ts`。AWS では App スタックが入れる）：`PUBLIC_BASE_URL`（リダイレクト URI と戻り先）、`INTEGRATION_SECRET_PREFIX`（未設定なら連携は使えない）、`GOOGLE_OAUTH_SECRET_NAME`・`MS_OAUTH_SECRET_NAME`。手元では設定せず、モックで動かす。
-- 実装：`server/src/routes/integrations.ts`（API）、`server/src/calendar-sync.ts`（取り込み）、`server/src/adapters/calendar-provider.ts`（連携先）、`server/src/adapters/integration-secrets.ts`（Secrets Manager）、`app/lib/widgets/calendar_integration_section.dart`（画面）。
+- 設定値（`server/src/config.ts`。AWS では App スタックが入れる）：`PUBLIC_BASE_URL`（リダイレクト URI と戻り先）、`INTEGRATION_KMS_KEY_ID`（トークンを暗号化する KMS の鍵。未設定なら連携は使えない）、`GOOGLE_OAUTH_SECRET_NAME`・`MS_OAUTH_SECRET_NAME`。手元では設定せず、モックで動かす。
+- 実装：`server/src/routes/integrations.ts`（API）、`server/src/calendar-sync.ts`（取り込み）、`server/src/adapters/calendar-provider.ts`（連携先）、`server/src/adapters/token-cipher.ts`（トークンの暗号化）、`server/src/adapters/integration-secrets.ts`（OAuth クライアントの読み取り）、`app/lib/widgets/calendar_integration_section.dart`（画面）。
 - 過ぎた日の予定は、削除バッチ（`npm run batch:cleanup`）が消す。定期実行は全環境で止めてあるので、それまでは `calendar_event` に残る（計画・API には出ない）。
 
 ## Feature Flag

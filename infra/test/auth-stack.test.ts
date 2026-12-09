@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
@@ -56,7 +57,7 @@ describe('AuthStack', () => {
       EnableTokenRevocation: true,
       AccessTokenValidity: 60,
       IdTokenValidity: 60,
-      RefreshTokenValidity: 1440,
+      RefreshTokenValidity: 43200,
       TokenValidityUnits: { AccessToken: 'minutes', IdToken: 'minutes', RefreshToken: 'minutes' },
     });
   });
@@ -79,4 +80,53 @@ describe('AuthStack', () => {
       '/schedule-app/dev/auth/web-client-id',
     ]);
   });
+
+  /**
+   * リフレッシュトークンを 1日 → 30日にした変更（2026-12-09）が、利用者プールの置き換えや
+   * クライアント ID の変化を起こさないことを、変更前のテンプレート（fixtures。変更前のコードで出力したもの）との
+   * 差分で確かめる。差分は UserPoolClient の RefreshTokenValidity の1か所だけ（CloudFormation では置き換えなしの更新）。
+   * 以後、Auth スタックを意図して変えるときは、その差分をここに足して、置き換えにならないことを確かめる
+   */
+  it.each(['dev', 'prod'] as const)(
+    '%s：変更前のテンプレートとの差分は、UserPoolClient の RefreshTokenValidity だけ',
+    (stage) => {
+      const before = JSON.parse(
+        readFileSync(
+          new URL(`./fixtures/auth-stack-${stage}.refresh-1day.json`, import.meta.url),
+          'utf8',
+        ),
+      ) as Record<string, unknown>;
+      const after = synth(stage).toJSON() as Record<string, unknown>;
+      /** 値の違う場所（パス）を、葉まで下りて集める */
+      const diff = (a: unknown, b: unknown, path: string): string[] => {
+        if (JSON.stringify(a) === JSON.stringify(b)) return [];
+        const isObject = (v: unknown): v is Record<string, unknown> =>
+          typeof v === 'object' && v !== null && !Array.isArray(v);
+        if (!isObject(a) || !isObject(b)) return [path];
+        return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((key) =>
+          diff(a[key], b[key], path ? `${path}.${key}` : key),
+        );
+      };
+      const resources = after.Resources as Record<string, { Type: string; Properties: object }>;
+      const idOf = (type: string) => {
+        const ids = Object.keys(resources).filter((id) => resources[id]!.Type === type);
+        expect(ids).toHaveLength(1);
+        return ids[0]!;
+      };
+      const clientId = idOf('AWS::Cognito::UserPoolClient');
+      expect(diff(before, after, '')).toEqual([
+        `Resources.${clientId}.Properties.RefreshTokenValidity`,
+      ]);
+      // 念のため：利用者プールの定義・論理 ID、クライアントの論理 ID は同じ
+      const beforeResources = before.Resources as typeof resources;
+      const poolId = idOf('AWS::Cognito::UserPool');
+      expect(beforeResources[poolId]).toEqual(resources[poolId]);
+      expect(Object.keys(beforeResources).sort()).toEqual(Object.keys(resources).sort());
+      expect(beforeResources[clientId]!.Properties).toMatchObject({ RefreshTokenValidity: 1440 });
+      expect(resources[clientId]!.Properties).toMatchObject({
+        RefreshTokenValidity: 43200,
+        TokenValidityUnits: { RefreshToken: 'minutes' },
+      });
+    },
+  );
 });

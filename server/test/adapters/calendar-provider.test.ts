@@ -6,7 +6,7 @@ import {
 } from '../../src/adapters/calendar-provider.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { mockCalendarProvider } from '../../src/adapters/mock.js';
-import { createFakeFetch, json, status } from '../helpers/fake-fetch.js';
+import { createFakeFetch, hang, json, status } from '../helpers/fake-fetch.js';
 
 const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
 const GOOGLE_EVENTS = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
@@ -404,6 +404,27 @@ describe('取り消し', () => {
     expect(Object.fromEntries(form())).toEqual({ token: 'REFRESH' });
     expect(api.calls[0]!.url.search).toBe('');
     expect(outlook.revoke).toBeUndefined();
+  });
+});
+
+describe('取り消しの打ち切り', () => {
+  it('打ち切り済みの合図では、取り消しの要求を送らない。途中で打ち切ると中断し、再試行しない', async () => {
+    const api = createFakeFetch();
+    const google = createGoogleCalendar(client, { fetch: api.fetch, retries: 2 });
+    api.on('POST', GOOGLE_REVOKE, hang);
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(google.revoke!('REFRESH', aborted.signal)).rejects.toBeInstanceOf(
+      ExternalApiError,
+    );
+    expect(api.calls).toEqual([]);
+
+    const controller = new AbortController();
+    const pending = google.revoke!('REFRESH', controller.signal).catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    expect(await pending).toBeInstanceOf(ExternalApiError);
+    expect(api.calls).toHaveLength(1);
   });
 });
 

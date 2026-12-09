@@ -37,8 +37,8 @@ export interface CalendarProviderClient {
   refresh(refreshToken: string): Promise<ProviderTokens>;
   /** from 以上 to 未満に重なる予定（取り消されたものを除く）。全ページを取り、途中で失敗したら全体を失敗にする */
   listEvents(accessToken: string, from: Date, to: Date): Promise<ProviderEvent[]>;
-  /** 連携先での許可の取り消し（Google だけ） */
-  revoke?(token: string): Promise<void>;
+  /** 連携先での許可の取り消し（Google だけ）。signal が打ち切られたら、要求を送らない・中断する・再試行しない */
+  revoke?(token: string, signal?: AbortSignal): Promise<void>;
 }
 
 /** トークンが連携先に拒否された（利用者が許可を取り消した・期限が切れた）。再連携が必要 */
@@ -226,7 +226,7 @@ function createProvider(
     },
     ...(spec.revokeUrl
       ? {
-          async revoke(tokenValue: string) {
+          async revoke(tokenValue: string, signal?: AbortSignal) {
             await requestJson(
               {
                 service,
@@ -235,6 +235,7 @@ function createProvider(
                 url: spec.revokeUrl!,
                 body: new URLSearchParams({ token: tokenValue }),
                 schema: z.unknown(),
+                signal,
               },
               http,
             );

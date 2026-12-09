@@ -13,12 +13,15 @@ import { removalPolicyOf } from './common.js';
 import { PROJECT, ssmPath, type StageConfig } from './config.js';
 
 /**
- * セッションの有効期間。要件「無操作1日でセッション終了」は、Cognito では
- * リフレッシュトークンの有効期間（発行から1日）で代用する（要件定義からの差分。API 仕様に記載）。
+ * セッションの有効期間。リフレッシュトークンは 30 日（発行から）。
+ * 要件 3.3.1 の無操作 24 時間のログアウトは画面側（app/lib/auth/session_controller.dart）が行い、変えていない。
+ * 以前はリフレッシュトークン 1 日でも代用していたが、前田さんの決定（2026-12-09）で 30 日にした。
+ * この値の変更は UserPoolClient の更新だけで済む（置き換えなし。クライアント ID は変わらない）。
+ * test/auth-stack.test.ts が、テンプレートの差分がこの1か所だけであることを確かめている。
  */
 const SESSION = {
   accessAndIdTokenHours: 1,
-  refreshTokenDays: 1,
+  refreshTokenDays: 30,
 } as const;
 
 export interface AuthStackProps extends StackProps {

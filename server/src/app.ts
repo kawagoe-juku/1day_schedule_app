@@ -94,7 +94,7 @@ export interface BuildAppOptions {
   records?: RecordRouteOptions;
   /**
    * カレンダー連携に使うもの（トークンの保管先・連携先）。連携が使えない環境では渡さない
-   * （「連携する」は 501、計画は保存済みの予定を読むだけ、退会では消すシークレットが無い）
+   * （「連携する」は 501、計画は保存済みの予定を読むだけ、退会では連携先の許可を取り消さない）
    */
   integrations?: CalendarDeps;
   logger?: FastifyServerOptions['logger'];
@@ -225,7 +225,7 @@ export async function buildApp({
   await app.register(accountRoutes, {
     db: records.db,
     cognito,
-    secrets: integrations?.secrets,
+    calendar: integrations,
   });
   await app.register(integrationRoutes, {
     db: records.db,

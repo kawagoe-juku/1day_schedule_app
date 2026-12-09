@@ -61,7 +61,7 @@ async function seedEverything(userId: string): Promise<number> {
   const integration = await repos.calendarIntegrations.upsert({
     userId,
     provider: 'google',
-    secretName: `integration/${userId}/google`,
+    tokenCiphertext: `cipher-${userId}`,
   });
   await repos.calendarEvents.upsertMany([
     {

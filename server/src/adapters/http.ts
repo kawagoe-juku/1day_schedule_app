@@ -66,6 +66,11 @@ export interface JsonRequest<T> {
   body?: unknown;
   /** 応答の形。合わなければ invalid_response にする */
   schema: z.ZodType<T>;
+  /**
+   * 呼び出し側からの打ち切り。打ち切られたら、進行中の要求を中断し、新しい要求（再試行を含む）を送らない
+   * （失敗の種類は timeout）
+   */
+  signal?: AbortSignal;
 }
 
 const DEFAULTS = { timeoutMs: 4000, retries: 1, retryDelayMs: 200 };
@@ -112,6 +117,8 @@ export async function requestJson<T>(
 
     let response: Response;
     let text: string;
+    // 打ち切られたあとは、送らない
+    if (request.signal?.aborted) throw fail('timeout');
     // 打ち切りの合図は変数で持ち、応答を待つ間に破棄されないようにする
     const timeout = AbortSignal.timeout(timeoutMs);
     const { body } = request;
@@ -127,12 +134,12 @@ export async function requestJson<T>(
           ...request.headers,
         },
         body: body === undefined ? undefined : form ? body.toString() : JSON.stringify(body),
-        signal: timeout,
+        signal: request.signal ? AbortSignal.any([timeout, request.signal]) : timeout,
       });
       // 本文の受信もタイムアウトの対象（途中で止まる応答を待ち続けない）
       text = await response.text();
     } catch (error) {
-      const timedOut = timeout.aborted || isTimeout(error);
+      const timedOut = timeout.aborted || request.signal?.aborted || isTimeout(error);
       record(timedOut ? 'timeout' : 'network_error');
       throw fail(timedOut ? 'timeout' : 'network');
     }
@@ -170,7 +177,12 @@ export async function requestJson<T>(
     try {
       return await attempt();
     } catch (error) {
-      if (!(error instanceof ExternalApiError) || !isRetryable(error) || tried >= retries) {
+      if (
+        !(error instanceof ExternalApiError) ||
+        !isRetryable(error) ||
+        tried >= retries ||
+        request.signal?.aborted
+      ) {
         throw error;
       }
       await sleep(retryDelayMs * 2 ** tried);
