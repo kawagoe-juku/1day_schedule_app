@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -20,7 +21,8 @@ class FakeHttpAdapter implements HttpClientAdapter {
         ),
       );
 
-  final ResponseBody Function(RequestOptions options) _handler;
+  /// 応答を返す。Future を返すと、遅い応答・返ってこない応答をまねられる
+  final FutureOr<ResponseBody> Function(RequestOptions options) _handler;
 
   final List<RequestOptions> requests = [];
 

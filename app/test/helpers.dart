@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:ai_schedule_app/api/api_client.dart';
@@ -28,6 +29,9 @@ class TestEnvironment {
   /// サーバが返すプロファイルの「初回設定が済んでいるか」
   bool onboardingCompleted = true;
 
+  /// `GET /api/config` が返す、ブラウザ用の地図のキー（無ければ項目なし）
+  String? googleMapsBrowserKey;
+
   /// true の間、`GET /api/config` を失敗させる
   bool configUnavailable = false;
 
@@ -52,7 +56,16 @@ class TestEnvironment {
   /// `PUT /api/profile` で最後に保存された内容（保存されていなければ null）
   Map<String, Object?>? savedProfile;
 
+  /// 計画の API（`/agent/plans` 以下）の応答。テストごとに差し替える
+  FutureOr<ResponseBody> Function(RequestOptions options)? planHandler;
+
   late final FakeHttpAdapter server = FakeHttpAdapter(_respond);
+
+  /// 計画の API への呼び出し（呼ばれた順）。
+  List<RequestOptions> get planRequests => [
+    for (final request in server.requests)
+      if (request.uri.path.startsWith('/agent/plans')) request,
+  ];
 
   /// [path] への呼び出し（呼ばれた順）。
   List<RequestOptions> requestsTo(String path, {String method = 'GET'}) => [
@@ -87,7 +100,11 @@ class TestEnvironment {
         })
       : FakeHttpAdapter.jsonResponse(200, {'items': items});
 
-  ResponseBody _respond(RequestOptions options) {
+  FutureOr<ResponseBody> _respond(RequestOptions options) {
+    if (planHandler case final handler?
+        when options.uri.path.startsWith('/agent/plans')) {
+      return handler(options);
+    }
     switch (options.uri.path) {
       case '/api/config':
         if (configUnavailable) {
@@ -102,6 +119,7 @@ class TestEnvironment {
             'userPoolId': 'ap-northeast-1_TestPool1',
             'webClientId': 'test-web-client',
           },
+          'googleMapsBrowserKey': ?googleMapsBrowserKey,
         });
       case '/api/profile':
         if (options.headers['Authorization'] == null) {
@@ -228,3 +246,26 @@ String currentLocation(WidgetTester tester) =>
         .currentConfiguration
         .uri
         .toString();
+
+/// リクエストの本文（JSON）。
+Map<String, Object?> bodyOf(RequestOptions request) =>
+    (jsonDecode(request.data as String) as Map).cast<String, Object?>();
+
+/// サーバの共通形式のエラー応答。[details] は `field → message`。
+ResponseBody errorResponse(
+  int status,
+  String code,
+  String message, [
+  Map<String, String> details = const {},
+]) => FakeHttpAdapter.jsonResponse(status, {
+  'error': {
+    'code': code,
+    'message': message,
+    'requestId': 'req-plan',
+    if (details.isNotEmpty)
+      'details': [
+        for (final MapEntry(:key, :value) in details.entries)
+          {'field': key, 'message': value},
+      ],
+  },
+});
