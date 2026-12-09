@@ -12,7 +12,7 @@ import { ExternalApiError } from '../adapters/http.js';
 import { CALENDAR_PROVIDERS } from '../adapters/integration-secrets.js';
 import { tokenAad } from '../adapters/token-cipher.js';
 import { jstDate, toIso } from '../agent/time.js';
-import type { CalendarDeps } from '../calendar-sync.js';
+import { REVOKE_TIMEOUT_MS, settledWithin, type CalendarDeps } from '../calendar-sync.js';
 import type { Db } from '../db/client.js';
 import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
 import { repositories } from '../db/repositories/index.js';
@@ -225,7 +225,7 @@ export async function integrationRoutes(
   );
 
   /**
-   * 解除。連携先での取り消し（Google だけ。失敗しても続ける）→ 行（トークンも、予定も CASCADE で消える）の順
+   * 解除。連携先での取り消し（Google だけ。失敗しても・3秒を超えても続ける）→ 行（トークンも、予定も CASCADE で消える）の順
    */
   app.delete('/api/integrations/:provider', async (request, reply) => {
     if (!request.user) throw unauthorized();
@@ -234,17 +234,23 @@ export async function integrationRoutes(
     const repos = db && repositories(db);
     const row = await repos?.calendarIntegrations.findByProvider(userId, provider);
     if (repos && row) {
-      try {
-        const client = await calendar?.provider(provider);
-        if (calendar && client?.revoke) {
-          const tokens = await calendar.cipher.decrypt(
-            row.tokenCiphertext,
-            tokenAad(userId, provider),
-          );
-          if (tokens) await client.revoke(tokens.refreshToken);
+      const revoke = async () => {
+        try {
+          const client = await calendar?.provider(provider);
+          if (calendar && client?.revoke) {
+            const tokens = await calendar.cipher.decrypt(
+              row.tokenCiphertext,
+              tokenAad(userId, provider),
+            );
+            if (tokens) await client.revoke(tokens.refreshToken);
+          }
+        } catch {
+          request.log.warn({ provider }, 'calendar token revoke failed');
         }
-      } catch {
-        request.log.warn({ provider }, 'calendar token revoke failed');
+      };
+      // 待ちきれなければ、取り消しをあきらめて行を消す（残った処理は何も書かないので、あとで終わっても害は無い）
+      if (!(await settledWithin(revoke(), REVOKE_TIMEOUT_MS))) {
+        request.log.warn({ provider, reason: 'timeout' }, 'calendar token revoke failed');
       }
       await repos.calendarIntegrations.delete(userId, provider);
     }

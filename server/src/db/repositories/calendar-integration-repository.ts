@@ -22,16 +22,22 @@ export const calendarIntegrationRepository = (db: DbExecutor) => ({
       .orderBy(asc(calendarIntegration.provider));
   },
 
+  /**
+   * lock のときは、行をロックして読む（SELECT … FOR UPDATE。トランザクションの中で使う）。
+   * 確定するまで、ほかの接続からの書き換え（再連携）・削除（解除）を待たせる
+   */
   async findByProvider(
     userId: string,
     provider: CalendarProvider,
+    lock = false,
   ): Promise<CalendarIntegration | undefined> {
-    const rows = await db
+    const query = db
       .select()
       .from(calendarIntegration)
       .where(
         and(eq(calendarIntegration.userId, userId), eq(calendarIntegration.provider, provider)),
       );
+    const rows = await (lock ? query.for('update') : query);
     return rows[0];
   },
 

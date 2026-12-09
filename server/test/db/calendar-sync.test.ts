@@ -394,6 +394,52 @@ describe('カレンダーの取り込み', () => {
     expect(await t.tokens('google')).toEqual(NEW_TOKENS);
   });
 
+  it('更新（refresh）が拒否される間に再連携されても、新しい連携を「切れた」にしない', async () => {
+    const t = await setup();
+    await t.setTokens('google', {
+      refreshToken: 'REFRESH',
+      accessToken: 'ACCESS-OLD',
+      expiresAt: NOW.toISOString(),
+    });
+    t.google.client.refresh = async () => {
+      await t.relink('google', NEW_TOKENS);
+      throw new TokenRejectedError();
+    };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(t.failures).toEqual([{ provider: 'google', reason: 'superseded' }]);
+    expect(await t.integration()).toMatchObject({ status: 'connected', lastError: null });
+    expect(await t.rows(DATES[0]!)).toEqual([]);
+    expect(await t.tokens('google')).toEqual(NEW_TOKENS);
+  });
+
+  it('世代の確認は行をロックして行う：確定するまで、別の接続からの再連携（上書き）を待たせる', async () => {
+    const t = await setup();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let locked!: () => void;
+    const lockTaken = new Promise<void>((resolve) => (locked = resolve));
+    // 1本目の接続：トランザクションの中で、行をロックして読む（取り込みの書き込みと同じ読み方）
+    const first = conn.db.transaction(async (tx) => {
+      const row = await repositories(tx).calendarIntegrations.findByProvider(U1, 'google', true);
+      expect(row).toBeDefined();
+      locked();
+      await held;
+    });
+    await lockTaken;
+    // 2本目の接続：再連携（行の上書き）は、1本目が確定するまで終わらない
+    let done = false;
+    const second = t.relink('google', NEW_TOKENS).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(done).toBe(false);
+    // ロックなしの読み取りは待たない
+    expect(await t.integration()).toMatchObject({ status: 'connected' });
+    release();
+    await first;
+    await second;
+    expect(done).toBe(true);
+    expect(await t.tokens('google')).toEqual(NEW_TOKENS);
+  });
+
   it('同じ連携の別の取り込みが先にトークンを書き戻していても、手元のトークンで取り込みを続ける', async () => {
     const t = await setup();
     await t.setTokens('google', {

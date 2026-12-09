@@ -121,6 +121,24 @@ export function createCalendarDeps(
   };
 }
 
+/** 解除・退会のとき、連携先での許可の取り消し（復号を含む）を待つ時間の上限 */
+export const REVOKE_TIMEOUT_MS = 3000;
+
+/** 時間内に終われば true。終わらなければ待つのをやめて false（残った処理は止めない） */
+export async function settledWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** アクセストークンの期限まで、この時間を切っていたら更新する */
 const REFRESH_MARGIN_MS = 60_000;
 const DAY_MS = 24 * 3600_000;
@@ -145,7 +163,7 @@ async function syncOne(
   const reject = (reason: string) =>
     deps.db.transaction(async (tx) => {
       const repos = repositories(tx);
-      if (!(await isCurrent(repos))) return SUPERSEDED;
+      if (!(await isCurrent(repos, true))) return SUPERSEDED;
       await repos.calendarIntegrations.update(userId, provider, {
         status: 'error',
         lastError: reason,
@@ -155,10 +173,12 @@ async function syncOne(
     });
   /**
    * この取り込みの間に、連携が解除・やり直しされていないか（連携日時は、連携のたびに変わる）。
-   * 変わっていたら、古い連携の結果（予定・状態）を新しい連携に書かない
+   * 変わっていたら、古い連携の結果（予定・状態）を新しい連携に書かない。
+   * 書き込むトランザクションの中では、行をロックして確かめる（確かめたあと・書く前に、再連携が割り込まない。
+   * 再連携・解除は、こちらの確定を待ってから行を上書き・削除し、予定も消す）
    */
-  const isCurrent = async (repos: ReturnType<typeof repositories>) => {
-    const row = await repos.calendarIntegrations.findByProvider(userId, provider);
+  const isCurrent = async (repos: ReturnType<typeof repositories>, lock = false) => {
+    const row = await repos.calendarIntegrations.findByProvider(userId, provider, lock);
     return (
       row?.id === integration.id && row.connectedAt.getTime() === integration.connectedAt.getTime()
     );
@@ -227,7 +247,7 @@ async function syncOne(
     }
     return await deps.db.transaction(async (tx) => {
       const repos = repositories(tx);
-      if (!(await isCurrent(repos))) return SUPERSEDED;
+      if (!(await isCurrent(repos, true))) return SUPERSEDED;
       // 連携先から消えた予定を残さないよう、その日の分を入れ替える
       for (const date of dates) {
         await repos.calendarEvents.deleteByIntegrationAndDate(integration.id, date);

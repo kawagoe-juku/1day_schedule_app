@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { CognitoUserClient } from '../adapters/cognito.js';
 import { ExternalApiError } from '../adapters/http.js';
 import { tokenAad } from '../adapters/token-cipher.js';
-import type { CalendarDeps } from '../calendar-sync.js';
+import { REVOKE_TIMEOUT_MS, settledWithin, type CalendarDeps } from '../calendar-sync.js';
 import type { Db } from '../db/client.js';
 import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
 import { repositories } from '../db/repositories/index.js';
@@ -17,9 +17,6 @@ export interface AccountRouteOptions {
   /** カレンダー連携に使うもの。連携が使えない環境では undefined（取り消す許可が無い） */
   calendar?: Pick<CalendarDeps, 'cipher' | 'provider'>;
 }
-
-/** 退会のとき、連携先での許可の取り消しを待つ時間の上限（全体で） */
-const REVOKE_TIMEOUT_MS = 3000;
 
 export async function accountRoutes(
   app: FastifyInstance,
@@ -83,15 +80,10 @@ export async function accountRoutes(
             }
           }),
         );
-        let timer: NodeJS.Timeout | undefined;
-        const timedOut = await Promise.race([
-          revoking.then(() => false),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(true), REVOKE_TIMEOUT_MS);
-          }),
-        ]);
-        clearTimeout(timer);
-        if (timedOut) request.log.warn({ reason: 'timeout' }, 'calendar token revoke failed');
+        // 全体で3秒まで待つ
+        if (!(await settledWithin(revoking, REVOKE_TIMEOUT_MS))) {
+          request.log.warn({ reason: 'timeout' }, 'calendar token revoke failed');
+        }
       },
       // 関連データ（カレンダー連携のトークンを含む）は、外部キーの CASCADE で消える
       db: () => db.transaction((tx) => repositories(tx).users.delete(userId)),

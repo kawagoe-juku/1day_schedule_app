@@ -172,6 +172,43 @@ describe('トークンの暗号化（KMS のデータキー＋AES-256-GCM）', (
     expect(kms.calls).toEqual([]);
   });
 
+  it('タグ・IV の長さが違う値、base64url でない部分・空の本文は、KMS を呼ばずに undefined', async () => {
+    const { kms, cipher } = setup();
+    const local = localTokenCipher();
+    for (const target of [cipher, local]) {
+      const blob = await target.encrypt(TOKENS, AAD);
+      const [version, wrappedKey, iv, body, tag] = blob.split('.') as [
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+      const cut = (part: string, bytes: number) =>
+        Buffer.from(part, 'base64url').subarray(0, bytes).toString('base64url');
+      const longIv = Buffer.concat([Buffer.from(iv, 'base64url'), Buffer.alloc(4)]).toString(
+        'base64url',
+      );
+      kms.calls.length = 0;
+      const cases: [string, string[]][] = [
+        ['タグ 4 バイト', [version, wrappedKey, iv, body, cut(tag, 4)]],
+        ['タグ 12 バイト', [version, wrappedKey, iv, body, cut(tag, 12)]],
+        ['IV 11 バイト', [version, wrappedKey, cut(iv, 11), body, tag]],
+        ['IV 16 バイト', [version, wrappedKey, longIv, body, tag]],
+        ['データキーが base64url でない', [version, '!!!', iv, body, tag]],
+        ['本文が base64url でない', [version, wrappedKey, iv, '!!!', tag]],
+      ];
+      for (const [name, parts] of cases) {
+        expect(await target.decrypt(parts.join('.'), AAD), name).toBeUndefined();
+      }
+      // 本文が空（区切りだけ）の値
+      expect(await target.decrypt(`${version}.${wrappedKey}.${iv}..${tag}`, AAD)).toBeUndefined();
+      expect(kms.calls).toEqual([]);
+      // 元の値は読める
+      expect(await target.decrypt(blob, AAD)).toEqual(TOKENS);
+    }
+  });
+
   it('中身がトークンの形でなければ undefined', async () => {
     const { cipher } = setup();
     const blob = await cipher.encrypt({ ...TOKENS, expiresAt: 'いつか' } as typeof TOKENS, AAD);

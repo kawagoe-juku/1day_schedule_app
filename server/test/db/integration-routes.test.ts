@@ -100,7 +100,7 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
   await repos.users.ensure(U1);
   await repos.users.update(U1, { homeLatitude: HOME.lat, homeLongitude: HOME.lng });
   const cipher = localTokenCipher();
-  const cipherState: { encryptError?: Error; decryptError?: Error } = {};
+  const cipherState: { encryptError?: Error; decryptError?: Error; decryptHang?: boolean } = {};
   const provider = fakeProvider();
   let time = NOW.getTime();
   const logs: string[] = [];
@@ -133,6 +133,7 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
         },
         async decrypt(...args) {
           if (cipherState.decryptError) throw cipherState.decryptError;
+          if (cipherState.decryptHang) return new Promise(() => {});
           return cipher.decrypt(...args);
         },
       },
@@ -687,6 +688,21 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     expect(t.provider.revoked).toEqual([]);
     expect(await t.linked()).toBe(0);
   });
+
+  it('取り消し（復号を含む）の応答が返らなくても、3秒で打ち切って解除する', async () => {
+    const t = await setup();
+    await t.connect();
+    // KMS が応答しない
+    t.cipherState.decryptHang = true;
+    const startedAt = Date.now();
+    expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
+    const elapsed = Date.now() - startedAt;
+    expect(elapsed).toBeGreaterThanOrEqual(2900);
+    expect(elapsed).toBeLessThan(4500);
+    expect(await t.linked()).toBe(0);
+    expect(t.provider.revoked).toEqual([]);
+    expect(t.logs()).toContain('"reason":"timeout"');
+  }, 10_000);
 
   it('解除のあと、もう一度連携できる。連携日時は新しくなり、エラーの状態も戻る（IT-138）', async () => {
     const t = await setup();

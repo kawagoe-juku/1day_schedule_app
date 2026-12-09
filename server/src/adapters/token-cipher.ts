@@ -41,24 +41,44 @@ export interface KmsClient {
 
 const VERSION = 'v1';
 const ENCRYPTION_CONTEXT = { purpose: 'calendar-token' };
+/** AES-GCM の IV・タグの長さ（バイト）。保存した値がこの長さでなければ、読めない値として扱う */
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
 const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64url');
 
 /** データキーでトークンを暗号化し、保存する形にする */
 function seal(key: Uint8Array, wrappedKey: Uint8Array, tokens: StoredTokens, aad: string): string {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv).setAAD(Buffer.from(aad));
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES }).setAAD(
+    Buffer.from(aad),
+  );
   const body = Buffer.concat([cipher.update(JSON.stringify(tokens), 'utf8'), cipher.final()]);
   return [VERSION, b64(wrappedKey), b64(iv), b64(body), b64(cipher.getAuthTag())].join('.');
 }
 
-/** 保存した形を分ける。形が違えば undefined */
+/**
+ * 保存した形を分ける。形・長さが違えば undefined（base64url として読めない部分は、空のバイト列になる）。
+ * 版を増やすときは、AAD に版を入れる（いまは版が1つなので入れていない）
+ */
 function parse(blob: string) {
   const [version, wrappedKey, iv, body, tag, ...rest] = blob.split('.');
   if (version !== VERSION || !wrappedKey || !iv || !body || !tag || rest.length > 0) {
     return undefined;
   }
   const bytes = (part: string) => Buffer.from(part, 'base64url');
-  return { wrappedKey: bytes(wrappedKey), iv: bytes(iv), body: bytes(body), tag: bytes(tag) };
+  const parts = {
+    wrappedKey: bytes(wrappedKey),
+    iv: bytes(iv),
+    body: bytes(body),
+    tag: bytes(tag),
+  };
+  // タグを短く切った値・長さの違う IV を、復号に渡さない
+  return parts.iv.length === IV_BYTES &&
+    parts.tag.length === TAG_BYTES &&
+    parts.wrappedKey.length > 0 &&
+    parts.body.length > 0
+    ? parts
+    : undefined;
 }
 
 /** データキーで復号する。タグが合わない（書き換え・AAD 違い・鍵違い）・形が違うなら undefined */
@@ -68,7 +88,7 @@ function open(
   aad: string,
 ): StoredTokens | undefined {
   try {
-    const decipher = createDecipheriv('aes-256-gcm', key, parts.iv)
+    const decipher = createDecipheriv('aes-256-gcm', key, parts.iv, { authTagLength: TAG_BYTES })
       .setAAD(Buffer.from(aad))
       .setAuthTag(parts.tag);
     const text = Buffer.concat([decipher.update(parts.body), decipher.final()]).toString('utf8');
