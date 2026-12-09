@@ -17,6 +17,7 @@ import {
   jsonb,
   pgTable,
   primaryKey,
+  text,
   time,
   timestamp,
   unique,
@@ -276,8 +277,8 @@ export const calendarIntegration = pgTable(
     userId: userIdType().notNull(),
     provider: varchar({ length: 10 }).notNull(),
     status: varchar({ length: 20 }).notNull().default('connected'),
-    /** Secrets Manager の名前。API には出さない */
-    secretName: varchar({ length: 255 }).notNull(),
+    /** 暗号化したトークン（adapters/token-cipher.ts の形）。API・ログには出さない */
+    tokenCiphertext: text().notNull(),
     scope: varchar({ length: 255 }),
     connectedAt: timestamptz().notNull().defaultNow(),
     lastSyncedAt: timestamptz(),

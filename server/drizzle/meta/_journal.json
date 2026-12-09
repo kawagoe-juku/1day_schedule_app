@@ -15,6 +15,13 @@
       "when": 1795513560202,
       "tag": "0001_agent_draft",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796822452469,
+      "tag": "0002_calendar_token",
+      "breakpoints": true
     }
   ]
 }

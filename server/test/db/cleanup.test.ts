@@ -41,7 +41,7 @@ describe('削除バッチ', () => {
     const integration = await repos().calendarIntegrations.upsert({
       userId: U1,
       provider: 'google',
-      secretName: `integration/${U1}/google`,
+      tokenCiphertext: `cipher-${U1}`,
       scope: 'calendar.readonly',
     });
     const dates = ['2026-12-08', '2026-12-09', '2026-12-10', '2026-12-11'];

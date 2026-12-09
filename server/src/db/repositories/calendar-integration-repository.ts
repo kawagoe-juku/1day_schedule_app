@@ -45,7 +45,7 @@ export const calendarIntegrationRepository = (db: DbExecutor) => ({
         target: [calendarIntegration.userId, calendarIntegration.provider],
         set: {
           status: values.status ?? 'connected',
-          secretName: values.secretName,
+          tokenCiphertext: values.tokenCiphertext,
           scope: values.scope ?? null,
           connectedAt: values.connectedAt ?? now,
           lastSyncedAt: values.lastSyncedAt ?? null,
@@ -73,6 +73,19 @@ export const calendarIntegrationRepository = (db: DbExecutor) => ({
       )
       .returning();
     return rows[0];
+  },
+
+  /**
+   * トークンの書き戻し（アクセストークンの更新）。読んだときの値のままの行だけを書き換える。
+   * その間に連携がやり直された・解除されたら、書かずに false（新しい連携のトークンを上書きしない）
+   */
+  async updateToken(id: number, expected: string, next: string): Promise<boolean> {
+    const rows = await db
+      .update(calendarIntegration)
+      .set({ tokenCiphertext: next })
+      .where(and(eq(calendarIntegration.id, id), eq(calendarIntegration.tokenCiphertext, expected)))
+      .returning({ id: calendarIntegration.id });
+    return rows.length > 0;
   },
 
   /** 連携解除。予定キャッシュも CASCADE で消える */

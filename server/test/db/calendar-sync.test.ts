@@ -12,7 +12,7 @@ import {
   type ProviderEvent,
 } from '../../src/adapters/calendar-provider.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
-import { memoryIntegrationSecrets } from '../../src/adapters/integration-secrets.js';
+import { localTokenCipher, tokenAad, type StoredTokens } from '../../src/adapters/token-cipher.js';
 import { syncCalendars, syncedCalendar, type CalendarDeps } from '../../src/calendar-sync.js';
 import { createDb, type DbConnection } from '../../src/db/client.js';
 import type { CalendarProvider } from '../../src/db/repositories/calendar-integration-repository.js';
@@ -21,6 +21,7 @@ import { calendarEvent, user } from '../../src/db/schema.js';
 import { testDatabaseUrl } from '../helpers/test-db.js';
 
 const U1 = 'calsync-test-user-1';
+const U2 = 'calsync-test-user-2';
 const NOW = new Date('2026-12-09T09:00:00+09:00');
 const DATES = ['2026-12-09', '2026-12-10'];
 const jst = (time: string) => new Date(`${time}:00+09:00`);
@@ -79,29 +80,46 @@ function fakeProvider() {
 async function setup(providers: CalendarProvider[] = ['google']) {
   const repos = repositories(conn.db);
   await repos.users.ensure(U1);
-  const secrets = memoryIntegrationSecrets();
+  const cipher = localTokenCipher();
   const fakes = { google: fakeProvider(), outlook: fakeProvider() };
   const failures: { provider: string; reason: string }[] = [];
-  /** 連携ごとの保存先の名前 */
-  const names = {
-    google: secrets.newName(U1, 'google'),
-    outlook: secrets.newName(U1, 'outlook'),
-  };
+  const encrypted = (provider: CalendarProvider, value: StoredTokens, userId = U1) =>
+    cipher.encrypt(value, tokenAad(userId, provider));
   for (const provider of providers) {
     await repos.calendarIntegrations.upsert({
       userId: U1,
       provider,
-      secretName: names[provider],
-    });
-    await secrets.create(names[provider], {
-      refreshToken: 'REFRESH',
-      accessToken: 'ACCESS',
-      expiresAt: new Date(NOW.getTime() + 30 * 60_000).toISOString(),
+      tokenCiphertext: await encrypted(provider, {
+        refreshToken: 'REFRESH',
+        accessToken: 'ACCESS',
+        expiresAt: new Date(NOW.getTime() + 30 * 60_000).toISOString(),
+      }),
     });
   }
+  /** 保存済みのトークンを差し替える（連携し直しではない。連携日時は変えない） */
+  const setTokens = async (provider: CalendarProvider, value: StoredTokens) =>
+    repos.calendarIntegrations.update(U1, provider, {
+      tokenCiphertext: await encrypted(provider, value),
+    });
+  /** 保存済みのトークン（復号したもの） */
+  const tokens = async (provider: CalendarProvider) => {
+    const row = await repos.calendarIntegrations.findByProvider(U1, provider);
+    return row && cipher.decrypt(row.tokenCiphertext, tokenAad(U1, provider));
+  };
+  /** 連携し直す（コールバックと同じく、行を上書きする。解除を挟むなら先に行を消す） */
+  const relink = async (provider: CalendarProvider, value: StoredTokens, unlinkFirst = false) => {
+    if (unlinkFirst) await repos.calendarIntegrations.delete(U1, provider);
+    // 連携日時がミリ秒まで同じにならないよう、少し待つ
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    await repos.calendarIntegrations.upsert({
+      userId: U1,
+      provider,
+      tokenCiphertext: await encrypted(provider, value),
+    });
+  };
   const deps: CalendarDeps = {
     db: conn.db,
-    secrets,
+    cipher,
     provider: async (p) => fakes[p].client,
     now: () => NOW,
     onFailure: (f) => failures.push(f),
@@ -117,7 +135,19 @@ async function setup(providers: CalendarProvider[] = ['google']) {
     }));
   const integration = (provider: CalendarProvider = 'google') =>
     repos.calendarIntegrations.findByProvider(U1, provider);
-  return { repos, secrets, names, deps, failures, rows, integration, ...fakes };
+  return {
+    repos,
+    cipher,
+    encrypted,
+    setTokens,
+    tokens,
+    relink,
+    deps,
+    failures,
+    rows,
+    integration,
+    ...fakes,
+  };
 }
 
 describe('カレンダーの取り込み', () => {
@@ -193,9 +223,9 @@ describe('カレンダーの取り込み', () => {
     ]);
   });
 
-  it('期限が近いアクセストークンは、更新してから取る。シークレットが書き換わる（IT-139）', async () => {
+  it('期限が近いアクセストークンは、更新してから取る。保存済みのトークン（暗号文）が書き換わる（IT-139）', async () => {
     const t = await setup();
-    await t.secrets.update(t.names.google, {
+    await t.setTokens('google', {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: new Date(NOW.getTime() + 30_000).toISOString(),
@@ -205,7 +235,7 @@ describe('カレンダーの取り込み', () => {
       'refresh REFRESH',
       'list ACCESS-NEW',
     ]);
-    expect(await t.secrets.get(t.names.google)).toEqual({
+    expect(await t.tokens('google')).toEqual({
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-NEW',
       expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
@@ -214,7 +244,7 @@ describe('カレンダーの取り込み', () => {
 
   it('更新で新しいリフレッシュトークンが返ったら、それに替える（Microsoft）', async () => {
     const t = await setup(['outlook']);
-    await t.secrets.update(t.names.outlook, {
+    await t.setTokens('outlook', {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: new Date(NOW.getTime() - 1000).toISOString(),
@@ -225,12 +255,12 @@ describe('カレンダーの取り込み', () => {
       expiresInSeconds: 3600,
     };
     await syncCalendars(t.deps, U1, DATES);
-    expect((await t.secrets.get(t.names.outlook))!.refreshToken).toBe('REFRESH-2');
+    expect((await t.tokens('outlook'))!.refreshToken).toBe('REFRESH-2');
   });
 
   it('トークンが拒否されたら status=error にし、予定なしで例外にする。次からは連携先を呼ばない（IT-140）', async () => {
     const t = await setup();
-    await t.secrets.update(t.names.google, {
+    await t.setTokens('google', {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: NOW.toISOString(),
@@ -246,10 +276,10 @@ describe('カレンダーの取り込み', () => {
     expect(t.failures.at(-1)).toEqual({ provider: 'google', reason: 'needs_reconnect' });
   });
 
-  it('予定の取得が拒否されたとき・シークレットが無いときも status=error', async () => {
+  it('予定の取得が拒否されたとき・保存済みのトークンが読めないときも status=error', async () => {
     const t = await setup(['google', 'outlook']);
     t.google.state.listError = new TokenRejectedError();
-    await t.secrets.delete(t.names.outlook);
+    await t.repos.calendarIntegrations.update(U1, 'outlook', { tokenCiphertext: 'v1.a.b.c.d' });
     expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 2, failed: 2 });
     expect(await t.integration('google')).toMatchObject({
       status: 'error',
@@ -257,7 +287,7 @@ describe('カレンダーの取り込み', () => {
     });
     expect(await t.integration('outlook')).toMatchObject({
       status: 'error',
-      lastError: 'secret_missing',
+      lastError: 'token_unreadable',
     });
     expect(t.outlook.calls).toEqual([]);
   });
@@ -292,69 +322,61 @@ describe('カレンダーの取り込み', () => {
     expect(await t.integration('google')).toMatchObject({ status: 'error' });
   });
 
-  it('更新を待つ間に解除・退会されたら、シークレットを作り直さない', async () => {
+  it('更新を待つ間に解除・退会されたら、行を作り直さない', async () => {
     const t = await setup();
-    await t.secrets.update(t.names.google, {
+    await t.setTokens('google', {
       refreshToken: 'REFRESH',
       accessToken: 'ACCESS-OLD',
       expiresAt: NOW.toISOString(),
     });
     t.google.client.refresh = async () => {
-      // 連携先の応答を待つ間に、解除がシークレットを消す
-      await t.secrets.delete(t.names.google);
+      // 連携先の応答を待つ間に、解除が行を消す
+      await t.repos.calendarIntegrations.delete(U1, 'google');
       return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
     };
     expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
-    expect(await t.secrets.get(t.names.google)).toBeUndefined();
-    expect(t.secrets.store.size).toBe(0);
-    // 一時的な失敗として扱い、状態は変えない
-    expect(await t.integration()).toMatchObject({ status: 'connected' });
+    expect(await t.integration()).toBeUndefined();
+    expect(t.failures).toEqual([{ provider: 'google', reason: 'superseded' }]);
+    // 予定を取りにいかない
     expect(t.google.calls).toEqual([]);
   });
 
-  it('更新を待つ間に解除→別のアカウントで再連携されても、新しい連携のトークン・予定・状態に触れない', async () => {
-    const t = await setup();
-    await t.secrets.update(t.names.google, {
-      refreshToken: 'REFRESH',
-      accessToken: 'ACCESS-OLD',
-      expiresAt: NOW.toISOString(),
-    });
-    const renewed = t.secrets.newName(U1, 'google');
-    const NEW_TOKENS = {
-      refreshToken: 'REFRESH-OTHER-ACCOUNT',
-      accessToken: 'ACCESS-OTHER-ACCOUNT',
-      expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
-    };
-    const relink = async () => {
-      await t.secrets.delete(t.names.google);
-      await t.repos.calendarIntegrations.delete(U1, 'google');
-      await t.secrets.create(renewed, NEW_TOKENS);
-      await t.repos.calendarIntegrations.upsert({
-        userId: U1,
-        provider: 'google',
-        secretName: renewed,
-      });
-    };
-    // 1) 更新の応答を待つ間に再連携：古い名前への書き戻しは失敗し、捨てられる
-    t.google.client.refresh = async () => {
-      await relink();
-      return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
-    };
-    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
-    expect(await t.secrets.get(renewed)).toEqual(NEW_TOKENS);
-    expect([...t.secrets.store.keys()]).toEqual([renewed]);
+  const NEW_TOKENS = {
+    refreshToken: 'REFRESH-OTHER-ACCOUNT',
+    accessToken: 'ACCESS-OTHER-ACCOUNT',
+    expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
+  };
 
-    // 2) 予定の取得を待つ間に再連携：前のアカウントの予定を、新しい連携に書かない
-    const again = t.secrets.newName(U1, 'google');
-    t.google.client.listEvents = async () => {
-      await t.secrets.delete(renewed);
-      await t.repos.calendarIntegrations.delete(U1, 'google');
-      await t.secrets.create(again, NEW_TOKENS);
-      await t.repos.calendarIntegrations.upsert({
-        userId: U1,
-        provider: 'google',
-        secretName: again,
+  it.each([
+    ['解除してから', true],
+    ['解除を挟まずに', false],
+  ])(
+    '更新を待つ間に%s別のアカウントで再連携されても、新しい連携のトークンを上書きしない',
+    async (_name, unlinkFirst) => {
+      const t = await setup();
+      await t.setTokens('google', {
+        refreshToken: 'REFRESH',
+        accessToken: 'ACCESS-OLD',
+        expiresAt: NOW.toISOString(),
       });
+      t.google.client.refresh = async () => {
+        await t.relink('google', NEW_TOKENS, unlinkFirst);
+        return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
+      };
+      // 書き戻しは0行になり、この結果は捨てられる
+      expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+      expect(await t.tokens('google')).toEqual(NEW_TOKENS);
+      expect(t.failures).toEqual([{ provider: 'google', reason: 'superseded' }]);
+      expect(await t.integration()).toMatchObject({ status: 'connected', lastSyncedAt: null });
+      expect(t.google.calls).toEqual([]);
+    },
+  );
+
+  it('予定の取得・拒否の応答を待つ間に再連携されても、新しい連携の予定・状態に触れない', async () => {
+    const t = await setup();
+    // 1) 予定の取得を待つ間に再連携：前のアカウントの予定を、新しい連携に書かない
+    t.google.client.listEvents = async () => {
+      await t.relink('google', NEW_TOKENS);
       return [event('old-account', '2026-12-09T10:00', '2026-12-09T11:00')];
     };
     expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
@@ -362,13 +384,89 @@ describe('カレンダーの取り込み', () => {
     expect(await t.integration()).toMatchObject({ status: 'connected', lastSyncedAt: null });
     expect(t.failures.at(-1)).toEqual({ provider: 'google', reason: 'superseded' });
 
-    // 3) 拒否の応答が遅れて届いても、新しい連携を「切れた」にしない
+    // 2) 拒否の応答が遅れて届いても、新しい連携を「切れた」にしない
     t.google.client.listEvents = async () => {
-      await t.repos.calendarIntegrations.update(U1, 'google', { secretName: renewed });
+      await t.relink('google', NEW_TOKENS);
       throw new TokenRejectedError();
     };
     await syncCalendars(t.deps, U1, DATES);
     expect(await t.integration()).toMatchObject({ status: 'connected', lastError: null });
+    expect(await t.tokens('google')).toEqual(NEW_TOKENS);
+  });
+
+  it('同じ連携の別の取り込みが先にトークンを書き戻していても、手元のトークンで取り込みを続ける', async () => {
+    const t = await setup();
+    await t.setTokens('google', {
+      refreshToken: 'REFRESH',
+      accessToken: 'ACCESS-OLD',
+      expiresAt: NOW.toISOString(),
+    });
+    const OTHER = { ...NEW_TOKENS, refreshToken: 'REFRESH', accessToken: 'ACCESS-BY-OTHER-SYNC' };
+    t.google.client.refresh = async () => {
+      // 並行する取り込みが、先に更新して書き戻した（連携し直しではない）
+      await t.setTokens('google', OTHER);
+      return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
+    };
+    t.google.state.events = [event('e1', '2026-12-09T10:00', '2026-12-09T11:00')];
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 0 });
+    // 先に書かれた値は上書きしない
+    expect(await t.tokens('google')).toEqual(OTHER);
+    expect((await t.rows(DATES[0]!)).map((r) => r.id)).toEqual(['e1']);
+  });
+
+  it('別の利用者・別の連携先の行から写した暗号文は読めず、status=error になる（連携先を呼ばない）', async () => {
+    const t = await setup(['google', 'outlook']);
+    await t.repos.users.ensure(U2);
+    const foreign = await t.encrypted('google', NEW_TOKENS, U2);
+    const outlookRow = (await t.integration('outlook'))!;
+    await t.repos.calendarIntegrations.update(U1, 'google', { tokenCiphertext: foreign });
+    await t.repos.calendarIntegrations.update(U1, 'outlook', {
+      tokenCiphertext: (await t.encrypted('google', NEW_TOKENS))!,
+    });
+    expect(outlookRow.status).toBe('connected');
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 2, failed: 2 });
+    for (const provider of ['google', 'outlook'] as const) {
+      expect(await t.integration(provider)).toMatchObject({
+        status: 'error',
+        lastError: 'token_unreadable',
+      });
+    }
+    expect(t.google.calls).toEqual([]);
+    expect(t.outlook.calls).toEqual([]);
+  });
+
+  it('KMS の一時的な失敗では状態を変えない（復号・書き戻しのどちらでも）。文に鍵・トークンを出さない', async () => {
+    const t = await setup();
+    const failing = new ExternalApiError(
+      'kms',
+      'decrypt',
+      'network',
+      undefined,
+      undefined,
+      'TimeoutError',
+    );
+    const real = t.deps.cipher;
+    t.deps.cipher = { ...real, decrypt: async () => Promise.reject(failing) };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(t.failures.at(-1)).toEqual({
+      provider: 'google',
+      reason: 'kms.decrypt failed: network',
+    });
+
+    await t.setTokens('google', {
+      refreshToken: 'REFRESH',
+      accessToken: 'ACCESS-OLD',
+      expiresAt: NOW.toISOString(),
+    });
+    t.deps.cipher = {
+      ...real,
+      encrypt: async () =>
+        Promise.reject(new ExternalApiError('kms', 'generateDataKey', 'http', 500)),
+    };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(t.failures.at(-1)!.reason).toBe('kms.generateDataKey failed: http 500');
+    expect(await t.integration()).toMatchObject({ status: 'connected', lastError: null });
+    expect((await t.tokens('google'))!.accessToken).toBe('ACCESS-OLD');
   });
 
   it('255 文字を超える予定の ID は、SHA-256 のダイジェストに置き換える（切り詰めて衝突させない）', async () => {

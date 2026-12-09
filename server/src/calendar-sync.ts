@@ -1,7 +1,7 @@
 /**
  * カレンダーの予定の取り込み。計画を作るたびに、連携先から今日・明日の予定を取り直して
  * calendar_event を入れ替える（保存済みの内容に頼らない）。
- * トークンは Secrets Manager から読み、期限が近ければ更新する。ログ・DB にトークンを出さない。
+ * トークンは DB の暗号文を復号して使い、期限が近ければ更新して書き戻す。平文のトークンを、ログ・DB に出さない。
  */
 import { createHash } from 'node:crypto';
 import {
@@ -13,13 +13,17 @@ import {
 import { ExternalApiError, type HttpOptions } from './adapters/http.js';
 import {
   CALENDAR_PROVIDERS,
-  createIntegrationSecrets,
   createOAuthClientLoader,
-  memoryIntegrationSecrets,
-  type IntegrationSecrets,
   type SecretsClient,
 } from './adapters/integration-secrets.js';
 import { mockCalendarProvider } from './adapters/mock.js';
+import {
+  createKmsTokenCipher,
+  localTokenCipher,
+  tokenAad,
+  type KmsClient,
+  type TokenCipher,
+} from './adapters/token-cipher.js';
 import type { Config } from './config.js';
 import { storedCalendar, type CalendarSource } from './agent/context.js';
 import type { Db } from './db/client.js';
@@ -32,7 +36,8 @@ import { repositories } from './db/repositories/index.js';
 
 export interface CalendarDeps {
   db: Db;
-  secrets: IntegrationSecrets;
+  /** トークンの暗号化・復号（DB に置く値を作る・読む） */
+  cipher: TokenCipher;
   /** 連携先のクライアント。未設定（OAuth クライアントが未登録）なら undefined */
   provider(provider: CalendarProvider): Promise<CalendarProviderClient | undefined>;
   now?: () => Date;
@@ -41,14 +46,15 @@ export interface CalendarDeps {
 }
 
 /**
- * 設定から、連携に使うものを組み立てる。使えない環境（DB なし・INTEGRATION_SECRET_PREFIX なし）では undefined。
+ * 設定から、連携に使うものを組み立てる。使えない環境（DB なし・INTEGRATION_KMS_KEY_ID なし）では undefined。
+ * KMS もここでは呼ばない（トークンを読み書きするときに呼ぶ）。
  * OAuth クライアントはここでは読まない（使うときに読む。未登録でもサーバは起動し、「連携する」だけが使えない）
  */
 export function createCalendarDeps(
   config: Pick<
     Config,
     | 'MOCK_EXTERNAL'
-    | 'INTEGRATION_SECRET_PREFIX'
+    | 'INTEGRATION_KMS_KEY_ID'
     | 'GOOGLE_OAUTH_SECRET_NAME'
     | 'MS_OAUTH_SECRET_NAME'
     | 'AWS_REGION'
@@ -59,6 +65,8 @@ export function createCalendarDeps(
     http?: HttpOptions;
     /** テスト用。Secrets Manager の呼び出し口 */
     secretsClient?: SecretsClient;
+    /** テスト用。KMS の呼び出し口 */
+    kmsClient?: KmsClient;
     /** 取り込めなかった・OAuth クライアントを読めなかったときに知らせる（理由は種類だけ） */
     onFailure?: (failure: { provider: CalendarProvider; reason: string }) => void;
   } = {},
@@ -69,12 +77,12 @@ export function createCalendarDeps(
   if (config.MOCK_EXTERNAL) {
     return {
       db,
-      secrets: memoryIntegrationSecrets(),
+      cipher: localTokenCipher(),
       provider: async (provider) => mockCalendarProvider(provider),
       onFailure,
     };
   }
-  if (!config.INTEGRATION_SECRET_PREFIX) return undefined;
+  if (!config.INTEGRATION_KMS_KEY_ID) return undefined;
   const aws = { region: config.AWS_REGION, client: options.secretsClient };
   const clients = {
     google: {
@@ -99,7 +107,11 @@ export function createCalendarDeps(
   });
   return {
     db,
-    secrets: createIntegrationSecrets({ prefix: config.INTEGRATION_SECRET_PREFIX, ...aws }),
+    cipher: createKmsTokenCipher({
+      keyId: config.INTEGRATION_KMS_KEY_ID,
+      region: config.AWS_REGION,
+      client: options.kmsClient,
+    }),
     async provider(provider) {
       const { secretName, keys, create } = clients[provider];
       const client = secretName ? await load(secretName, keys) : undefined;
@@ -142,19 +154,24 @@ async function syncOne(
       return reason;
     });
   /**
-   * この取り込みの間に、連携が解除・やり直しされていないか（保存先の名前は、連携のたびに変わる）。
+   * この取り込みの間に、連携が解除・やり直しされていないか（連携日時は、連携のたびに変わる）。
    * 変わっていたら、古い連携の結果（予定・状態）を新しい連携に書かない
    */
-  const isCurrent = async (repos: ReturnType<typeof repositories>) =>
-    (await repos.calendarIntegrations.findByProvider(userId, provider))?.secretName ===
-    integration.secretName;
+  const isCurrent = async (repos: ReturnType<typeof repositories>) => {
+    const row = await repos.calendarIntegrations.findByProvider(userId, provider);
+    return (
+      row?.id === integration.id && row.connectedAt.getTime() === integration.connectedAt.getTime()
+    );
+  };
 
   if (integration.status === 'error') return 'needs_reconnect';
   const client = await deps.provider(provider);
   if (!client) return 'not_configured';
-  let tokens = await deps.secrets.get(integration.secretName);
-  if (!tokens) return reject('secret_missing');
   try {
+    // 読めない値（壊れている・書き換えられた・別の行から写された・鍵が違う）は、再連携が要る状態にする。
+    // KMS の一時的な失敗は例外になり、下で「一時的な失敗」として扱う
+    let tokens = await deps.cipher.decrypt(integration.tokenCiphertext, tokenAad(userId, provider));
+    if (!tokens) return await reject('token_unreadable');
     if (Date.parse(tokens.expiresAt) - now < REFRESH_MARGIN_MS) {
       const fresh = await client.refresh(tokens.refreshToken);
       tokens = {
@@ -163,9 +180,16 @@ async function syncOne(
         accessToken: fresh.accessToken,
         expiresAt: new Date(now + fresh.expiresInSeconds * 1000).toISOString(),
       };
-      // 自分の連携の保存先にだけ書く。無ければ作らない（更新の間に解除・再連携・退会されていたら、
-      // 古い名前は消えているので失敗し、この結果は捨てられる。新しい連携の値は上書きしない）
-      await deps.secrets.update(integration.secretName, tokens);
+      // 読んだときの値のままの行にだけ書く（更新の間に解除・再連携・退会されていたら書かれず、
+      // この結果は捨てる。新しい連携のトークンは上書きしない）
+      const repos = repositories(deps.db);
+      const written = await repos.calendarIntegrations.updateToken(
+        integration.id,
+        integration.tokenCiphertext,
+        await deps.cipher.encrypt(tokens, tokenAad(userId, provider)),
+      );
+      // 同じ連携の別の取り込みが先に書いただけなら、手元のトークンで続ける
+      if (!written && !(await isCurrent(repos))) return SUPERSEDED;
     }
     const events = await client.listEvents(
       tokens.accessToken,

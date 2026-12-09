@@ -63,10 +63,10 @@ const ConfigSchema = z.object({
     .default('http://localhost:8080')
     .transform((url) => url.replace(/\/+$/, '')),
   /**
-   * カレンダー連携のトークンを置く Secrets Manager の名前の前半（例：ai-schedule-app/dev/integration/）。
+   * カレンダー連携のトークンを暗号化する KMS の鍵（ARN か ID）。トークンは暗号化して DB に置く。
    * 未設定なら、カレンダー連携は使えない（「連携する」が 501 になる。ほかの機能は動く）
    */
-  INTEGRATION_SECRET_PREFIX: z.string().min(1).optional(),
+  INTEGRATION_KMS_KEY_ID: z.string().min(1).optional(),
   /** OAuth クライアント（ID とシークレット）を登録した Secrets Manager の名前。値はサーバが使うときに読む */
   GOOGLE_OAUTH_SECRET_NAME: z.string().min(1).optional(),
   MS_OAUTH_SECRET_NAME: z.string().min(1).optional(),

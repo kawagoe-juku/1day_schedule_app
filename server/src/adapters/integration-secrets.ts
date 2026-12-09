@@ -1,47 +1,14 @@
 /**
- * カレンダー連携の秘密の値（Secrets Manager）。
- * - 利用者ごとのトークン：`<前半><userId>/<provider>/<連携ごとの乱数>`。DB には名前だけを置く
- * - OAuth クライアント（ID とシークレット）：手動で登録したものを、使うときに読む
- * 値（トークン・クライアントシークレット）は、ログにもエラーにも出さない。
+ * カレンダー連携の OAuth クライアント（ID とシークレット）。手動で Secrets Manager に登録したものを、使うときに読む。
+ * 値（クライアントシークレット）は、ログにもエラーにも出さない。
+ * 利用者ごとのトークンは、ここではなく DB に暗号化して置く（token-cipher.ts）。
  */
-import { randomUUID } from 'node:crypto';
-import {
-  CreateSecretCommand,
-  DeleteSecretCommand,
-  GetSecretValueCommand,
-  PutSecretValueCommand,
-  SecretsManagerClient,
-} from '@aws-sdk/client-secrets-manager';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { z } from 'zod';
 import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
 import { ExternalApiError } from './http.js';
 
 export const CALENDAR_PROVIDERS = ['google', 'outlook'] as const satisfies CalendarProvider[];
-
-const StoredTokens = z.object({
-  refreshToken: z.string().min(1),
-  accessToken: z.string().min(1),
-  /** アクセストークンの期限（ISO 8601） */
-  expiresAt: z.iso.datetime(),
-});
-export type StoredTokens = z.infer<typeof StoredTokens>;
-
-export interface IntegrationSecrets {
-  /**
-   * 新しい連携の保存先の名前。連携するたびに別の名前にする（`<前半><userId>/<provider>/<乱数>`）。
-   * 前の連携のトークンの更新が遅れて届いても、新しい連携の値を上書きしない。
-   * 消した直後に同じ名前で作り直すこともない（Secrets Manager の削除は、すぐには終わらない）
-   */
-  newName(userId: string, provider: CalendarProvider): string;
-  /** 無ければ undefined */
-  get(name: string): Promise<StoredTokens | undefined>;
-  /** 新しく作る（連携の開始だけが使う） */
-  create(name: string, tokens: StoredTokens): Promise<void>;
-  /** あるものを書き換える。無ければ作らずに失敗する（トークンの更新の書き戻し） */
-  update(name: string, tokens: StoredTokens): Promise<void>;
-  /** 無ければ何もしない */
-  delete(name: string): Promise<void>;
-}
 
 /** Secrets Manager の呼び出し口（テストでは send を差し替える） */
 export interface SecretsClient {
@@ -50,7 +17,7 @@ export interface SecretsClient {
 
 const NOT_FOUND = 'ResourceNotFoundException';
 const createClient = (region: string): SecretsClient => {
-  // 解除・退会・コールバックで長く待たせないよう、時間の上限を付ける
+  // 連携の開始・計画の生成を長く待たせないよう、時間の上限を付ける
   const client = new SecretsManagerClient({
     region,
     maxAttempts: 2,
@@ -61,7 +28,7 @@ const createClient = (region: string): SecretsClient => {
 
 /**
  * 呼び出して、失敗は ExternalApiError（502）にそろえる。
- * SDK のエラー文にはシークレットの名前（利用者 ID を含む）が入るので、種類の名前だけを残す
+ * SDK のエラー文（シークレットの名前を含む）は残さず、種類の名前だけにする
  */
 async function call(client: SecretsClient, operation: string, command: object): Promise<unknown> {
   try {
@@ -97,72 +64,6 @@ async function readSecret(client: SecretsClient, name: string): Promise<unknown>
     if (error instanceof SyntaxError) return null;
     throw error;
   }
-}
-
-export function createIntegrationSecrets(options: {
-  /** 名前の前半（例：ai-schedule-app/dev/integration/） */
-  prefix: string;
-  region: string;
-  client?: SecretsClient;
-}): IntegrationSecrets {
-  const client = options.client ?? createClient(options.region);
-  return {
-    newName: (userId, provider) => `${options.prefix}${userId}/${provider}/${randomUUID()}`,
-    async get(name) {
-      // 形が違うもの（壊れた値）は、無いのと同じに扱う（再連携で作り直される）
-      return StoredTokens.safeParse(await readSecret(client, name)).data;
-    },
-    async create(name, tokens) {
-      await call(
-        client,
-        'createSecret',
-        new CreateSecretCommand({ Name: name, SecretString: JSON.stringify(tokens) }),
-      );
-    },
-    async update(name, tokens) {
-      await call(
-        client,
-        'putSecretValue',
-        new PutSecretValueCommand({ SecretId: name, SecretString: JSON.stringify(tokens) }),
-      );
-    },
-    async delete(name) {
-      try {
-        // 復旧期間は置かない（残しても使い道が無く、その間も費用がかかる）
-        await call(
-          client,
-          'deleteSecret',
-          new DeleteSecretCommand({ SecretId: name, ForceDeleteWithoutRecovery: true }),
-        );
-      } catch (error) {
-        if (!isNotFound(error)) throw error;
-      }
-    },
-  };
-}
-
-/** メモリに置く代用（モックとテスト用。サーバを止めると消える） */
-export function memoryIntegrationSecrets(prefix = 'mock/integration/'): IntegrationSecrets & {
-  store: Map<string, StoredTokens>;
-} {
-  const store = new Map<string, StoredTokens>();
-  return {
-    store,
-    newName: (userId, provider) => `${prefix}${userId}/${provider}/${randomUUID()}`,
-    get: async (name) => store.get(name),
-    async create(name, tokens) {
-      store.set(name, tokens);
-    },
-    async update(name, tokens) {
-      if (!store.has(name)) {
-        throw new ExternalApiError('secrets-manager', 'putSecretValue', 'http', 400);
-      }
-      store.set(name, tokens);
-    },
-    async delete(name) {
-      store.delete(name);
-    },
-  };
 }
 
 export interface OAuthClient {

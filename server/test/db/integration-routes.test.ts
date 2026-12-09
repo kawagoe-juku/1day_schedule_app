@@ -15,14 +15,14 @@ import {
   type ProviderTokens,
 } from '../../src/adapters/calendar-provider.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
-import { memoryIntegrationSecrets } from '../../src/adapters/integration-secrets.js';
+import { localTokenCipher, tokenAad } from '../../src/adapters/token-cipher.js';
 import { buildApp, loggerOptions } from '../../src/app.js';
 import { createCalendarDeps } from '../../src/calendar-sync.js';
 import { loadConfig } from '../../src/config.js';
 import { createDb, type DbConnection } from '../../src/db/client.js';
 import type { CalendarProvider } from '../../src/db/repositories/calendar-integration-repository.js';
 import { repositories } from '../../src/db/repositories/index.js';
-import { calendarEvent, user } from '../../src/db/schema.js';
+import { calendarEvent, calendarIntegration, user } from '../../src/db/schema.js';
 import { fakeAi, fakeMaps, fakeNavitime, HOME, INPUT, NOW } from '../helpers/agent-fakes.js';
 import { schemaErrors } from '../helpers/openapi.js';
 import { fakeCognito, fakeVerifier } from '../helpers/route-app.js';
@@ -98,8 +98,8 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
   const repos = repositories(conn.db);
   await repos.users.ensure(U1);
   await repos.users.update(U1, { homeLatitude: HOME.lat, homeLongitude: HOME.lng });
-  const secrets = memoryIntegrationSecrets();
-  const secretState: { deleteError?: Error; putError?: Error } = {};
+  const cipher = localTokenCipher();
+  const cipherState: { encryptError?: Error; decryptError?: Error } = {};
   const provider = fakeProvider();
   let time = NOW.getTime();
   const logs: string[] = [];
@@ -125,15 +125,14 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
     },
     integrations: {
       db: conn.db,
-      secrets: {
-        ...secrets,
-        async create(...args) {
-          if (secretState.putError) throw secretState.putError;
-          await secrets.create(...args);
+      cipher: {
+        async encrypt(...args) {
+          if (cipherState.encryptError) throw cipherState.encryptError;
+          return cipher.encrypt(...args);
         },
-        async delete(...args) {
-          if (secretState.deleteError) throw secretState.deleteError;
-          await secrets.delete(...args);
+        async decrypt(...args) {
+          if (cipherState.decryptError) throw cipherState.decryptError;
+          return cipher.decrypt(...args);
         },
       },
       provider: async () => ((options.configured ?? true) ? provider.client : undefined),
@@ -184,8 +183,18 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
     }[];
   return {
     repos,
-    secrets,
-    secretState,
+    cipher,
+    cipherState,
+    /** 保存済みのトークン（復号したもの） */
+    async tokens(p: CalendarProvider = 'google', userId = U1) {
+      const row = await repos.calendarIntegrations.findByProvider(userId, p);
+      return row && cipher.decrypt(row.tokenCiphertext, tokenAad(userId, p));
+    },
+    /** 連携の行の数（全利用者） */
+    linked: async () =>
+      (await conn.db.select().from(calendarIntegration)).filter((r) =>
+        r.userId.startsWith(U1.slice(0, -1)),
+      ).length,
     provider,
     cognito,
     call,
@@ -232,7 +241,7 @@ describe('GET /api/integrations', () => {
       expect.objectContaining({ provider: 'outlook', status: 'error' }),
     ]);
     expect(schemaErrors('IntegrationList', response.json())).toEqual([]);
-    expect(response.body).not.toMatch(/integration\/|token_rejected|secret/i);
+    expect(response.body).not.toMatch(/token_rejected|secret|cipher|v1\./i);
     expect((await t.list(U2)).map((i) => i.status)).toEqual(['not_connected', 'not_connected']);
   });
 
@@ -340,17 +349,18 @@ describe('GET /api/integrations/{provider}/callback', () => {
     );
 
     const row = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
-    expect(row.secretName).toMatch(new RegExp(`^mock/integration/${U1}/google/[0-9a-f-]{36}$`));
-    expect(await t.secrets.get(row.secretName)).toEqual({
+    expect(row).toMatchObject({ status: 'connected', scope: 'test.scope' });
+    // DB に置くのは暗号文だけ（平文のトークンは、どの列にも無い）。復号すると元のトークン
+    expect(row.tokenCiphertext).toMatch(/^v1(\.[A-Za-z0-9_-]+){4}$/);
+    expect(JSON.stringify(row)).not.toMatch(SECRET_VALUES);
+    expect(await t.tokens()).toEqual({
       refreshToken: 'REFRESH-TOKEN-VALUE',
       accessToken: 'ACCESS-TOKEN-VALUE',
       expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
     });
-    expect(row).toMatchObject({ status: 'connected', scope: 'test.scope' });
-    // DB にトークンを置かない
-    expect(
-      JSON.stringify(await t.repos.calendarIntegrations.findByProvider(U1, 'google')),
-    ).not.toMatch(SECRET_VALUES);
+    // 別の利用者・別の連携先のものとしては読めない
+    expect(await t.cipher.decrypt(row.tokenCiphertext, tokenAad(U2, 'google'))).toBeUndefined();
+    expect(await t.cipher.decrypt(row.tokenCiphertext, tokenAad(U1, 'outlook'))).toBeUndefined();
   });
 
   it('同意を拒否したら denied。連携先は呼ばず、何も作らない', async () => {
@@ -400,7 +410,6 @@ describe('GET /api/integrations/{provider}/callback', () => {
       expect(locationOf(response), name).toBe(`${BASE}/settings?integration=error`);
     }
     expect(t.provider.exchanges).toEqual([]);
-    expect(t.secrets.store.size).toBe(0);
     expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
     expect(await t.repos.calendarIntegrations.listByUser(U2)).toEqual([]);
   });
@@ -414,7 +423,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
     expect(t.provider.exchanges).toEqual([]);
   });
 
-  it('交換の失敗・リフレッシュトークンなし・保存の失敗は error。連携の行を作らない', async () => {
+  it('交換の失敗・リフレッシュトークンなし・暗号化の失敗は error。連携の行を作らない', async () => {
     const t = await setup();
     const attempt = async () => {
       const { state, cookie } = await t.start();
@@ -431,11 +440,19 @@ describe('GET /api/integrations/{provider}/callback', () => {
     t.provider.state.exchangeError = undefined;
     t.provider.state.tokens = { accessToken: 'ACCESS-TOKEN-VALUE', expiresInSeconds: 3600 };
     expect(await attempt()).toBe(`${BASE}/settings?integration=error`);
-    expect(t.secrets.store.size).toBe(0);
     t.provider.state.tokens = TOKENS;
-    t.secretState.putError = new ExternalApiError('secrets-manager', 'putSecretValue', 'http', 400);
+    // 暗号化（KMS）の失敗
+    t.cipherState.encryptError = new ExternalApiError(
+      'kms',
+      'generateDataKey',
+      'http',
+      400,
+      undefined,
+      'AccessDeniedException',
+    );
     expect(await attempt()).toBe(`${BASE}/settings?integration=error`);
     expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
+    expect(t.logs()).toContain('kms.generateDataKey failed: http 400');
     expect(t.logs()).toContain('google-calendar.exchangeCode failed: timeout');
     expect(t.logs()).toContain('no_refresh_token');
   });
@@ -509,7 +526,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
     expect(locationOf(outlookDone)).toBe(`${BASE}/settings?integration=connected`);
   });
 
-  it('連携の行を作れなかったら（交換の間に退会）、置いたシークレットを残さない', async () => {
+  it('連携の行を作れなかったら（交換の間に退会）、error で戻し、何も残さない', async () => {
     const t = await setup();
     const { state, cookie } = await t.start();
     t.provider.state.onExchange = () => t.repos.users.delete(U1);
@@ -517,7 +534,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
     expect(response.statusCode).toBe(302);
     expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
     expect(t.provider.exchanges).toHaveLength(1);
-    expect(t.secrets.store.size).toBe(0);
+    expect(await t.linked()).toBe(0);
   });
 
   it('連携を始めたあとで退会した利用者には、何も作らない', async () => {
@@ -527,7 +544,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
     const response = await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie);
     expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
     expect(t.provider.exchanges).toEqual([]);
-    expect(t.secrets.store.size).toBe(0);
+    expect(await t.linked()).toBe(0);
   });
 
   it('トークン・認可コード・state・署名の鍵を、ログにも応答にも出さない', async () => {
@@ -540,14 +557,15 @@ describe('GET /api/integrations/{provider}/callback', () => {
       await t.callback({ code: 'AUTH-CODE-VALUE', state: `${state}x` }, cookie),
       await t.call('GET', '/api/integrations'),
     ];
-    t.secretState.deleteError = new ExternalApiError(
-      'secrets-manager',
-      'deleteSecret',
-      'http',
-      500,
-    );
+    const { tokenCiphertext } = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
+    // 解除のときの復号（KMS）の失敗
+    t.cipherState.decryptError = new ExternalApiError('kms', 'decrypt', 'http', 500);
     responses.push(await t.call('DELETE', '/api/integrations/google'));
     const logs = t.logs();
+    expect(logs).toContain('calendar token revoke failed');
+    // 暗号文も、ログ・応答に出さない
+    expect(logs).not.toContain(tokenCiphertext);
+    expect(responses.map((r) => r.body).join()).not.toContain(tokenCiphertext);
     expect(logs).toContain('/api/integrations/google/callback');
     expect(logs).toContain('state_mismatch');
     expect(logs).not.toMatch(SECRET_VALUES);
@@ -564,7 +582,7 @@ describe('GET /api/integrations/{provider}/callback', () => {
 });
 
 describe('DELETE /api/integrations/{provider}（解除）', () => {
-  it('連携先の許可を取り消し、シークレット・連携の行・取り込んだ予定を消して 204（IT-137）', async () => {
+  it('連携先の許可を取り消し、連携の行（トークン）・取り込んだ予定を消して 204（IT-137）', async () => {
     const t = await setup();
     await t.connect();
     const integration = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
@@ -582,7 +600,6 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     const response = await t.call('DELETE', '/api/integrations/google');
     expect(response.statusCode).toBe(204);
     expect(t.provider.revoked).toEqual(['REFRESH-TOKEN-VALUE']);
-    expect(t.secrets.store.size).toBe(0);
     expect(await t.repos.calendarIntegrations.listByUser(U1)).toEqual([]);
     expect(await t.repos.calendarEvents.listByUserAndDate(U1, '2026-11-25')).toEqual([]);
     expect((await t.list()).map((i) => i.status)).toEqual(['not_connected', 'not_connected']);
@@ -596,35 +613,41 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     expect((await t.call('DELETE', '/api/integrations/google', auth(U2))).statusCode).toBe(204);
     expect((await t.call('DELETE', '/api/integrations/yahoo')).statusCode).toBe(400);
     expect((await t.list())[0]!.status).toBe('connected');
-    expect(t.secrets.store.size).toBe(1);
+    expect(await t.tokens()).toBeDefined();
     expect(t.provider.revoked).toEqual([]);
   });
 
-  it('シークレットの削除に失敗したら 502 で、連携の行を残す（もう一度解除できる）', async () => {
+  it('連携先での取り消しに失敗しても・トークンを読めなくても、解除は 204 で行を消す', async () => {
     const t = await setup();
+    const failures: (() => void)[] = [
+      () => {
+        t.provider.state.revokeError = new ExternalApiError(
+          'google-calendar',
+          'revoke',
+          'http',
+          400,
+        );
+      },
+      // 復号（KMS）の一時的な失敗
+      () => {
+        t.cipherState.decryptError = new ExternalApiError('kms', 'decrypt', 'timeout');
+      },
+    ];
+    for (const fail of failures) {
+      await t.connect();
+      fail();
+      expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
+      expect((await t.list())[0]!.status).toBe('not_connected');
+      t.provider.state.revokeError = undefined;
+      t.cipherState.decryptError = undefined;
+    }
+    // 壊れた暗号文（読めない値）：取り消しは呼ばずに消す
     await t.connect();
-    t.secretState.deleteError = new ExternalApiError(
-      'secrets-manager',
-      'deleteSecret',
-      'http',
-      500,
-    );
-    const response = await t.call('DELETE', '/api/integrations/google');
-    expect(response.statusCode).toBe(502);
-    expect(response.json().error.code).toBe('EXTERNAL_SERVICE_ERROR');
-    expect((await t.list())[0]!.status).toBe('connected');
-    t.secretState.deleteError = undefined;
+    await t.repos.calendarIntegrations.update(U1, 'google', { tokenCiphertext: 'broken' });
+    t.provider.revoked.length = 0;
     expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
-    expect((await t.list())[0]!.status).toBe('not_connected');
-  });
-
-  it('連携先での取り消しに失敗しても、解除は続ける', async () => {
-    const t = await setup();
-    await t.connect();
-    t.provider.state.revokeError = new ExternalApiError('google-calendar', 'revoke', 'http', 400);
-    expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
-    expect(t.secrets.store.size).toBe(0);
-    expect((await t.list())[0]!.status).toBe('not_connected');
+    expect(t.provider.revoked).toEqual([]);
+    expect(await t.linked()).toBe(0);
   });
 
   it('解除のあと、もう一度連携できる。連携日時は新しくなり、エラーの状態も戻る（IT-138）', async () => {
@@ -646,14 +669,12 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     await t.connect();
     const third = (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!;
     expect(third).toMatchObject({ status: 'connected', lastError: null });
-    // 連携のたびに保存先の名前が変わり、前のものは残さない
-    expect(new Set([first.secretName, second.secretName, third.secretName]).size).toBe(3);
-    expect([...t.secrets.store.keys()]).toEqual([third.secretName]);
-
-    // 前の保存先を消せなくても、再連携は成功する（原因はログに種類だけ）
-    t.secretState.deleteError = new ExternalApiError('secrets-manager', 'deleteSecret', 'timeout');
-    expect(locationOf(await t.connect())).toBe(`${BASE}/settings?integration=connected`);
-    expect(t.logs()).toContain('previous calendar secret not deleted');
+    // 連携のたびに暗号文が変わり、行は1つのまま（前のトークンは上書きで消える）
+    expect(
+      new Set([first.tokenCiphertext, second.tokenCiphertext, third.tokenCiphertext]).size,
+    ).toBe(3);
+    expect(third.id).toBe(second.id);
+    expect(await t.linked()).toBe(1);
   });
 });
 
@@ -826,10 +847,8 @@ describe('計画生成・退会とのつながり', () => {
     await options();
     expect(await titles()).toEqual(['歯医者', '歯医者']);
 
-    // Google のシークレットが無くなった（＝再連携が要る）。Outlook は取れる
-    await t.secrets.delete(
-      (await t.repos.calendarIntegrations.findByProvider(U1, 'google'))!.secretName,
-    );
+    // Google のトークンが読めなくなった（＝再連携が要る）。Outlook は取れる
+    await t.repos.calendarIntegrations.update(U1, 'google', { tokenCiphertext: 'broken' });
     const plan = await options();
     expect(plan.warnings).toEqual([]);
     expect((await t.list()).map((i) => i.status)).toEqual(['error', 'connected']);
@@ -845,7 +864,7 @@ describe('計画生成・退会とのつながり', () => {
     await t.connect('outlook');
     const response = await t.call('DELETE', '/api/account');
     expect(response.statusCode).toBe(204);
-    expect(t.secrets.store.size).toBe(0);
+    expect(await t.linked()).toBe(0);
   });
 });
 
@@ -860,11 +879,12 @@ describe('OAuth クライアントが未登録の環境（実物の組み立て�
     });
     const requested: string[] = [];
     const failures: object[] = [];
+    const kmsCalls: object[] = [];
     // Secrets Manager の代用：何も登録されていない
     const integrations = createCalendarDeps(
       {
         MOCK_EXTERNAL: false,
-        INTEGRATION_SECRET_PREFIX: 'ai-schedule-app/test/integration/',
+        INTEGRATION_KMS_KEY_ID: 'arn:aws:kms:ap-northeast-1:123456789012:key/test',
         GOOGLE_OAUTH_SECRET_NAME: 'ai-schedule-app/google-oauth-client',
         MS_OAUTH_SECRET_NAME: 'ai-schedule-app/microsoft-oauth-client',
         AWS_REGION: 'ap-northeast-1',
@@ -878,6 +898,12 @@ describe('OAuth クライアントが未登録の環境（実物の組み立て�
               name: 'ResourceNotFoundException',
               $metadata: { httpStatusCode: 400 },
             });
+          },
+        },
+        kmsClient: {
+          async send(command) {
+            kmsCalls.push(command);
+            throw new Error('呼ばれないはず');
           },
         },
         onFailure: (failure) => failures.push(failure),
@@ -923,31 +949,36 @@ describe('OAuth クライアントが未登録の環境（実物の組み立て�
     const plan = await call('POST', '/agent/plans', { inputText: INPUT });
     expect(plan.statusCode).toBe(201);
     expect(plan.json().warnings).toEqual([]);
+    // 起動・一覧・計画（連携なし）では、KMS を呼ばない
+    expect(kmsCalls).toEqual([]);
   });
 
-  it('設定が無い環境（手元）では、連携に使うものを作らない。モックのときは実物を呼ばない', () => {
+  it('設定が無い環境（手元）では、連携に使うものを作らない。モックのときは実物を呼ばない', async () => {
     const base = {
       MOCK_EXTERNAL: false,
-      INTEGRATION_SECRET_PREFIX: undefined,
+      INTEGRATION_KMS_KEY_ID: undefined,
       GOOGLE_OAUTH_SECRET_NAME: undefined,
       MS_OAUTH_SECRET_NAME: undefined,
       AWS_REGION: 'ap-northeast-1',
     };
     expect(createCalendarDeps(base, conn.db)).toBeUndefined();
     expect(
-      createCalendarDeps({ ...base, INTEGRATION_SECRET_PREFIX: 'p/' }, undefined),
+      createCalendarDeps({ ...base, INTEGRATION_KMS_KEY_ID: 'key' }, undefined),
     ).toBeUndefined();
-    const mock = createCalendarDeps(
-      { ...base, MOCK_EXTERNAL: true, INTEGRATION_SECRET_PREFIX: 'p/' },
-      conn.db,
-      {
-        secretsClient: {
-          send: async () => {
-            throw new Error('呼ばれないはず');
-          },
-        },
+    const unreachable = {
+      send: async () => {
+        throw new Error('呼ばれないはず');
       },
+    };
+    const mock = createCalendarDeps(
+      { ...base, MOCK_EXTERNAL: true, INTEGRATION_KMS_KEY_ID: 'key' },
+      conn.db,
+      { secretsClient: unreachable, kmsClient: unreachable },
     );
-    expect(mock!.secrets.newName('u', 'google')).toContain('mock/integration/u/google/');
+    const aad = tokenAad('u', 'google');
+    const tokens = { refreshToken: 'R', accessToken: 'A', expiresAt: NOW.toISOString() };
+    expect(await mock!.cipher.decrypt(await mock!.cipher.encrypt(tokens, aad), aad)).toEqual(
+      tokens,
+    );
   });
 });

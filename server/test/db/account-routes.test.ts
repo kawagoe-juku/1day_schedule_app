@@ -1,5 +1,5 @@
 /**
- * 退会の API を、実際の DB で確かめる。Cognito・シークレットは代用品。
+ * 退会の API を、実際の DB で確かめる。Cognito は代用品。
  * 削除は実際にコミットするので、useTestDb（テストごとの巻き戻し）は使わず、
  * このファイル専用の利用者 ID を使って、終わったら消す。
  */
@@ -8,7 +8,6 @@ import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CognitoTokenRejectedError } from '../../src/adapters/cognito.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
-import { memoryIntegrationSecrets } from '../../src/adapters/integration-secrets.js';
 import { buildApp } from '../../src/app.js';
 import { loadConfig } from '../../src/config.js';
 import { createDb, type Db, type DbConnection } from '../../src/db/client.js';
@@ -22,7 +21,6 @@ const U1 = 'account-test-user-1';
 const U2 = 'account-test-user-2';
 /** 最初に、トークンが Cognito に通るかを確かめた記録 */
 const CHECKED = `checkToken:${U1}:token-${U1}`;
-const SECRET = `secrets:integration/${U1}/google`;
 const auth = (userId = U1) => ({ authorization: `Bearer token-${userId}` });
 
 let conn: DbConnection;
@@ -80,7 +78,7 @@ async function seedEverything(userId: string): Promise<number> {
   const integration = await repos.calendarIntegrations.upsert({
     userId,
     provider: 'google',
-    secretName: `integration/${userId}/google`,
+    tokenCiphertext: `cipher-${userId}`,
   });
   await repos.calendarEvents.upsertMany([
     {
@@ -121,32 +119,20 @@ const total = (counts: Record<string, number>) =>
 
 async function setup(db: Db = conn.db) {
   const cognito = fakeCognito();
-  const state: { secretsFail?: Error } = {};
   app = await buildApp({
     config,
     verifier: fakeVerifier,
     cognito: cognito.client,
     records: { db },
-    integrations: {
-      db,
-      provider: async () => undefined,
-      secrets: {
-        ...memoryIntegrationSecrets(),
-        async delete(name) {
-          cognito.actions.push(`secrets:${name}`);
-          if (state.secretsFail) throw state.secretsFail;
-        },
-      },
-    },
     logger: false,
   });
   const remove = (userId = U1) =>
     app!.inject({ method: 'DELETE', url: '/api/account', headers: auth(userId) });
-  return { cognito, state, remove };
+  return { cognito, remove };
 }
 
 describe('退会（DELETE /api/account）', () => {
-  it('全テーブルから利用者の行を消し、トークンの確認・シークレット・DB・Cognito の順に呼ぶ。別の利用者は残る（IT-143）', async () => {
+  it('全テーブルから利用者の行（カレンダー連携のトークンを含む）を消し、トークンの確認・Cognito の順に呼ぶ。別の利用者は残る（IT-143）', async () => {
     const planId = await seedEverything(U1);
     const otherPlanId = await seedEverything(U2);
     const before = await rowCounts(U1, planId);
@@ -159,8 +145,7 @@ describe('退会（DELETE /api/account）', () => {
     expect(res.statusCode).toBe(204);
     expect(total(await rowCounts(U1, planId))).toBe(0);
     expect(await rowCounts(U2, otherPlanId)).toEqual(other);
-    // シークレットは、連携の行にある名前で消す（その利用者の分だけ）
-    expect(cognito.actions).toEqual([CHECKED, SECRET, `deleteUser:${U1}:token-${U1}`]);
+    expect(cognito.actions).toEqual([CHECKED, `deleteUser:${U1}:token-${U1}`]);
   });
 
   it('トークンが失効していたら 401 で、何も消さない（全端末ログアウトの後の退会）', async () => {
@@ -175,7 +160,7 @@ describe('退会（DELETE /api/account）', () => {
     expect(cognito.actions).toEqual([CHECKED]);
   });
 
-  it('DB の削除に失敗したら 500 で、行は全部残り、Cognito は消さない。やり直せる（IT-145）', async () => {
+  it('DB の削除に失敗したら 500 で、行は全部残り、Cognito は消さない（IT-145）', async () => {
     const planId = await seedEverything(U1);
     const before = await rowCounts(U1, planId);
     // 削除のあと、確定の前に失敗させる（ほかの操作は、そのまま通す）
@@ -193,24 +178,13 @@ describe('退会（DELETE /api/account）', () => {
     const { remove, cognito } = await setup(failing);
     expect((await remove()).statusCode).toBe(500);
     expect(await rowCounts(U1, planId)).toEqual(before);
-    // 連携の行が残っているので、次の退会でもシークレットの名前が分かる
-    expect(cognito.actions).toEqual([CHECKED, SECRET]);
-    expect((await remove()).statusCode).toBe(500);
-    expect(cognito.actions).toEqual([CHECKED, SECRET, CHECKED, SECRET]);
+    expect(cognito.actions).toEqual([CHECKED]);
   });
 
-  it('シークレット・Cognito で失敗したらエラーを返し、もう一度呼ぶと残りが消える', async () => {
+  it('Cognito で失敗したらエラーを返し、もう一度呼ぶと残りが消える', async () => {
     const planId = await seedEverything(U1);
-    const before = await rowCounts(U1, planId);
-    const { remove, cognito, state } = await setup();
+    const { remove, cognito } = await setup();
 
-    state.secretsFail = new Error('テスト用の失敗');
-    expect((await remove()).statusCode).toBe(500);
-    // シークレットを消せないうちは、DB（保存先の名前を持つ連携の行）を消さない
-    expect(await rowCounts(U1, planId)).toEqual(before);
-    expect(cognito.actions).toEqual([CHECKED, SECRET]);
-
-    state.secretsFail = undefined;
     cognito.state.failWith = new ExternalApiError('cognito', 'delete_user', 'timeout');
     cognito.state.failOn = 'deleteUser';
     expect((await remove()).statusCode).toBe(502);
@@ -220,8 +194,6 @@ describe('退会（DELETE /api/account）', () => {
     cognito.state.failWith = undefined;
     expect((await remove()).statusCode).toBe(204);
     expect(cognito.actions.at(-1)).toBe(`deleteUser:${U1}:token-${U1}`);
-    // 行が消えたあとのやり直しでは、シークレットは空振り（もう消してある）
-    expect(cognito.actions.filter((a) => a === SECRET)).toHaveLength(2);
   });
 
   it('行の無い利用者（まだ何も保存していない）も退会できる', async () => {
