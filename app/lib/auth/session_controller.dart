@@ -223,6 +223,10 @@ class SessionController extends Notifier<SessionState> {
     if (state is SessionSignedIn) await _expire();
   }
 
+  /// サーバ側でログインを無効にした（全端末ログアウト・退会）あとに呼ぶ。
+  /// この端末のログイン情報も消して、ログイン画面へ戻す。
+  Future<void> signedOutElsewhere() => _expire();
+
   /// API に付けるアクセストークン。
   ///
   /// 無操作の時間が上限を超えていたとき、またはログインの有効期限が切れていたときは、

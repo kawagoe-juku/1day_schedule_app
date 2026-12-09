@@ -56,6 +56,21 @@ class TestEnvironment {
   /// `PUT /api/profile` で最後に保存された内容（保存されていなければ null）
   Map<String, Object?>? savedProfile;
 
+  /// サーバにあるプロファイルの値（保存した項目が、ここに重なる）
+  final Map<String, Object?> profile = {};
+
+  /// サーバにある設定（`/api/privacy-settings`・`/api/point-programs`・`/api/notification-settings` が読み書きする）
+  Map<String, Object?> privacySettings = {
+    'memoUsageConsent': false,
+    'locationUsageConsent': false,
+    'calendarUsageConsent': false,
+  };
+  List<Object?> enabledPrograms = [];
+  bool notificationEnabled = false;
+
+  /// 設定・アカウントの API のうち、このパスへの次の1回の応答を差し替える（失敗・遅い応答をまねる）
+  final failures = <String, FutureOr<ResponseBody> Function(RequestOptions)>{};
+
   /// 計画の API（`/agent/plans` 以下）の応答。テストごとに差し替える
   FutureOr<ResponseBody> Function(RequestOptions options)? planHandler;
 
@@ -84,18 +99,65 @@ class TestEnvironment {
   Map<String, Object?> _profile() => {
     'email': testEmail,
     'onboardingCompleted': onboardingCompleted,
-    'homeAddress': savedProfile?['homeAddress'],
-    'homeLocation': savedProfile == null
+    'homeAddress': profile['homeAddress'],
+    'homeLocation': profile['homeAddress'] == null
         ? null
         : {'lat': 35.681236, 'lng': 139.767125},
-    'frequentStations': savedProfile?['frequentStations'] ?? frequentStations,
-    'walkingSpeed': savedProfile?['walkingSpeed'] ?? 'normal',
-    'preparationTimeMinutes': savedProfile?['preparationTimeMinutes'] ?? 30,
-    'priorityCondition': savedProfile?['priorityCondition'] ?? 'on_time',
-    'termsAcceptedAt': savedProfile?['acceptTerms'] == true
+    'frequentStations': profile['frequentStations'] ?? frequentStations,
+    'walkingSpeed': profile['walkingSpeed'] ?? 'normal',
+    'preparationTimeMinutes': profile['preparationTimeMinutes'] ?? 30,
+    'priorityCondition': profile['priorityCondition'] ?? 'on_time',
+    'termsAcceptedAt': profile['acceptTerms'] == true
         ? '2026-11-11T12:00:00+09:00'
         : null,
   };
+
+  static const _programs = {
+    'rakuten': ('楽天ポイント', ['ファミリーマート', 'マクドナルド', 'すき家', 'ガスト']),
+    'vpoint': ('Vポイント', ['ファミリーマート', 'ウエルシア']),
+    'dpoint': ('dポイント', ['ローソン', 'マツモトキヨシ', 'ライフ', '東急ストア']),
+    'ponta': ('Ponta', ['ローソン', '成城石井', 'すき家', '大戸屋']),
+    'waon': ('WAON POINT', ['イオン', 'ミニストップ', 'ウエルシア']),
+    'nanaco': ('nanaco', ['セブン-イレブン', 'イトーヨーカドー', 'デニーズ']),
+  };
+
+  /// メモリ上の設定・アカウントの API。
+  FutureOr<ResponseBody>? _settings(RequestOptions options) {
+    final path = options.uri.path;
+    if (failures.remove(path) case final failure?) return failure(options);
+    final body = options.data is String
+        ? bodyOf(options)
+        : const <String, Object?>{};
+    final put = options.method == 'PUT';
+    switch (path) {
+      case '/api/privacy-settings':
+        if (put) privacySettings = body;
+        return FakeHttpAdapter.jsonResponse(200, privacySettings);
+      case '/api/point-programs':
+        if (put) enabledPrograms = body['enabledProgramCodes']! as List;
+        return FakeHttpAdapter.jsonResponse(200, {
+          'items': [
+            for (final MapEntry(key: code, value: (name, chains))
+                in _programs.entries)
+              {
+                'programCode': code,
+                'programName': name,
+                'storeChains': chains,
+                'isEnabled': enabledPrograms.contains(code),
+              },
+          ],
+        });
+      case '/api/notification-settings':
+        if (put) notificationEnabled = body['notificationEnabled']! as bool;
+        return FakeHttpAdapter.jsonResponse(200, {
+          'notificationEnabled': notificationEnabled,
+          'deliveryAvailable': false,
+        });
+      case '/api/account/logout-all' || '/api/account':
+        return ResponseBody.fromString('', 204);
+    }
+    return null;
+  }
 
   ResponseBody _suggestions(List<Map<String, Object?>> items) =>
       suggestionsUnavailable
@@ -173,6 +235,7 @@ class TestEnvironment {
     ]) {
       return _records(options, kind == 'memos' ? memos : routines, rest);
     }
+    if (_settings(options) case final response?) return response;
     switch (options.uri.path) {
       case '/api/config':
         if (configUnavailable) {
@@ -215,6 +278,7 @@ class TestEnvironment {
           final body = (jsonDecode(options.data as String) as Map)
               .cast<String, Object?>();
           savedProfile = body;
+          profile.addAll(body);
           if (body['completeOnboarding'] == true) onboardingCompleted = true;
         }
         return FakeHttpAdapter.jsonResponse(200, _profile());
@@ -288,7 +352,10 @@ void expectScreen(String title) {
 
 /// [label] のボタンを押して、画面が切り替わるのを待つ。
 Future<void> tapButton(WidgetTester tester, String label) async {
-  await tester.tap(find.widgetWithText(OutlinedButton, label));
+  final button = find.widgetWithText(OutlinedButton, label);
+  // 画面の外にあっても、スクロールしてから押す
+  await tester.ensureVisible(button);
+  await tester.tap(button);
   await tester.pumpAndSettle();
 }
 
