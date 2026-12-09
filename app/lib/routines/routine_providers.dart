@@ -53,7 +53,10 @@ class RoutinesController extends AsyncNotifier<List<Routine>> {
   );
 
   /// 同じ ID の行を差し替える。無ければ末尾に足す。
+  ///
+  /// 一覧を取得できていないとき（取得に失敗したまま登録した）は、登録した1件だけの一覧にせず、取り直す。
   void _put(Routine saved) {
+    if (!state.hasValue) return ref.invalidateSelf();
     final current = state.value ?? const <Routine>[];
     state = AsyncData([
       for (final routine in current) routine.id == saved.id ? saved : routine,

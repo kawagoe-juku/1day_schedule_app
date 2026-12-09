@@ -284,16 +284,29 @@ void main() {
 
     expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
     expect(find.text('通院'), findsNothing);
-    // 一覧が出るまでは、登録できない
-    FilledButton create() =>
-        tester.widget<FilledButton>(find.byKey(const Key('routine-new')));
-    expect(create().onPressed, isNull);
 
     await tester.tap(find.text(LoadErrorView.retryLabel));
     await tester.pumpAndSettle();
     expect(find.text('通院'), findsOneWidget);
     expect(env.requestsTo(_path), hasLength(2));
-    expect(create().onPressed, isNotNull);
+  });
+
+  testWidgets('取得に失敗していても新規登録でき、保存のあとに一覧を取り直す', (tester) async {
+    final env = await _pump(
+      tester,
+      routines: [_routine(5, '通院')],
+      prepare: (env) => env.recordFailure = _connectionError,
+    );
+    expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
+
+    await _tap(tester, 'routine-new');
+    await _fill(tester, name: '習い事', start: '10:00', end: '11:00');
+    await _tap(tester, 'routine-save');
+    expect(find.text('保存しました'), findsOneWidget);
+    // 登録した1件だけにせず、取り直した一覧を出す
+    expect(find.text('通院'), findsOneWidget);
+    expect(find.text('習い事'), findsOneWidget);
+    expect(env.requestsTo(_path), hasLength(2));
   });
 
   testWidgets('保存の 400 は、サーバの文を入力欄の下に出す', (tester) async {

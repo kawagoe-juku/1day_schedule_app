@@ -32,6 +32,7 @@ final memosProvider =
     );
 
 /// 作成・編集・行チェック・削除。API の応答で一覧を差し替える（取り直さない）。失敗はそのまま投げる。
+/// 一覧の取得に失敗したままでも作成でき、そのときだけ一覧を取り直す。
 class MemosController extends AsyncNotifier<List<Memo>> {
   MemosClient get _api => ref.read(apiProvider).memos;
   List<Memo> get _current => state.value ?? const [];
@@ -42,7 +43,12 @@ class MemosController extends AsyncNotifier<List<Memo>> {
 
   Future<void> create(String text) async {
     final created = await _api.createMemo(body: MemoCreate(memoText: text));
-    state = AsyncData([created, ..._current]);
+    // 一覧を取得できていないときは、作った1件だけの一覧にせず、取り直す
+    if (state.hasValue) {
+      state = AsyncData([created, ..._current]);
+    } else {
+      ref.invalidateSelf();
+    }
   }
 
   /// 本文を変える。チェックは、同じ文の行に引き継ぐ。

@@ -106,13 +106,13 @@ class _MemosScreenState extends ConsumerState<MemosScreen> {
                 const SizedBox(height: 16),
                 FilledButton(
                   key: const Key('memo-new'),
-                  // 一覧が出るまでは押せない（取得前に足すと、一覧が作った1件だけになる）
-                  onPressed: memos.hasValue
-                      ? () => setState(() {
+                  // 取得中だけ押せない。取得に失敗していても作成できる（保存のあとに取り直す）
+                  onPressed: memos.isLoading
+                      ? null
+                      : () => setState(() {
                           _editing = null;
                           _formOpen = true;
-                        })
-                      : null,
+                        }),
                   child: const Text('新規作成'),
                 ),
               ],

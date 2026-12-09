@@ -103,13 +103,13 @@ class _RoutinesScreenState extends ConsumerState<RoutinesScreen> {
                 const SizedBox(height: 16),
                 FilledButton(
                   key: const Key('routine-new'),
-                  // 一覧が出るまでは押せない（取得前に足すと、一覧が登録した1件だけになる）
-                  onPressed: routines.hasValue
-                      ? () => setState(() {
+                  // 取得中だけ押せない。取得に失敗していても登録できる（保存のあとに取り直す）
+                  onPressed: routines.isLoading
+                      ? null
+                      : () => setState(() {
                           _editing = null;
                           _formOpen = true;
-                        })
-                      : null,
+                        }),
                   child: const Text('新規登録'),
                 ),
               ],
