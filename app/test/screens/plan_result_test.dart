@@ -4,6 +4,7 @@ import 'package:ai_schedule_app/api/generated/api.dart';
 import 'package:ai_schedule_app/plans/plan_providers.dart';
 import 'package:ai_schedule_app/routing/app_router.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
+import 'package:ai_schedule_app/widgets/plan_timeline.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -158,7 +159,7 @@ void main() {
   testWidgets('URL を直接開くと、地図とタイムラインが出る。時刻は日本時間の HH:mm で順に並ぶ', (tester) async {
     final env = await _pump(tester);
 
-    expectScreen('行動計画結果');
+    expectScreen('行動計画');
     expect(env.planRequests.single.uri.path, _path);
     expect(find.bySemanticsLabel(RegExp('行動計画ルート地図')), findsOneWidget);
     // 地図のキーが無いので簡易地図。凡例は、計画に出てくる移動手段だけ
@@ -554,6 +555,67 @@ void main() {
     );
     expect(find.text('地図に表示できる場所がありません'), findsOneWidget);
     expect(find.text('タイムライン'), findsOneWidget);
+  });
+
+  group('地図／均等／一覧の切替', () {
+    Finder map() => find.bySemanticsLabel(RegExp('行動計画ルート地図'));
+
+    testWidgets('既定は均等。一覧は地図を出さず、地図は画面の高さの約 65% にする', (tester) async {
+      await _pump(tester);
+      expect(tester.getSize(map()).height, 240);
+
+      await _tap(tester, 'view-list');
+      expect(map(), findsNothing);
+      expect(find.text('タイムライン'), findsOneWidget);
+      expect(find.byKey(const Key('timeline-1')), findsOneWidget);
+
+      await _tap(tester, 'view-map');
+      expect(tester.getSize(map()).height, closeTo(844 * 0.65, 0.1));
+      await _tap(tester, 'view-balanced');
+      expect(tester.getSize(map()).height, 240);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Web 幅（1280）：地図は地図2：右1、均等は左右、一覧は地図なし。はみ出さない', (tester) async {
+      await _pump(tester, width: 1280);
+      final balanced = tester.getSize(map());
+      expect(balanced, const Size(420, 360));
+
+      await _tap(tester, 'view-map');
+      final large = tester.getSize(map());
+      final timeline = tester.getSize(find.byType(PlanTimeline));
+      expect(large.height, closeTo(844 * 0.65, 0.1));
+      expect(large.width, greaterThan(timeline.width * 1.8));
+      expect(
+        tester.getTopLeft(map()).dx,
+        lessThan(tester.getTopLeft(find.text('タイムライン')).dx),
+      );
+
+      await _tap(tester, 'view-list');
+      expect(map(), findsNothing);
+      await _tap(tester, 'expand-2');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('修正・削除のあとも、選んだ表示のままにする', (tester) async {
+      final env = await _pump(
+        tester,
+        handler: (r) =>
+            r.method == 'GET' ? null : planResponse(r, _plan(withStop: false)),
+      );
+      await _tap(tester, 'view-list');
+      await _revise(tester, 'パンは買わなくていい');
+      expect(find.text('計画を修正しました'), findsOneWidget);
+      expect(map(), findsNothing);
+
+      await _tap(tester, 'view-map');
+      await _tap(tester, 'expand-3');
+      await _tap(tester, 'delete-3');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expect(_sent(env).last.method, 'DELETE');
+      expect(tester.getSize(map()).height, closeTo(844 * 0.65, 0.1));
+    });
   });
 
   testWidgets('Web 幅（1280）では、地図とタイムラインを左右に並べ、はみ出さない', (tester) async {
