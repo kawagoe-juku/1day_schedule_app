@@ -28,6 +28,7 @@ import { planRoutes, type PlanRouteOptions } from './routes/plans.js';
 import { profileRoutes, type ProfileStore } from './routes/profile.js';
 import { routineRoutes } from './routes/routines.js';
 import { sessionRoutes } from './routes/session.js';
+import { settingsRoutes } from './routes/settings.js';
 
 /** クライアント指定の x-request-id は、ログ・応答ヘッダーに安全な形式のみ受け付ける */
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -85,7 +86,7 @@ export interface BuildAppOptions {
   cognito?: CognitoUserClient;
   /** 計画の API（/agent/plans）が使うもの。DB・AI・Google Maps が未設定なら、計画の API は 500 を返す */
   plans?: PlanRouteOptions;
-  /** メモ・ルーティンの API が使うもの。DB が未設定なら、500 を返す */
+  /** メモ・ルーティン・設定の API が使うもの。DB が未設定なら、500 を返す */
   records?: RecordRouteOptions;
   logger?: FastifyServerOptions['logger'];
 }
@@ -206,6 +207,7 @@ export async function buildApp({
   await app.register(planRoutes, plans);
   await app.register(memoRoutes, records);
   await app.register(routineRoutes, records);
+  await app.register(settingsRoutes, records);
 
   return app;
 }
