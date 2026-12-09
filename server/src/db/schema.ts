@@ -21,6 +21,7 @@ import {
   time,
   timestamp,
   unique,
+  uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
 
@@ -279,6 +280,11 @@ export const calendarIntegration = pgTable(
     status: varchar({ length: 20 }).notNull().default('connected'),
     /** 暗号化したトークン（adapters/token-cipher.ts の形）。API・ログには出さない */
     tokenCiphertext: text().notNull(),
+    /**
+     * 連携の世代。連携（再連携を含む）のたびに新しい値にし、トークンの更新では変えない。
+     * 取り込みの間に連携がやり直されたかを、これで見分ける。API には出さない
+     */
+    generation: uuid().notNull(),
     scope: varchar({ length: 255 }),
     connectedAt: timestamptz().notNull().defaultNow(),
     lastSyncedAt: timestamptz(),

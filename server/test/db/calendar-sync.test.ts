@@ -230,7 +230,12 @@ describe('カレンダーの取り込み', () => {
       accessToken: 'ACCESS-OLD',
       expiresAt: new Date(NOW.getTime() + 30_000).toISOString(),
     });
+    const before = (await t.integration())!;
     expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 0 });
+    // トークンの書き戻しでは、世代は変わらない（連携のやり直しではない）
+    const after = (await t.integration())!;
+    expect(after.generation).toBe(before.generation);
+    expect(after.tokenCiphertext).not.toBe(before.tokenCiphertext);
     expect(t.google.calls.map((c) => c.split(' ').slice(0, 2).join(' '))).toEqual([
       'refresh REFRESH',
       'list ACCESS-NEW',
@@ -410,6 +415,43 @@ describe('カレンダーの取り込み', () => {
     expect(await t.integration()).toMatchObject({ status: 'connected', lastError: null });
     expect(await t.rows(DATES[0]!)).toEqual([]);
     expect(await t.tokens('google')).toEqual(NEW_TOKENS);
+  });
+
+  it('同じミリ秒に連携し直されても（連携日時・行の ID が同じでも）、世代で見分けて結果を捨てる', async () => {
+    const t = await setup();
+    const connectedAt = new Date(NOW);
+    const linkAt = async (value: StoredTokens) =>
+      t.repos.calendarIntegrations.upsert({
+        userId: U1,
+        provider: 'google',
+        tokenCiphertext: await t.encrypted('google', value),
+        connectedAt,
+      });
+    const first = await linkAt({
+      refreshToken: 'REFRESH',
+      accessToken: 'ACCESS',
+      expiresAt: new Date(NOW.getTime() + 30 * 60_000).toISOString(),
+    });
+    let second: typeof first | undefined;
+    // 予定の取得を待つ間に、同じ連携日時で連携し直す（解除を挟まないので、行の ID も同じ）
+    t.google.client.listEvents = async () => {
+      second = await linkAt(NEW_TOKENS);
+      return [event('old-account', '2026-12-09T10:00', '2026-12-09T11:00')];
+    };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(second).toMatchObject({ id: first.id, connectedAt: first.connectedAt });
+    expect(second!.generation).not.toBe(first.generation);
+    expect(t.failures).toEqual([{ provider: 'google', reason: 'superseded' }]);
+    expect(await t.rows(DATES[0]!)).toEqual([]);
+    expect(await t.integration()).toMatchObject({ status: 'connected', lastSyncedAt: null });
+
+    // 拒否の応答が遅れて届いた場合も、新しい連携を「切れた」にしない
+    t.google.client.listEvents = async () => {
+      await linkAt(NEW_TOKENS);
+      throw new TokenRejectedError();
+    };
+    await syncCalendars(t.deps, U1, DATES);
+    expect(await t.integration()).toMatchObject({ status: 'connected', lastError: null });
   });
 
   it('世代の確認は行をロックして行う：確定するまで、別の接続からの再連携（上書き）を待たせる', async () => {

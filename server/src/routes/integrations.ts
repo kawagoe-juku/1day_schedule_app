@@ -12,7 +12,7 @@ import { ExternalApiError } from '../adapters/http.js';
 import { CALENDAR_PROVIDERS } from '../adapters/integration-secrets.js';
 import { tokenAad } from '../adapters/token-cipher.js';
 import { jstDate, toIso } from '../agent/time.js';
-import { REVOKE_TIMEOUT_MS, settledWithin, type CalendarDeps } from '../calendar-sync.js';
+import { REVOKE_TIMEOUT_MS, withinDeadline, type CalendarDeps } from '../calendar-sync.js';
 import type { Db } from '../db/client.js';
 import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
 import { repositories } from '../db/repositories/index.js';
@@ -234,22 +234,24 @@ export async function integrationRoutes(
     const repos = db && repositories(db);
     const row = await repos?.calendarIntegrations.findByProvider(userId, provider);
     if (repos && row) {
-      const revoke = async () => {
+      const revoke = async (signal: AbortSignal) => {
         try {
           const client = await calendar?.provider(provider);
           if (calendar && client?.revoke) {
             const tokens = await calendar.cipher.decrypt(
               row.tokenCiphertext,
               tokenAad(userId, provider),
+              signal,
             );
-            if (tokens) await client.revoke(tokens.refreshToken);
+            // 期限を過ぎていたら、取り消しを始めない（遅れて届いた取り消しが、その間の再連携の許可まで消さないように）
+            if (tokens && !signal.aborted) await client.revoke(tokens.refreshToken, signal);
           }
         } catch {
-          request.log.warn({ provider }, 'calendar token revoke failed');
+          if (!signal.aborted) request.log.warn({ provider }, 'calendar token revoke failed');
         }
       };
-      // 待ちきれなければ、取り消しをあきらめて行を消す（残った処理は何も書かないので、あとで終わっても害は無い）
-      if (!(await settledWithin(revoke(), REVOKE_TIMEOUT_MS))) {
+      // 待ちきれなければ、取り消しをあきらめて行を消す（期限のあとは、取り消しの要求を送らない・中断する）
+      if (!(await withinDeadline(revoke, REVOKE_TIMEOUT_MS))) {
         request.log.warn({ provider, reason: 'timeout' }, 'calendar token revoke failed');
       }
       await repos.calendarIntegrations.delete(userId, provider);

@@ -1,5 +1,5 @@
 {
-  "id": "6b3ed630-9583-4f3a-8c16-c8f67969ee49",
+  "id": "c85bddad-2e7d-460c-9835-907bff432f0d",
   "prevId": "462bcdec-62de-4426-ac12-e168561a2c50",
   "version": "7",
   "dialect": "postgresql",
@@ -308,6 +308,12 @@
         "token_ciphertext": {
           "name": "token_ciphertext",
           "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "generation": {
+          "name": "generation",
+          "type": "uuid",
           "primaryKey": false,
           "notNull": true
         },

@@ -100,7 +100,13 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
   await repos.users.ensure(U1);
   await repos.users.update(U1, { homeLatitude: HOME.lat, homeLongitude: HOME.lng });
   const cipher = localTokenCipher();
-  const cipherState: { encryptError?: Error; decryptError?: Error; decryptHang?: boolean } = {};
+  const cipherState: {
+    encryptError?: Error;
+    decryptError?: Error;
+    decryptHang?: boolean;
+    /** 復号がこの時間だけ遅れて、そのあと成功する */
+    decryptDelayMs?: number;
+  } = {};
   const provider = fakeProvider();
   let time = NOW.getTime();
   const logs: string[] = [];
@@ -134,6 +140,9 @@ async function setup(options: { baseUrl?: string; configured?: boolean } = {}) {
         async decrypt(...args) {
           if (cipherState.decryptError) throw cipherState.decryptError;
           if (cipherState.decryptHang) return new Promise(() => {});
+          if (cipherState.decryptDelayMs) {
+            await new Promise((resolve) => setTimeout(resolve, cipherState.decryptDelayMs));
+          }
           return cipher.decrypt(...args);
         },
       },
@@ -249,7 +258,7 @@ describe('GET /api/integrations', () => {
       expect.objectContaining({ provider: 'outlook', status: 'error' }),
     ]);
     expect(schemaErrors('IntegrationList', response.json())).toEqual([]);
-    expect(response.body).not.toMatch(/token_rejected|secret|cipher|v1\./i);
+    expect(response.body).not.toMatch(/token_rejected|secret|cipher|generation|v1\./i);
     expect((await t.list(U2)).map((i) => i.status)).toEqual(['not_connected', 'not_connected']);
   });
 
@@ -703,6 +712,31 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     expect(t.provider.revoked).toEqual([]);
     expect(t.logs()).toContain('"reason":"timeout"');
   }, 10_000);
+
+  it.each([
+    ['解除', '/api/integrations/google'],
+    ['退会', '/api/account'],
+  ])(
+    '%s：復号が期限（3秒）より遅れて終わっても、そのあとで取り消しを呼ばない（その間の再連携の許可を消さない）',
+    async (_name, url) => {
+      const t = await setup();
+      await t.connect();
+      t.cipherState.decryptDelayMs = 3300;
+      expect((await t.call('DELETE', url)).statusCode).toBe(204);
+      expect(await t.linked()).toBe(0);
+      // 遅れていた復号が終わるまで待つ
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(t.provider.revoked).toEqual([]);
+      expect(t.logs()).toContain('"reason":"timeout"');
+      // 期限内に終わる遅れなら、これまでどおり取り消す
+      t.cipherState.decryptDelayMs = 50;
+      await t.repos.users.ensure(U1);
+      await t.connect();
+      expect((await t.call('DELETE', url)).statusCode).toBe(204);
+      expect(t.provider.revoked).toEqual(['REFRESH-TOKEN-VALUE']);
+    },
+    15_000,
+  );
 
   it('解除のあと、もう一度連携できる。連携日時は新しくなり、エラーの状態も戻る（IT-138）', async () => {
     const t = await setup();

@@ -25,9 +25,10 @@ export interface TokenCipher {
   encrypt(tokens: StoredTokens, aad: string): Promise<string>;
   /**
    * 復号できない（壊れている・書き換えられた・鍵が違う・AAD が違う）なら undefined。
-   * KMS の一時的な失敗（タイムアウト・権限など）は例外
+   * KMS の一時的な失敗（タイムアウト・権限など）は例外。
+   * signal が打ち切られたら、KMS への要求を中断する（例外になる）
    */
-  decrypt(blob: string, aad: string): Promise<StoredTokens | undefined>;
+  decrypt(blob: string, aad: string, signal?: AbortSignal): Promise<StoredTokens | undefined>;
 }
 
 /** AAD：どの利用者の・どの連携先のトークンか */
@@ -36,7 +37,7 @@ export const tokenAad = (userId: string, provider: CalendarProvider) =>
 
 /** KMS の呼び出し口（テストでは send を差し替える） */
 export interface KmsClient {
-  send(command: object): Promise<unknown>;
+  send(command: object, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
 }
 
 const VERSION = 'v1';
@@ -113,12 +114,15 @@ export function createKmsTokenCipher(options: {
         maxAttempts: 2,
         requestHandler: { connectionTimeout: 2000, requestTimeout: 3000 },
       });
-      return { send: (command: object) => kms.send(command as DecryptCommand) };
+      return {
+        send: (command: object, sendOptions?: { abortSignal?: AbortSignal }) =>
+          kms.send(command as DecryptCommand, sendOptions),
+      };
     })();
   /** 呼び出して、失敗は ExternalApiError（502）にそろえる。SDK のエラー文（鍵の ARN を含む）は残さず、種類の名前だけにする */
-  const call = async (operation: string, command: object) => {
+  const call = async (operation: string, command: object, abortSignal?: AbortSignal) => {
     try {
-      return (await client.send(command)) as {
+      return (await client.send(command, abortSignal && { abortSignal })) as {
         Plaintext?: Uint8Array;
         CiphertextBlob?: Uint8Array;
       };
@@ -154,7 +158,7 @@ export function createKmsTokenCipher(options: {
         key.fill(0);
       }
     },
-    async decrypt(blob, aad) {
+    async decrypt(blob, aad, signal) {
       const parts = parse(blob);
       if (!parts) return undefined;
       let key: Uint8Array | undefined;
@@ -162,6 +166,7 @@ export function createKmsTokenCipher(options: {
         ({ Plaintext: key } = await call(
           'decrypt',
           new DecryptCommand({ ...base, CiphertextBlob: parts.wrappedKey }),
+          signal,
         ));
       } catch (error) {
         // 暗号化されたデータキーが壊れている・この鍵のものでない → 読めない値として扱う（再連携で作り直される）

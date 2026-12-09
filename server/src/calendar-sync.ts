@@ -124,14 +124,24 @@ export function createCalendarDeps(
 /** 解除・退会のとき、連携先での許可の取り消し（復号を含む）を待つ時間の上限 */
 export const REVOKE_TIMEOUT_MS = 3000;
 
-/** 時間内に終われば true。終わらなければ待つのをやめて false（残った処理は止めない） */
-export async function settledWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+/**
+ * 期限つきで実行する。時間内に終われば true。
+ * 期限が来たら、signal で処理側に知らせて（その先の呼び出しを始めない・進行中の要求を中断する）、待つのをやめて false
+ */
+export async function withinDeadline(
+  run: (signal: AbortSignal) => Promise<unknown>,
+  ms: number,
+): Promise<boolean> {
+  const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      work.then(() => true),
+      run(controller.signal).then(() => true),
       new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), ms);
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve(false);
+        }, ms);
       }),
     ]);
   } finally {
@@ -172,16 +182,15 @@ async function syncOne(
       return reason;
     });
   /**
-   * この取り込みの間に、連携が解除・やり直しされていないか（連携日時は、連携のたびに変わる）。
+   * この取り込みの間に、連携が解除・やり直しされていないか（世代は、連携のたびに変わる。
+   * 連携日時はミリ秒までなので、同じミリ秒の再連携を見分けられない）。
    * 変わっていたら、古い連携の結果（予定・状態）を新しい連携に書かない。
    * 書き込むトランザクションの中では、行をロックして確かめる（確かめたあと・書く前に、再連携が割り込まない。
    * 再連携・解除は、こちらの確定を待ってから行を上書き・削除し、予定も消す）
    */
   const isCurrent = async (repos: ReturnType<typeof repositories>, lock = false) => {
     const row = await repos.calendarIntegrations.findByProvider(userId, provider, lock);
-    return (
-      row?.id === integration.id && row.connectedAt.getTime() === integration.connectedAt.getTime()
-    );
+    return row?.id === integration.id && row.generation === integration.generation;
   };
 
   if (integration.status === 'error') return 'needs_reconnect';

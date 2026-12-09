@@ -252,6 +252,33 @@ describe('トークンの暗号化（KMS のデータキー＋AES-256-GCM）', (
     expect(await cipher.decrypt(blob, AAD)).toBeUndefined();
   });
 
+  it('復号の打ち切りの合図を、KMS の呼び出しに渡す（打ち切られたら例外。値は返さない）', async () => {
+    const { cipher } = setup();
+    const blob = await cipher.encrypt(TOKENS, AAD);
+    const seen: (AbortSignal | undefined)[] = [];
+    const aborting = createKmsTokenCipher({
+      keyId: KEY_ARN,
+      region: 'ap-northeast-1',
+      client: {
+        send: (_command, options) => {
+          seen.push(options?.abortSignal);
+          // 実物の SDK と同じく、打ち切られたら AbortError で失敗する
+          return new Promise((_resolve, reject) => {
+            options?.abortSignal?.addEventListener('abort', () =>
+              reject(Object.assign(new Error('Request aborted'), { name: 'AbortError' })),
+            );
+          });
+        },
+      },
+    });
+    const controller = new AbortController();
+    const pending = aborting.decrypt(blob, AAD, controller.signal).catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    controller.abort();
+    expect(await pending).toMatchObject({ service: 'kms', operation: 'decrypt' });
+    expect(seen).toEqual([controller.signal]);
+  });
+
   it('データキーを返さない応答は、形の違いとして失敗する', async () => {
     const cipher = createKmsTokenCipher({
       keyId: KEY_ARN,

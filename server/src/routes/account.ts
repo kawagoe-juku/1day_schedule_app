@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type { CognitoUserClient } from '../adapters/cognito.js';
 import { ExternalApiError } from '../adapters/http.js';
 import { tokenAad } from '../adapters/token-cipher.js';
-import { REVOKE_TIMEOUT_MS, settledWithin, type CalendarDeps } from '../calendar-sync.js';
+import { REVOKE_TIMEOUT_MS, withinDeadline, type CalendarDeps } from '../calendar-sync.js';
 import type { Db } from '../db/client.js';
 import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
 import { repositories } from '../db/repositories/index.js';
@@ -56,32 +56,35 @@ export async function accountRoutes(
         const { calendar } = opts;
         if (!calendar) return;
         const rows = await repositories(db).calendarIntegrations.listByUser(userId);
-        const revoking = Promise.all(
-          rows.map(async (row) => {
-            const provider = row.provider as CalendarProvider;
-            try {
-              const provided = await calendar.provider(provider);
-              if (!provided?.revoke) return;
-              const tokens = await calendar.cipher.decrypt(
-                row.tokenCiphertext,
-                tokenAad(userId, provider),
-              );
-              // 読めない値（壊れている・鍵が違う）は飛ばす
-              if (tokens) await provided.revoke(tokens.refreshToken);
-            } catch (error) {
-              // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
-              const reason =
-                error instanceof ExternalApiError
-                  ? error.message
-                  : error instanceof Error
-                    ? error.name
-                    : 'failed';
-              request.log.warn({ provider, reason }, 'calendar token revoke failed');
-            }
-          }),
-        );
-        // 全体で3秒まで待つ
-        if (!(await settledWithin(revoking, REVOKE_TIMEOUT_MS))) {
+        const revoking = (signal: AbortSignal) =>
+          Promise.all(
+            rows.map(async (row) => {
+              const provider = row.provider as CalendarProvider;
+              try {
+                const provided = await calendar.provider(provider);
+                if (!provided?.revoke) return;
+                const tokens = await calendar.cipher.decrypt(
+                  row.tokenCiphertext,
+                  tokenAad(userId, provider),
+                  signal,
+                );
+                // 読めない値（壊れている・鍵が違う）は飛ばす。期限を過ぎていたら、取り消しを始めない
+                if (tokens && !signal.aborted) await provided.revoke(tokens.refreshToken, signal);
+              } catch (error) {
+                if (signal.aborted) return;
+                // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
+                const reason =
+                  error instanceof ExternalApiError
+                    ? error.message
+                    : error instanceof Error
+                      ? error.name
+                      : 'failed';
+                request.log.warn({ provider, reason }, 'calendar token revoke failed');
+              }
+            }),
+          );
+        // 全体で3秒まで待つ（期限のあとは、取り消しの要求を送らない・中断する）
+        if (!(await withinDeadline(revoking, REVOKE_TIMEOUT_MS))) {
           request.log.warn({ reason: 'timeout' }, 'calendar token revoke failed');
         }
       },

@@ -167,6 +167,7 @@ Google Calendar／Outlook との連携設定。トークン本体は、KMS の�
 | provider | プロバイダー | varchar(10) | NO | - | CHECK: google / outlook |
 | status | 連携状態 | varchar(20) | NO | `'connected'` | CHECK: connected / error |
 | token_ciphertext | 暗号化したトークン | text | NO | - | `v1.<暗号化されたデータキー>.<IV>.<暗号文>.<タグ>`（AES-256-GCM。データキーは KMS）。中身はアクセストークン・リフレッシュトークン・期限。API・ログには出さない |
+| generation | 連携の世代 | uuid | NO | - | 連携（再連携を含む）のたびに新しい値にし、トークンの更新では変えない。取り込みの間に連携がやり直されたかを見分ける。API には出さない |
 | scope | 許可されたスコープ | varchar(255) | YES | NULL | |
 | connected_at | 連携日時 | timestamptz | NO | now() | API の connectedAt |
 | last_synced_at | 最終同期日時 | timestamptz | YES | NULL | API の lastSyncedAt |

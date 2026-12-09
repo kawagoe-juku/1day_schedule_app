@@ -1,12 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { and, asc, eq } from 'drizzle-orm';
 import type { DbExecutor } from '../client.js';
 import { calendarIntegration } from '../schema.js';
 
 export type CalendarIntegration = typeof calendarIntegration.$inferSelect;
 export type CalendarProvider = 'google' | 'outlook';
+/** 世代（generation）は、連携のたびにここで作る（呼び出し側からは渡さない・書き換えない） */
 export type NewCalendarIntegration = Omit<
   typeof calendarIntegration.$inferInsert,
-  'id' | 'createdAt' | 'updatedAt'
+  'id' | 'generation' | 'createdAt' | 'updatedAt'
 >;
 export type CalendarIntegrationUpdate = Partial<
   Omit<NewCalendarIntegration, 'userId' | 'provider'>
@@ -41,17 +43,22 @@ export const calendarIntegrationRepository = (db: DbExecutor) => ({
     return rows[0];
   },
 
-  /** 連携する。すでに連携済みなら、連携し直したものとして上書きする（連携日時も更新する） */
+  /**
+   * 連携する。すでに連携済みなら、連携し直したものとして上書きする（連携日時も更新する）。
+   * 呼ぶたびに、新しい世代にする（行の ID は同じままなので、前の連携と見分けるのは世代）
+   */
   async upsert(values: NewCalendarIntegration): Promise<CalendarIntegration> {
     const now = new Date();
+    const generation = randomUUID();
     const rows = await db
       .insert(calendarIntegration)
-      .values(values)
+      .values({ ...values, generation })
       .onConflictDoUpdate({
         target: [calendarIntegration.userId, calendarIntegration.provider],
         set: {
           status: values.status ?? 'connected',
           tokenCiphertext: values.tokenCiphertext,
+          generation,
           scope: values.scope ?? null,
           connectedAt: values.connectedAt ?? now,
           lastSyncedAt: values.lastSyncedAt ?? null,
@@ -83,7 +90,8 @@ export const calendarIntegrationRepository = (db: DbExecutor) => ({
 
   /**
    * トークンの書き戻し（アクセストークンの更新）。読んだときの値のままの行だけを書き換える。
-   * その間に連携がやり直された・解除されたら、書かずに false（新しい連携のトークンを上書きしない）
+   * その間に連携がやり直された・解除されたら、書かずに false（新しい連携のトークンを上書きしない）。
+   * 世代は変えない（トークンの更新は、連携のやり直しではない）
    */
   async updateToken(id: number, expected: string, next: string): Promise<boolean> {
     const rows = await db

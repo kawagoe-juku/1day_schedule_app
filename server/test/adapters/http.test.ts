@@ -215,6 +215,37 @@ describe('フォーム形式の本文（OAuth のトークン発行）', () => {
     schema: z.object({ ok: z.boolean() }),
   };
 
+  it('呼び出し側が打ち切ったら、進行中の要求を中断し、再試行しない。打ち切り済みなら送らない', async () => {
+    const h = harness();
+    h.api.on('POST', URL_TOKEN, hang);
+    const controller = new AbortController();
+    const pending = requestJson(
+      { ...tokenRequest, signal: controller.signal },
+      { ...h.options, retries: 3, timeoutMs: 60_000 },
+    ).catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const error = await pending;
+    expect(error).toBeInstanceOf(ExternalApiError);
+    expect((error as ExternalApiError).kind).toBe('timeout');
+    // 中断された1回だけ（再試行していない）。要求には打ち切りの合図が渡っている
+    expect(h.api.calls).toHaveLength(1);
+    expect(h.api.calls[0]!.signal.aborted).toBe(true);
+
+    // 打ち切り済みの合図では、1回も送らない
+    await expect(
+      requestJson({ ...tokenRequest, signal: controller.signal }, { ...h.options, retries: 3 }),
+    ).rejects.toMatchObject({ kind: 'timeout' });
+    expect(h.api.calls).toHaveLength(1);
+
+    // 合図を渡しても、打ち切らなければこれまでどおり
+    const ok = harness();
+    ok.api.on('POST', URL_TOKEN, () => json({ ok: true }));
+    expect(
+      await requestJson({ ...tokenRequest, signal: new AbortController().signal }, ok.options),
+    ).toEqual({ ok: true });
+  });
+
   it('URLSearchParams はフォーム形式で送る（JSON の本文はこれまでどおり）', async () => {
     const h = harness();
     h.api.on('POST', URL_TOKEN, () => json({ ok: true }));
