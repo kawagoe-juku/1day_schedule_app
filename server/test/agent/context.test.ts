@@ -110,7 +110,7 @@ describe('loadContext', () => {
     expect(asked).toEqual([]);
   });
 
-  it('カレンダーの取得が失敗・1秒を超えたら、予定なしで続ける', async () => {
+  it('カレンダーの取得が失敗・2.5秒を超えたら、予定なしで続ける', async () => {
     const failed = await setup({
       calendar: () => Promise.reject(new Error('503')),
       routines: [routine(1)],
@@ -121,7 +121,7 @@ describe('loadContext', () => {
     const startedAt = Date.now();
     const slow = await setup({ calendar: () => new Promise(() => {}) }).load();
     expect(slow.calendarFailed).toBe(true);
-    expect(Date.now() - startedAt).toBeLessThan(1500);
+    expect(Date.now() - startedAt).toBeLessThan(3000);
   });
 
   it('ルーティンは、今日と明日の予定にする。時刻の無いもの・スキップした日のものは除く', async () => {

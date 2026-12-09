@@ -92,7 +92,7 @@ export interface BuildAppOptions {
   /** メモ・ルーティン・設定の API が使うもの。DB が未設定なら、500 を返す */
   records?: RecordRouteOptions;
   /** カレンダー連携のトークンの保管先（退会のときに消す）。指定しなければ「消すものが無い」として扱う */
-  secrets?: IntegrationSecrets;
+  secrets?: Pick<IntegrationSecrets, 'deleteAll'>;
   logger?: FastifyServerOptions['logger'];
 }
 

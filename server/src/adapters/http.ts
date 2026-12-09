@@ -43,7 +43,10 @@ export class ExternalApiError extends Error {
     /** kind=http のときの HTTP ステータス */
     readonly status?: number,
     detail?: string,
-    /** AWS の API が返すエラーの種類（応答ヘッダー x-amzn-errortype。例：NotAuthorizedException） */
+    /**
+     * エラーの種類。AWS の API は応答ヘッダー x-amzn-errortype（例：NotAuthorizedException）、
+     * OAuth のトークン応答は本文の error（例：invalid_grant）
+     */
     readonly errorType?: string,
   ) {
     super(
@@ -59,7 +62,7 @@ export interface JsonRequest<T> {
   method?: 'GET' | 'POST';
   url: string | URL;
   headers?: Record<string, string>;
-  /** POST の本文（JSON にして送る） */
+  /** POST の本文（JSON にして送る。URLSearchParams ならフォーム形式で送る） */
   body?: unknown;
   /** 応答の形。合わなければ invalid_response にする */
   schema: z.ZodType<T>;
@@ -67,6 +70,16 @@ export interface JsonRequest<T> {
 
 const DEFAULTS = { timeoutMs: 4000, retries: 1, retryDelayMs: 200 };
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** OAuth のエラー応答（{"error":"invalid_grant"}）の種類。決まった語の形のときだけ取り出す（本文そのものは残さない） */
+function oauthErrorCode(text: string): string | undefined {
+  try {
+    const code = (JSON.parse(text) as { error?: unknown } | null)?.error;
+    return typeof code === 'string' && /^[a-z_]{1,40}$/.test(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 const isTimeout = (error: unknown) =>
   error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
@@ -101,15 +114,19 @@ export async function requestJson<T>(
     let text: string;
     // 打ち切りの合図は変数で持ち、応答を待つ間に破棄されないようにする
     const timeout = AbortSignal.timeout(timeoutMs);
+    const { body } = request;
+    const form = body instanceof URLSearchParams;
     try {
       response = await doFetch(request.url, {
         method: request.method ?? 'GET',
         headers: {
           accept: 'application/json',
-          ...(request.body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(body === undefined
+            ? {}
+            : { 'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json' }),
           ...request.headers,
         },
-        body: request.body === undefined ? undefined : JSON.stringify(request.body),
+        body: body === undefined ? undefined : form ? body.toString() : JSON.stringify(body),
         signal: timeout,
       });
       // 本文の受信もタイムアウトの対象（途中で止まる応答を待ち続けない）
@@ -123,8 +140,9 @@ export async function requestJson<T>(
     if (!response.ok) {
       record(response.status >= 500 ? 'server_error' : 'client_error');
       // 値は「NotAuthorizedException:http://...」の形のことがあるので、種類の名前だけを取り出す
-      const errorType = response.headers.get('x-amzn-errortype')?.split(':')[0];
-      throw fail('http', response.status, undefined, errorType || undefined);
+      const errorType =
+        response.headers.get('x-amzn-errortype')?.split(':')[0] || oauthErrorCode(text);
+      throw fail('http', response.status, undefined, errorType);
     }
     record('success');
 

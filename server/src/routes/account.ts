@@ -1,7 +1,7 @@
 /** アカウントの API（全端末ログアウト・退会） */
 import type { FastifyInstance } from 'fastify';
 import type { CognitoUserClient } from '../adapters/cognito.js';
-import { noIntegrationSecrets, type IntegrationSecrets } from '../adapters/integration-secrets.js';
+import type { IntegrationSecrets } from '../adapters/integration-secrets.js';
 import type { Db } from '../db/client.js';
 import { repositories } from '../db/repositories/index.js';
 import { unauthorized } from '../errors.js';
@@ -11,15 +11,14 @@ export interface AccountRouteOptions {
   db?: Db;
   /** Cognito が未設定の環境では undefined（そもそも認証を通らない） */
   cognito?: CognitoUserClient;
-  /** カレンダー連携のトークンの保管先 */
-  secrets?: IntegrationSecrets;
+  /** カレンダー連携のトークンの保管先。連携が使えない環境では undefined（消すものが無い） */
+  secrets?: Pick<IntegrationSecrets, 'deleteAll'>;
 }
 
 export async function accountRoutes(
   app: FastifyInstance,
   opts: AccountRouteOptions,
 ): Promise<void> {
-  const secrets = opts.secrets ?? noIntegrationSecrets;
   const cognito = () => {
     if (!opts.cognito) throw new Error('アカウントの API に必要な設定（COGNITO_*）がありません');
     return opts.cognito;
@@ -49,7 +48,7 @@ export async function accountRoutes(
       token: () => client.checkToken(userId, accessToken),
       // 関連データは、外部キーの CASCADE で消える
       db: () => db.transaction((tx) => repositories(tx).users.delete(userId)),
-      secrets: () => secrets.deleteAll(userId),
+      secrets: async () => opts.secrets?.deleteAll(userId),
       cognito: () => client.deleteUser(userId, accessToken),
     };
     for (const [step, run] of Object.entries(steps)) {

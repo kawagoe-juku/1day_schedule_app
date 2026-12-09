@@ -1,6 +1,5 @@
 import { createCognitoUserClient } from './adapters/cognito.js';
 import { createExternalClients } from './adapters/index.js';
-import { noIntegrationSecrets } from './adapters/integration-secrets.js';
 import { createEmfMetrics } from './adapters/metrics.js';
 import { mockCognito, mockVerifier } from './adapters/mock.js';
 import { createAi } from './agent/ai.js';
@@ -44,7 +43,6 @@ const app = await buildApp({
     navitime: agentClients.navitime,
   },
   records: { db: db?.db },
-  secrets: noIntegrationSecrets,
   users: db ? userRepository(db.db) : undefined,
   external: createExternalClients(config),
   verifier: config.MOCK_EXTERNAL ? mockVerifier : undefined,

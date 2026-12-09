@@ -55,6 +55,22 @@ const ConfigSchema = z.object({
   AWS_REGION: z.string().default('ap-northeast-1'),
   APP_VERSION: z.string().default('0.1.0'),
   /**
+   * 利用者から見たこのアプリの URL（カレンダー連携のリダイレクト URI と、連携後の戻り先に使う）。
+   * ECS では App スタックが設定する。手元は画面の開発サーバ（/api は 3000 番へ転送される）
+   */
+  PUBLIC_BASE_URL: z
+    .url()
+    .default('http://localhost:8080')
+    .transform((url) => url.replace(/\/+$/, '')),
+  /**
+   * カレンダー連携のトークンを置く Secrets Manager の名前の前半（例：ai-schedule-app/dev/integration/）。
+   * 未設定なら、カレンダー連携は使えない（「連携する」が 501 になる。ほかの機能は動く）
+   */
+  INTEGRATION_SECRET_PREFIX: z.string().min(1).optional(),
+  /** OAuth クライアント（ID とシークレット）を登録した Secrets Manager の名前。値はサーバが使うときに読む */
+  GOOGLE_OAUTH_SECRET_NAME: z.string().min(1).optional(),
+  MS_OAUTH_SECRET_NAME: z.string().min(1).optional(),
+  /**
    * 'true' のとき、外部サービス（AI・Google Maps・乗換案内・認証）を実物の代わりにモックで動かす（手元の画面確認用）。
    * 認証も外れるので、手元以外（NODE_ENV=production、または APP_STAGE が local 以外。AWS 上は dev も該当）では
    * 起動時にエラーにし、受付はこの端末（127.0.0.1）からだけにする

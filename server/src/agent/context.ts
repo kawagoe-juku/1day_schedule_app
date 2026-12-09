@@ -14,8 +14,8 @@ import { atJst, jstDate, toIso } from './time.js';
 /** AI に渡す件数の上限（予定は1日あたり） */
 const MAX_MEMO_LINES = 20;
 const MAX_EVENTS = 20;
-/** カレンダーの取得を待つ時間。超えたら、予定なしで続ける */
-const CALENDAR_TIMEOUT_MS = 1000;
+/** カレンダーの取得（トークンの読み取り・更新・連携先の呼び出し）を待つ時間。超えたら、予定なしで続ける */
+const CALENDAR_TIMEOUT_MS = 2500;
 
 export interface CalendarEntry {
   id: number;
@@ -30,7 +30,8 @@ export interface CalendarEntry {
 
 /**
  * カレンダーの予定の取得元（差し替え口）。
- * いまは、同期済みの予定（calendar_event）を読む。連携先から毎回取得する実装は 8.1・8.2 で入れる
+ * storedCalendar は保存済みの予定（calendar_event）を読むだけ。
+ * 連携先から毎回取り直すのは syncedCalendar（calendar-sync.ts）
  */
 export interface CalendarSource {
   list(userId: string, dates: string[]): Promise<CalendarEntry[]>;
