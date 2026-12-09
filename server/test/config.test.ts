@@ -52,4 +52,30 @@ describe('loadConfig', () => {
   it('不正な値は起動時にエラーになる', () => {
     expect(() => loadConfig({ PORT: 'abc' })).toThrow('環境変数が不正です');
   });
+
+  it('MOCK_EXTERNAL は既定で OFF。本番では使えない（認証が外れるため、起動時にエラーにする）', () => {
+    expect(loadConfig({}).MOCK_EXTERNAL).toBe(false);
+    const prod = {
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgres://u:p@db.example.internal:5432/app',
+      COGNITO_USER_POOL_ID: 'ap-northeast-1_x',
+      COGNITO_WEB_CLIENT_ID: 'c',
+      DB_SSL_CA_PATH: '/app/certs/ca.pem',
+    };
+    expect(loadConfig(prod).MOCK_EXTERNAL).toBe(false);
+    expect(() => loadConfig({ ...prod, MOCK_EXTERNAL: 'true' })).toThrow('MOCK_EXTERNAL');
+    // 'true' 以外の書き方（1・on など）は、設定ミスとして起動時にエラー
+    expect(() => loadConfig({ MOCK_EXTERNAL: '1' })).toThrow('MOCK_EXTERNAL');
+  });
+
+  it('MOCK_EXTERNAL のとき、Cognito の設定が空なら仮の値を入れる（設定済みの値は変えない）', () => {
+    expect(loadConfig({ MOCK_EXTERNAL: 'true', COGNITO_USER_POOL_ID: '' })).toMatchObject({
+      MOCK_EXTERNAL: true,
+      COGNITO_USER_POOL_ID: 'local_mock',
+      COGNITO_WEB_CLIENT_ID: 'mock',
+    });
+    const set = { COGNITO_USER_POOL_ID: 'ap-northeast-1_x', COGNITO_WEB_CLIENT_ID: 'c' };
+    expect(loadConfig({ MOCK_EXTERNAL: 'true', ...set })).toMatchObject(set);
+    expect(loadConfig({}).COGNITO_USER_POOL_ID).toBeUndefined();
+  });
 });

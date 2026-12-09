@@ -1,7 +1,9 @@
 import { createCognitoUserClient } from './adapters/cognito.js';
 import { createExternalClients } from './adapters/index.js';
 import { createEmfMetrics } from './adapters/metrics.js';
+import { mockCognito, mockVerifier } from './adapters/mock.js';
 import { createAi } from './agent/ai.js';
+import { createMockAi } from './agent/mock-ai.js';
 import { buildApp, toLoggableError } from './app.js';
 import { loadConfig } from './config.js';
 import { createDb } from './db/client.js';
@@ -32,21 +34,29 @@ const app = await buildApp({
   db,
   plans: {
     db: db?.db,
-    ai: config.BEDROCK_MODEL_ID
-      ? createAi({ modelId: config.BEDROCK_MODEL_ID, region: config.AWS_REGION, metrics })
-      : undefined,
+    ai: config.MOCK_EXTERNAL
+      ? createMockAi()
+      : config.BEDROCK_MODEL_ID
+        ? createAi({ modelId: config.BEDROCK_MODEL_ID, region: config.AWS_REGION, metrics })
+        : undefined,
     googleMaps: agentClients.googleMaps,
     navitime: agentClients.navitime,
   },
   users: db ? userRepository(db.db) : undefined,
   external: createExternalClients(config),
-  cognito: config.COGNITO_USER_POOL_ID
-    ? createCognitoUserClient({
-        userPoolId: config.COGNITO_USER_POOL_ID,
-        metrics,
-      })
-    : undefined,
+  verifier: config.MOCK_EXTERNAL ? mockVerifier : undefined,
+  cognito: config.MOCK_EXTERNAL
+    ? mockCognito
+    : config.COGNITO_USER_POOL_ID
+      ? createCognitoUserClient({
+          userPoolId: config.COGNITO_USER_POOL_ID,
+          metrics,
+        })
+      : undefined,
 });
+if (config.MOCK_EXTERNAL) {
+  app.log.warn('MOCK_EXTERNAL=true：外部サービス（AI・地図・乗換・認証）をモックで動かしています');
+}
 
 let shuttingDown = false;
 /** マイグレーションを始めた時刻（適用中だけ値が入る） */

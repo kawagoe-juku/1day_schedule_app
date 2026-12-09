@@ -49,6 +49,11 @@ const ConfigSchema = z.object({
   /** Bedrock を呼ぶリージョン（ECS では実行環境が設定する） */
   AWS_REGION: z.string().default('ap-northeast-1'),
   APP_VERSION: z.string().default('0.1.0'),
+  /**
+   * 'true' のとき、外部サービス（AI・Google Maps・乗換案内・認証）を実物の代わりにモックで動かす（手元の画面確認用）。
+   * 認証も外れるので、本番（NODE_ENV=production。AWS 上は dev も production）では起動時にエラーにする
+   */
+  MOCK_EXTERNAL: flag,
   /** 準備のみの機能の Feature Flag（既定はすべて OFF。一覧は features.ts） */
   ...featureFlags,
 });
@@ -65,6 +70,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw invalid(issues);
   }
   const c = parsed.data;
+  if (c.MOCK_EXTERNAL) {
+    if (c.NODE_ENV === 'production') {
+      throw invalid('本番（NODE_ENV=production）では MOCK_EXTERNAL を使えません');
+    }
+    // 画面向けの設定（GET /api/config）が返せるよう、仮の値を入れる（モックの認証は見ない）
+    c.COGNITO_USER_POOL_ID ||= 'local_mock';
+    c.COGNITO_WEB_CLIENT_ID ||= 'mock';
+  }
   if (c.NODE_ENV === 'production') {
     // 設定漏れのまま動かさない（DB なし・認証がすべて 401・TLS の検証なしを起動時に見つける）
     const missing = [
