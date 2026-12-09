@@ -12,6 +12,7 @@ import '../routing/app_router.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_frame.dart';
 import '../widgets/async_value_view.dart';
+import '../widgets/confirm_dialog.dart';
 import '../widgets/form_field_frame.dart';
 import '../widgets/load_error_view.dart';
 import '../widgets/plan_map.dart';
@@ -96,23 +97,11 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
   }
 
   Future<void> _confirmDelete(Plan plan, PlanItem item) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        content: Text('「${PlanTimeline.titleOf(item)}」を削除しますか？ 前後の移動を作り直します'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('いいえ'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('はい'),
-          ),
-        ],
-      ),
+    final ok = await confirmDialog(
+      context,
+      '「${PlanTimeline.titleOf(item)}」を削除しますか？ 前後の移動を作り直します',
     );
-    if (ok != true) return;
+    if (!ok) return;
     await _send(
       plan.id,
       (token) => _plans.deletePlanItem(

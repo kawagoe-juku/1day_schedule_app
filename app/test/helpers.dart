@@ -59,6 +59,14 @@ class TestEnvironment {
   /// 計画の API（`/agent/plans` 以下）の応答。テストごとに差し替える
   FutureOr<ResponseBody> Function(RequestOptions options)? planHandler;
 
+  /// サーバにあるルーティン・メモ（`/api/routines`・`/api/memos` が、この一覧を読み書きする）
+  final List<Map<String, Object?>> routines = [];
+  final List<Map<String, Object?>> memos = [];
+
+  /// ルーティン・メモの API の、次の1回の応答を差し替える（失敗・遅い応答をまねる）
+  FutureOr<ResponseBody> Function(RequestOptions options)? recordFailure;
+  int _nextRecordId = 1;
+
   late final FakeHttpAdapter server = FakeHttpAdapter(_respond);
 
   /// 計画の API への呼び出し（呼ばれた順）。
@@ -100,10 +108,70 @@ class TestEnvironment {
         })
       : FakeHttpAdapter.jsonResponse(200, {'items': items});
 
+  /// メモリ上のルーティン・メモの API（一覧・登録・更新・削除・スキップ）。
+  FutureOr<ResponseBody> _records(
+    RequestOptions options,
+    List<Map<String, Object?>> rows,
+    List<String> segments,
+  ) {
+    if (recordFailure case final failure?) {
+      recordFailure = null;
+      return failure(options);
+    }
+    const stamp = '2026-11-11T12:00:00+09:00';
+    final body = options.data is String
+        ? bodyOf(options)
+        : const <String, Object?>{};
+    if (segments.isEmpty) {
+      if (options.method == 'GET') {
+        return FakeHttpAdapter.jsonResponse(200, {'items': rows});
+      }
+      final created = {
+        'id': _nextRecordId++,
+        if (rows == memos) 'checkedLines': <int>[] else 'skippedToday': false,
+        ...body,
+        'createdAt': stamp,
+        'updatedAt': stamp,
+        if (rows == memos) 'expiresAt': '2026-11-18T12:00:00+09:00',
+      };
+      // メモは新しい順、ルーティンは登録順
+      rows == memos ? rows.insert(0, created) : rows.add(created);
+      return FakeHttpAdapter.jsonResponse(201, created);
+    }
+    final index = rows.indexWhere((row) => '${row['id']}' == segments.first);
+    if (index < 0) {
+      return errorResponse(404, 'NOT_FOUND', '対象が見つかりません');
+    }
+    if (options.method == 'DELETE') {
+      rows.removeAt(index);
+      return ResponseBody.fromString('', 204);
+    }
+    final row = rows[index];
+    rows[index] = segments.length == 2
+        ? {...row, 'skippedToday': body['skipped']}
+        : rows == memos
+        ? {...row, ...body}
+        // ルーティンの更新は、全体の置き換え（省いた場所・時刻は消える）
+        : {
+            for (final key in const ['id', 'skippedToday', 'createdAt'])
+              key: row[key],
+            ...body,
+            'updatedAt': stamp,
+          };
+    return FakeHttpAdapter.jsonResponse(200, rows[index]);
+  }
+
   FutureOr<ResponseBody> _respond(RequestOptions options) {
     if (planHandler case final handler?
         when options.uri.path.startsWith('/agent/plans')) {
       return handler(options);
+    }
+    if (options.uri.pathSegments case [
+      'api',
+      final kind && ('routines' || 'memos'),
+      ...final rest,
+    ]) {
+      return _records(options, kind == 'memos' ? memos : routines, rest);
     }
     switch (options.uri.path) {
       case '/api/config':
