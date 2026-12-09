@@ -13,12 +13,15 @@ import { removalPolicyOf } from './common.js';
 import { PROJECT, ssmPath, type StageConfig } from './config.js';
 
 /**
- * セッションの有効期間。要件「無操作1日でセッション終了」は、Cognito では
- * リフレッシュトークンの有効期間（発行から1日）で代用する（要件定義からの差分。API 仕様に記載）。
+ * セッションの有効期間。リフレッシュトークンは 30 日（発行から）。
+ * 要件 3.3.1 の「無操作1日でセッション終了」（Cognito ではリフレッシュトークン1日で代用していた）から、
+ * 前田さんの決定（2026-12-09）で 30 日に変更した。
+ * この値の変更は UserPoolClient の更新だけで済む（置き換えなし。クライアント ID は変わらない）。
+ * test/auth-stack.test.ts が、テンプレートの差分がこの1か所だけであることを確かめている。
  */
 const SESSION = {
   accessAndIdTokenHours: 1,
-  refreshTokenDays: 1,
+  refreshTokenDays: 30,
 } as const;
 
 export interface AuthStackProps extends StackProps {
