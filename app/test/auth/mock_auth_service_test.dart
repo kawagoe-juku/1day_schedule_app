@@ -30,6 +30,15 @@ void main() {
     expect(await auth.getAccessToken(), isNull);
   });
 
+  test('メールアドレスの変更は、何もせずに成功する（利用者は変わらない）', () async {
+    final auth = MockAuthService();
+    await auth.signIn(email: 'a@example.com', password: 'Password1');
+    final token = await auth.getAccessToken();
+    await auth.requestEmailChange(email: 'b@example.com');
+    await auth.confirmEmailChange(code: '000000');
+    expect(await auth.getAccessToken(), token);
+  });
+
   test('トークンは、メールアドレスごとに決まる。記号だけが違っても別になり、長くても64文字に収まる', () {
     const token = MockAuthService.mockToken;
     expect(token('a.b@example.com'), token('a.b@example.com'));
