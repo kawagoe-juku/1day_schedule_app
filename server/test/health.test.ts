@@ -57,6 +57,20 @@ describe('GET /api/config', () => {
     });
   });
 
+  it('ブラウザ用の地図のキーがあれば、いっしょに返す', async () => {
+    app = await buildApp({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        COGNITO_USER_POOL_ID: 'ap-northeast-1_TestPool1',
+        COGNITO_WEB_CLIENT_ID: 'test-web-client',
+        GOOGLE_MAPS_BROWSER_KEY: 'browser-key',
+      }),
+      logger: false,
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/config' });
+    expect(res.json().googleMapsBrowserKey).toBe('browser-key');
+  });
+
   it('Cognito が未設定なら 500', async () => {
     app = await buildApp({ config, logger: false });
     const res = await app.inject({ method: 'GET', url: '/api/config' });

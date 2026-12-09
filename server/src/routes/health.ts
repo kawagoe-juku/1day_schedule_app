@@ -8,7 +8,12 @@ import type { DbChecker } from '../db/client.js';
  */
 export async function healthRoutes(
   app: FastifyInstance,
-  opts: { version: string; db?: DbChecker; cognito?: { userPoolId: string; webClientId: string } },
+  opts: {
+    version: string;
+    db?: DbChecker;
+    cognito?: { userPoolId: string; webClientId: string };
+    googleMapsBrowserKey?: string;
+  },
 ): Promise<void> {
   app.get('/api/health', { config: { public: true } }, async () => ({
     status: 'ok' as const,
@@ -26,6 +31,9 @@ export async function healthRoutes(
     if (!opts.cognito) throw new Error('COGNITO_USER_POOL_ID・COGNITO_WEB_CLIENT_ID が未設定です');
     const { userPoolId, webClientId } = opts.cognito;
     // User Pool ID の先頭がリージョン（例：ap-northeast-1_xxxxxxxxx）
-    return { cognito: { region: userPoolId.split('_')[0], userPoolId, webClientId } };
+    return {
+      cognito: { region: userPoolId.split('_')[0], userPoolId, webClientId },
+      googleMapsBrowserKey: opts.googleMapsBrowserKey,
+    };
   });
 }

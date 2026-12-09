@@ -205,6 +205,8 @@ function fromTransit(route: TransitRoute): Leg {
         arrivalTime: section.arrivalTime,
         distanceMeters: section.distanceMeters,
         durationMinutes: section.durationMinutes,
+        fromLocation: before?.kind === 'point' ? before.location : undefined,
+        toLocation: after?.kind === 'point' ? after.location : undefined,
       },
     ];
   });

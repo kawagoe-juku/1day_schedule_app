@@ -312,6 +312,12 @@ describe('createTravel', () => {
     });
     expect(leg.steps[0]).toMatchObject({ instruction: '徒歩', toStation: '三軒茶屋' });
     expect(leg.steps[0]?.fromStation).toBeUndefined();
+    // 区間の始点・終点の座標（地図の線とピン用）。駅でない出発地・目的地も入る
+    expect(leg.steps.map((s) => [s.fromLocation, s.toLocation])).toEqual([
+      [point('start').location, point('三軒茶屋').location],
+      [point('三軒茶屋').location, point('東京').location],
+      [point('東京').location, point('goal').location],
+    ]);
     expect(requests[0]).toMatchObject({
       arriveBy: at('12:50'),
       walkSpeedKmh: 4.8,

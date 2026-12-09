@@ -42,6 +42,11 @@ const ConfigSchema = z.object({
   GOOGLE_MAPS_SERVER_KEY: z.string().min(1).optional(),
   NAVITIME_RAPIDAPI_KEY: z.string().min(1).optional(),
   /**
+   * 地図の表示に使う、ブラウザ用の Google Maps のキー（画面に渡す公開前提の値。リファラーの制限で守る）。
+   * 未設定なら、画面は地図タイルを使わない簡易地図にする
+   */
+  GOOGLE_MAPS_BROWSER_KEY: z.string().min(1).optional(),
+  /**
    * 計画生成に使う Bedrock のモデル（ECS では App スタックが設定する。未設定なら計画生成は使えない）。
    * 変えるときは npm run verify:agent で確かめること（モデルによって、受け付ける指定が違う）
    */
