@@ -473,20 +473,10 @@ class _OnboardingWizardState extends ConsumerState<_OnboardingWizard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 連携の処理は WBS 8.1・8.2 で実装する。それまでは押せない状態で出す
-        const OutlinedButton(
-          key: Key('onboarding-calendar-google'),
-          onPressed: null,
-          child: Text('Google カレンダー連携'),
-        ),
+        // 連携は外部のページへ移る（戻ると、ここまでの入力が消える）ので、初回設定のあとで行う
+        const Text('Google カレンダー・Outlook カレンダーの予定を、行動計画に反映できます。'),
         const SizedBox(height: 8),
-        const OutlinedButton(
-          key: Key('onboarding-calendar-outlook'),
-          onPressed: null,
-          child: Text('Outlook カレンダー連携'),
-        ),
-        const SizedBox(height: 8),
-        const FieldHint('カレンダー連携は準備中です。連携しなくても先へ進めます。'),
+        const FieldHint('カレンダー連携は、初回設定のあと「設定」から行えます。このまま先へ進んでください。'),
       ],
     );
   }

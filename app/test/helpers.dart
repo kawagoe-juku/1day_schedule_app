@@ -7,6 +7,7 @@ import 'package:ai_schedule_app/auth/session_controller.dart';
 import 'package:ai_schedule_app/config/app_config.dart';
 import 'package:ai_schedule_app/routing/app_router.dart';
 import 'package:ai_schedule_app/widgets/app_frame.dart';
+import 'package:ai_schedule_app/widgets/open_url.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -67,6 +68,12 @@ class TestEnvironment {
   };
   List<Object?> enabledPrograms = [];
   bool notificationEnabled = false;
+
+  /// サーバにあるカレンダー連携（`google`・`outlook` → `status`・`connectedAt`・`lastSyncedAt`）。無ければ未連携
+  final Map<String, Map<String, Object?>> integrations = {};
+
+  /// 連携の開始で、アプリが開こうとした外部の URL（開いた順）
+  final openedUrls = <String>[];
 
   /// 設定・アカウントの API のうち、このパスへの次の1回の応答を差し替える（失敗・遅い応答をまねる）
   final failures = <String, FutureOr<ResponseBody> Function(RequestOptions)>{};
@@ -155,6 +162,28 @@ class TestEnvironment {
         });
       case '/api/account/logout-all' || '/api/account':
         return ResponseBody.fromString('', 204);
+      case '/api/integrations':
+        return FakeHttpAdapter.jsonResponse(200, {
+          'items': [
+            for (final provider in const ['google', 'outlook'])
+              {
+                'provider': provider,
+                'status': 'not_connected',
+                'connectedAt': null,
+                'lastSyncedAt': null,
+                ...?integrations[provider],
+              },
+          ],
+        });
+    }
+    if (options.uri.pathSegments case ['api', 'integrations', final provider]) {
+      if (options.method == 'DELETE') {
+        integrations.remove(provider);
+        return ResponseBody.fromString('', 204);
+      }
+      return FakeHttpAdapter.jsonResponse(200, {
+        'authorizationUrl': 'https://provider.example.com/auth?p=$provider',
+      });
     }
     return null;
   }
@@ -320,6 +349,7 @@ Future<TestEnvironment> pumpApp(
         activityStoreProvider.overrideWithValue(environment.activity),
         clockProvider.overrideWithValue(() => environment.now),
         initialLocationProvider.overrideWithValue(initialLocation),
+        openUrlProvider.overrideWithValue(environment.openedUrls.add),
         apiDioProvider.overrideWith(
           (ref) => createApiDio(
             config: const AppConfig(env: AppEnv.local, apiBaseUrl: ''),

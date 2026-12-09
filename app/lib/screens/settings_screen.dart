@@ -18,16 +18,47 @@ import '../widgets/calendar_integration_section.dart';
 import '../widgets/confirm_dialog.dart';
 import '../widgets/form_field_frame.dart';
 
+/// カレンダー連携から戻ってきたときの結果（`/settings?integration=…`）と、知らせる文。
+const _integrationResults = {
+  'connected': 'カレンダーと連携しました',
+  'denied': '連携をキャンセルしました',
+  'error': '連携できませんでした。もう一度お試しください',
+};
+
 /// 2.2.6 アカウント・設定画面。
-class SettingsScreen extends ConsumerWidget {
-  const SettingsScreen({super.key});
+class SettingsScreen extends ConsumerStatefulWidget {
+  const SettingsScreen({super.key, this.integrationResult});
 
   static const title = 'アカウント・設定';
 
+  /// カレンダー連携の結果（連携先の同意画面から戻ってきたときだけ）
+  final String? integrationResult;
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends ConsumerState<SettingsScreen> {
+  @override
+  void initState() {
+    super.initState();
+    if (widget.integrationResult == null) return;
+    final message = _integrationResults[widget.integrationResult];
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (message != null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+      // 再読み込みで二重に知らせないよう、クエリを消す
+      context.replace(AppRoutes.settings);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return AppFrame(
-      title: title,
+      title: SettingsScreen.title,
       onBack: () => context.go(AppRoutes.home),
       child: AsyncValueView(
         value: ref.watch(settingsProvider),
