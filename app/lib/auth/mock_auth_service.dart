@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'auth_service.dart';
@@ -21,9 +24,18 @@ class MockAuthService implements AuthService {
   @override
   Future<String?> getAccessToken() async {
     final email = await _email();
-    return email == null
-        ? null
-        : 'mock-${email.replaceAll(RegExp('[^A-Za-z0-9]'), '-')}';
+    return email == null ? null : mockToken(email);
+  }
+
+  /// メールアドレスごとのトークン（＝サーバでの利用者の ID。64文字まで）。
+  ///
+  /// 読める部分（英数字以外は `-`、24文字まで）だけでは `a.b@…` と `a+b@…` が同じになるので、
+  /// メールアドレス全体のハッシュの先頭を付けて見分ける。
+  static String mockToken(String email) {
+    final readable = email.replaceAll(RegExp('[^A-Za-z0-9]'), '-');
+    final hash = sha256.convert(utf8.encode(email)).toString();
+    return 'mock-${readable.substring(0, readable.length.clamp(0, 24))}'
+        '-${hash.substring(0, 16)}';
   }
 
   @override

@@ -85,7 +85,15 @@ void main() {
       (r) => planResponse(
         r,
         r.uri.path == '/agent/plans'
-            ? _clarifying(clarificationJson(token: 7))
+            ? {
+                ..._clarifying(clarificationJson(token: 7)),
+                'purchaseItems': [
+                  {
+                    'sourceId': 's1',
+                    'items': ['カレーの食材'],
+                  },
+                ],
+              }
             : planJson(assumptions: ['「打ち合わせ」の所要時間を 60 分と仮定しました']),
       ),
     );
@@ -113,6 +121,9 @@ void main() {
     expect(request.uri.path, '/agent/plans/12/clarify');
     expect(bodyOf(request), {'token': 7, 'answer': '15時'});
     expect(currentLocation(tester), '/plans/12');
+    // 買う品目は最初の応答（確認待ち）にだけ入る。品目の無い回答の応答で、消さない
+    final items = containerOf(tester).read(purchaseItemsProvider)[12];
+    expect(items?.single.items, ['カレーの食材']);
   });
 
   testWidgets('2回目の質問には、最後の確認であることを出す。入力をやり直すと、入力文を残して戻る', (tester) async {

@@ -192,7 +192,8 @@ export async function buildApp({
       config.COGNITO_USER_POOL_ID && config.COGNITO_WEB_CLIENT_ID
         ? { userPoolId: config.COGNITO_USER_POOL_ID, webClientId: config.COGNITO_WEB_CLIENT_ID }
         : undefined,
-    googleMapsBrowserKey: config.GOOGLE_MAPS_BROWSER_KEY,
+    // モックのときは、画面に Google の実物の地図を読み込ませない（簡易地図になる）
+    googleMapsBrowserKey: config.MOCK_EXTERNAL ? undefined : config.GOOGLE_MAPS_BROWSER_KEY,
   });
   await app.register(sessionRoutes);
   await app.register(profileRoutes, { users, cognito, googleMaps: external.googleMaps });

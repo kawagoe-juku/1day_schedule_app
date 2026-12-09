@@ -330,7 +330,9 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
     final expired = _expired;
     final failure = _failure;
     final quota = plan.quota;
-    final reachedLimit = quota.used >= quota.limit;
+    // 回数が戻る時刻を過ぎていれば、上限に達していない（画面を開いたまま日をまたいだとき）
+    final reachedLimit =
+        quota.used >= quota.limit && DateTime.now().isBefore(quota.resetAt);
     final enabled = !_busy && expired == null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

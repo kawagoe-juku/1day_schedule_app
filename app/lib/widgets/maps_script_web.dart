@@ -18,7 +18,13 @@ Future<void> loadGoogleMapsScript(String key) => _loading ??= _load(key);
 Future<void> _load(String key) {
   final done = Completer<void>();
   const callback = '__onGoogleMapsLoaded';
-  globalContext.setProperty(callback.toJS, (() => done.complete()).toJS);
+  // 期限切れのあとで読み込み直すと、前のスクリプトと合わせて2回呼ばれることがある
+  globalContext.setProperty(
+    callback.toJS,
+    (() {
+      if (!done.isCompleted) done.complete();
+    }).toJS,
+  );
   globalContext.setProperty(
     'gm_authFailure'.toJS,
     (() => googleMapsAuthFailed.value = true).toJS,

@@ -18,10 +18,9 @@ void main() {
       password: 'Password1',
     );
     expect(outcome, SignInOutcome.signedIn);
-    expect(await auth.getAccessToken(), 'mock-a-b-c-example-com');
     expect(
       await auth.getAccessToken(),
-      matches(RegExp(r'^mock-[A-Za-z0-9-]+$')),
+      matches(RegExp(r'^mock-a-b-c-example-com-[0-9a-f]{16}$')),
     );
     // 別のインスタンス（再読み込み後）でもログインが続く
     expect(await MockAuthService().isSignedIn(), isTrue);
@@ -29,6 +28,15 @@ void main() {
     await auth.signOut();
     expect(await auth.isSignedIn(), isFalse);
     expect(await auth.getAccessToken(), isNull);
+  });
+
+  test('トークンは、メールアドレスごとに決まる。記号だけが違っても別になり、長くても64文字に収まる', () {
+    const token = MockAuthService.mockToken;
+    expect(token('a.b@example.com'), token('a.b@example.com'));
+    expect(token('a.b@example.com'), isNot(token('a+b@example.com')));
+    final long = token('${'a' * 200}@example.com');
+    expect(long.length, lessThanOrEqualTo(64));
+    expect(long, matches(RegExp(r'^mock-[A-Za-z0-9-]+$')));
   });
 
   test('モックの認証は local だけ。ほかの環境のビルドでは使えない', () {

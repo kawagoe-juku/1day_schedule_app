@@ -99,9 +99,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   void _show(Plan plan, {String? notice}) {
     if (!mounted) return;
+    // 買う品目は最初の応答にだけ入る（確認の途中でも）。品目の無い応答では、覚えたものを変えない
+    rememberPurchaseItems(ref, plan);
     switch (plan.status) {
       case PlanStatus.completed:
-        rememberPurchaseItems(ref, plan);
         context.go(AppRoutes.planResult('${plan.id}'));
       case PlanStatus.clarifying when plan.clarification != null:
         setState(() {

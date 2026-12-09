@@ -527,6 +527,22 @@ void main() {
     expect(delete.onPressed, isNotNull);
   });
 
+  testWidgets('回数が戻る時刻を過ぎていれば、上限の表示のままにせず、修正を押せる', (tester) async {
+    await _pump(
+      tester,
+      plan: {
+        ..._plan(used: 20),
+        'quota': {'used': 20, 'limit': 20, 'resetAt': '2026-11-12T15:00:00Z'},
+      },
+    );
+
+    expect(find.textContaining('本日の生成回数の上限に達しました'), findsNothing);
+    final submit = tester.widget<FilledButton>(
+      find.byKey(const Key('revise-submit')),
+    );
+    expect(submit.onPressed, isNotNull);
+  });
+
   testWidgets('場所の無い計画では、地図の代わりに文を出す', (tester) async {
     await _pump(
       tester,

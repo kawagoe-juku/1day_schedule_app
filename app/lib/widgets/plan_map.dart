@@ -195,7 +195,16 @@ class _SimplePlanMap extends StatelessWidget {
   Widget build(BuildContext context) {
     return Stack(
       children: [
-        Positioned.fill(child: CustomPaint(painter: _MapPainter(data))),
+        Positioned.fill(
+          // 描いたピンの名前は読み上げに出ないので、文でも持つ
+          child: Semantics(
+            image: true,
+            label: data.pins
+                .map((pin) => '${pinKindLabel(pin.kind)}：${pin.label}')
+                .join('、'),
+            child: CustomPaint(painter: _MapPainter(data)),
+          ),
+        ),
         Positioned(
           left: 8,
           top: 4,

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
+import { mockVerifier } from '../src/adapters/mock.js';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import type { DbChecker } from '../src/db/client.js';
@@ -69,6 +70,21 @@ describe('GET /api/config', () => {
     });
     const res = await app.inject({ method: 'GET', url: '/api/config' });
     expect(res.json().googleMapsBrowserKey).toBe('browser-key');
+  });
+
+  it('モック（MOCK_EXTERNAL）のときは、地図のキーがあっても返さない', async () => {
+    app = await buildApp({
+      config: loadConfig({
+        NODE_ENV: 'test',
+        MOCK_EXTERNAL: 'true',
+        GOOGLE_MAPS_BROWSER_KEY: 'browser-key',
+      }),
+      verifier: mockVerifier,
+      logger: false,
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/config' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().googleMapsBrowserKey).toBeUndefined();
   });
 
   it('Cognito が未設定なら 500', async () => {

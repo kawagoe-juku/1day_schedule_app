@@ -65,6 +65,7 @@ Map<String, Object?> planJson({
   List<String> warnings = const [],
   List<Map<String, Object?>>? purchaseItems,
   int used = 3,
+  String resetAt = '2099-01-01T15:00:00Z',
 }) => {
   'id': id,
   'status': status,
@@ -79,7 +80,7 @@ Map<String, Object?> planJson({
   'assumptions': assumptions,
   'warnings': warnings,
   'items': items,
-  'quota': {'used': used, 'limit': 20, 'resetAt': '2026-11-12T15:00:00Z'},
+  'quota': {'used': used, 'limit': 20, 'resetAt': resetAt},
   'createdAt': '2026-11-11T03:00:00Z',
   'updatedAt': '2026-11-11T03:00:00Z',
 };
