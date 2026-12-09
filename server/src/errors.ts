@@ -35,6 +35,9 @@ export const unauthorized = () => new AppError(401, 'UNAUTHORIZED', '認証が�
 export const validationError = (details: ErrorDetail[]) =>
   new AppError(400, 'VALIDATION_ERROR', '入力内容を確認してください', details);
 
+/** 対象が無い（他の利用者のものも同じ扱い）。API 仕様の 404 NOT_FOUND */
+export const notFound = () => new AppError(404, 'NOT_FOUND', '対象が見つかりません');
+
 /** 準備のみの機能（Feature Flag が OFF）。API 仕様の 501 FEATURE_DISABLED */
 export const featureDisabled = () =>
   new AppError(501, 'FEATURE_DISABLED', 'この機能は現在ご利用いただけません');

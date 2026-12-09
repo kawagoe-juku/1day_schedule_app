@@ -41,12 +41,14 @@ function setup(data: {
 }) {
   const asked: string[][] = [];
   let memoReads = 0;
+  let memoSince: Date | undefined;
   const repos = {
     users: { ensure: async () => data.user ?? user() },
     routines: { listByUser: async () => data.routines ?? [] },
     memos: {
-      listByUser: async () => {
+      listByUser: async (_userId: string, since?: Date) => {
         memoReads += 1;
+        memoSince = since;
         return data.memos ?? [];
       },
     },
@@ -58,7 +60,12 @@ function setup(data: {
       return typeof data.calendar === 'function' ? data.calendar() : (data.calendar ?? []);
     },
   };
-  return { load: () => loadContext(repos, calendar, 'u1', NOW), asked, memoReads: () => memoReads };
+  return {
+    load: () => loadContext(repos, calendar, 'u1', NOW),
+    asked,
+    memoReads: () => memoReads,
+    memoSince: () => memoSince,
+  };
 }
 
 describe('loadContext', () => {
@@ -141,6 +148,12 @@ describe('loadContext', () => {
     }).load();
     expect(ctx.memos.slice(0, 3)).toEqual(['牛乳', 'パン', '品目0']);
     expect(ctx.memos).toHaveLength(20);
+  });
+
+  it('メモは、作成から7日以内のものだけを読む（期限切れは、削除バッチが消す前でも使わない）', async () => {
+    const { load, memoSince } = setup({ memos: [] });
+    await load();
+    expect(memoSince()).toEqual(new Date('2026-11-18T09:00:00+09:00'));
   });
 
   it('メモの同意が OFF なら、メモを読まない', async () => {

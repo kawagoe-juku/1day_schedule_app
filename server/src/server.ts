@@ -42,6 +42,7 @@ const app = await buildApp({
     googleMaps: agentClients.googleMaps,
     navitime: agentClients.navitime,
   },
+  records: { db: db?.db },
   users: db ? userRepository(db.db) : undefined,
   external: createExternalClients(config),
   verifier: config.MOCK_EXTERNAL ? mockVerifier : undefined,

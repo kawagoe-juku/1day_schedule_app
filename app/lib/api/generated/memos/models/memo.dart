@@ -7,7 +7,7 @@ class Memo {
     /// 改行区切りの本文。1行が1品目
     required this.memoText,
 
-    /// チェック済みの行番号（0始まり）
+    /// チェック済みの行番号。本文を `\n` で分けた行の番号（0始まり。空行も数える）
     required this.checkedLines,
     required this.createdAt,
     required this.updatedAt,
@@ -37,7 +37,7 @@ class Memo {
   /// 改行区切りの本文。1行が1品目
   final String memoText;
 
-  /// チェック済みの行番号（0始まり）
+  /// チェック済みの行番号。本文を `\n` で分けた行の番号（0始まり。空行も数える）
   final List<int> checkedLines;
 
   final DateTime createdAt;

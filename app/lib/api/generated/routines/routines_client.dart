@@ -95,6 +95,8 @@ class RoutinesClient {
   }
 
   /// ルーティンを更新する
+  ///
+  /// 全体を置き換える。省略した項目（場所・時刻）は未設定になる。スキップの状態は変わらない
   Future<models.Routine> updateRoutine({
     Map<String, Object?> extra = const {
       "openapi.servers": [

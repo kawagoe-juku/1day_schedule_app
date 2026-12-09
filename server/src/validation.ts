@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import { validationError, type ErrorDetail } from './errors.js';
 
 type Issue = z.core.$ZodIssue;
@@ -52,3 +52,21 @@ export function parseInput<T>(schema: z.ZodType<T>, input: unknown): T {
   }));
   throw validationError(details);
 }
+
+const hasControlCharacter = (value: string, allowNewline: boolean) =>
+  [...value].some((char) => {
+    const code = char.charCodeAt(0);
+    return (code <= 0x1f || code === 0x7f) && !(allowNewline && char === '\n');
+  });
+const UNUSABLE = { message: '使用できない文字が含まれています' };
+
+/** 制御文字（NUL など。PostgreSQL が受け付けず、保存時に失敗する）を含まない文字列 */
+export const text = () =>
+  z.string().refine((value) => !hasControlCharacter(value, false), UNUSABLE);
+
+/** 複数行の文字列。改行を `\n` にそろえ、改行以外の制御文字を含まないことを確かめる */
+export const multilineText = () =>
+  z
+    .string()
+    .transform((value) => value.replace(/\r\n?/g, '\n'))
+    .refine((value) => !hasControlCharacter(value, true), UNUSABLE);

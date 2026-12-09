@@ -15,6 +15,8 @@ class MemosClient {
   final Dio _transport;
 
   /// メモを全件取得する（ページングなし）
+  ///
+  /// 作成から7日を過ぎたメモは返さない（削除バッチが消す前でも）
   Future<models.MemoList> listMemos({
     Map<String, Object?> extra = const {
       "openapi.servers": [

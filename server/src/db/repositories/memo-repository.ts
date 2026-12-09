@@ -1,10 +1,13 @@
-import { and, desc, eq, lt } from 'drizzle-orm';
+import { and, desc, eq, gt, lt } from 'drizzle-orm';
 import type { DbExecutor } from '../client.js';
 import { memo } from '../schema.js';
 
 export type Memo = typeof memo.$inferSelect;
 export type NewMemo = Omit<typeof memo.$inferInsert, 'id' | 'createdAt' | 'updatedAt'>;
 export type MemoUpdate = Partial<Omit<NewMemo, 'userId'>>;
+
+/** メモを残す期間（作成から7日）。過ぎたものは一覧・計画に出さず、削除バッチが消す */
+export const MEMO_RETENTION_MS = 7 * 24 * 3600_000;
 
 export const memoRepository = (db: DbExecutor) => ({
   async create(values: NewMemo): Promise<Memo> {
@@ -22,12 +25,12 @@ export const memoRepository = (db: DbExecutor) => ({
     return rows[0];
   },
 
-  /** 新しい順 */
-  async listByUser(userId: string): Promise<Memo[]> {
+  /** 新しい順。since があれば、それより後に作ったものだけ */
+  async listByUser(userId: string, since?: Date): Promise<Memo[]> {
     return db
       .select()
       .from(memo)
-      .where(eq(memo.userId, userId))
+      .where(and(eq(memo.userId, userId), since && gt(memo.createdAt, since)))
       .orderBy(desc(memo.createdAt), desc(memo.id));
   },
 
