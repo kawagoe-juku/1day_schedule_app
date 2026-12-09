@@ -59,6 +59,15 @@ export const calendarEventRepository = (db: DbExecutor) => ({
     return rows.length;
   },
 
+  /** 連携が切れたときに、その連携の予定をすべて消す */
+  async deleteByIntegration(calendarIntegrationId: number): Promise<number> {
+    const rows = await db
+      .delete(calendarEvent)
+      .where(eq(calendarEvent.calendarIntegrationId, calendarIntegrationId))
+      .returning({ id: calendarEvent.id });
+    return rows.length;
+  },
+
   /** 削除バッチ用：指定の日付（日本時間）より前の予定を、利用者を問わず消す。消した件数を返す */
   async deleteBefore(eventDate: string): Promise<number> {
     const rows = await db

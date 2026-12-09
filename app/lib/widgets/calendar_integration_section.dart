@@ -68,6 +68,8 @@ class _CalendarIntegrationSectionState
           .read(apiProvider)
           .calendar
           .startIntegration(provider: provider);
+      // 応答を待つ間に設定画面を離れていたら、同意画面へは移らない
+      if (!mounted) return;
       ref.read(openUrlProvider)(start.authorizationUrl);
     } on Object catch (error) {
       return _failed(provider, error);

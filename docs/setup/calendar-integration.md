@@ -57,7 +57,7 @@ OAuth クライアントを Google・Microsoft に登録し、その値（クラ
 ## 3. 登録したあと
 
 - 設定画面の「Google カレンダーと連携」「Outlook カレンダーと連携」から連携できる。連携すると、Secrets Manager に `ai-schedule-app/<stage>/integration/<利用者ID>/<google|outlook>` ができる（解除・退会で消える。値は開かない）。
-- うまくいかないときは、サーバのログ（CloudWatch Logs）の `calendar integration unavailable`・`calendar integration callback failed` を見る。理由の種類だけが出る（例：`oauth_client_not_found`＝未登録・名前違い、`oauth_client_invalid_shape`＝キー名の違い、`oauth_client_AccessDeniedException`＝権限、`cookie_mismatch`＝始めたブラウザと違う、`…exchangeCode failed: http 400`＝リダイレクト URI やシークレットの違い）。トークンや認可コードは出ない。
+- うまくいかないときは、サーバのログ（CloudWatch Logs）の `calendar integration unavailable`・`calendar integration callback failed` を見る。理由の種類だけが出る（例：`oauth_client_not_found`＝未登録・名前違い、`oauth_client_invalid_shape`＝キー名の違い、`oauth_client_AccessDeniedException`＝権限、`cookie_mismatch`＝始めたブラウザと違う、`TokenRejectedError`＝認可コード・リダイレクト URI・verifier が合わない（`invalid_grant`）、`…exchangeCode failed: http 400`＝リダイレクト URI やシークレットの違い）。トークンや認可コードは出ない。
 - stg・prod を作るときは、同じ形で `ai-schedule-app/<stage>/google-oauth-client`・`ai-schedule-app/<stage>/microsoft-oauth-client` を登録し、リダイレクト URI にその環境の URL を足す。
 
 ## 4. 費用（Secrets Manager。東京）

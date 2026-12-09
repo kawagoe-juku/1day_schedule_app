@@ -65,6 +65,8 @@ function fakeProvider() {
     revokeError: undefined as Error | undefined,
     events: [] as ProviderEvent[],
     listError: undefined as Error | undefined,
+    /** 交換の途中で起きることをまねる（その間の退会など） */
+    onExchange: undefined as (() => Promise<unknown>) | undefined,
   };
   const exchanges: { code: string; codeVerifier: string; redirectUri: string }[] = [];
   const revoked: string[] = [];
@@ -76,6 +78,7 @@ function fakeProvider() {
     async exchangeCode(params) {
       exchanges.push(params);
       if (state.exchangeError) throw state.exchangeError;
+      await state.onExchange?.();
       return state.tokens;
     },
     refresh: async () => state.tokens,
@@ -266,8 +269,11 @@ describe('POST /api/integrations/{provider}（連携の開始）', () => {
     };
     expect(payload).toMatchObject({ u: U1, p: 'google', e: NOW.getTime() / 1000 + 600 });
     expect(setCookie).toBe(
-      `oauth_n=${payload.n}; HttpOnly; SameSite=Lax; Path=/api/integrations; Max-Age=600; Secure`,
+      `__Host-oauth_n_google=${payload.n}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure`,
     );
+    // __Host- の条件（Domain を付けない）。応答はキャッシュさせない
+    expect(setCookie).not.toContain('Domain');
+    expect(response.headers['cache-control']).toBe('no-store');
   });
 
   it('毎回、別の乱数になる。http の手元では Secure を付けない', async () => {
@@ -277,6 +283,18 @@ describe('POST /api/integrations/{provider}（連携の開始）', () => {
     expect(first.cookie).not.toBe(second.cookie);
     expect(first.state).not.toBe(second.state);
     expect(first.setCookie).not.toContain('Secure');
+    // __Host- は https でしか使えないので、手元では付けない
+    expect(first.setCookie).toMatch(
+      /^oauth_n_google=[A-Za-z0-9_-]+; HttpOnly; SameSite=Lax; Path=\/; Max-Age=600$/,
+    );
+    const outlook = await t.start('outlook');
+    expect(outlook.cookie).toMatch(/^oauth_n_outlook=/);
+    // 手元の名前でも、最後まで通る
+    const done = await t.callback({ code: 'AUTH-CODE-VALUE', state: second.state }, second.cookie);
+    expect(locationOf(done)).toBe('http://localhost:8080/settings?integration=connected');
+    expect(done.headers['set-cookie']).toBe(
+      'oauth_n_google=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
+    );
   });
 
   it('知らないプロバイダーは 400', async () => {
@@ -303,8 +321,11 @@ describe('GET /api/integrations/{provider}/callback', () => {
     const response = await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie);
     expect(response.statusCode).toBe(302);
     expect(locationOf(response)).toBe(`${BASE}/settings?integration=connected`);
-    expect(response.headers['set-cookie']).toContain('oauth_n=; ');
-    expect(response.headers['set-cookie']).toContain('Max-Age=0');
+    // 消すときも、置いたときと同じ名前・属性
+    expect(response.headers['set-cookie']).toBe(
+      '__Host-oauth_n_google=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure',
+    );
+    expect(response.headers['cache-control']).toBe('no-store');
 
     // 交換には、開始時の code_challenge に合う verifier と、同じリダイレクト URI を使う
     expect(t.provider.exchanges).toHaveLength(1);
@@ -429,8 +450,69 @@ describe('GET /api/integrations/{provider}/callback', () => {
     const t = await setup({ configured: false });
     const invalid = await t.call('GET', '/api/integrations/yahoo/callback?code=c&state=s', {});
     expect(invalid.statusCode).toBe(400);
-    const response = await t.callback({ code: 'c', state: 's' }, 'oauth_n=abc');
+    const response = await t.callback({ code: 'c', state: 's' }, '__Host-oauth_n_google=abc');
     expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+  });
+
+  it('ASCII 以外を含む署名でも 500 にせず、error で戻す', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    const [body, signature] = state.split('.');
+    // 正しい署名と文字数は同じで、バイト数が違う
+    const response = await t.callback(
+      { code: 'c', state: `${body}.あ${signature!.slice(1)}` },
+      cookie,
+    );
+    expect(response.statusCode).toBe(302);
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+    const nonAsciiCookie = await t.callback({ code: 'c', state }, `${cookie.split('=')[0]}=あ`);
+    expect(nonAsciiCookie.statusCode).toBe(302);
+    expect(t.provider.exchanges).toEqual([]);
+  });
+
+  it('連携先ごとに別の Cookie を使う（片方の開始が、もう片方を無効にしない）', async () => {
+    const t = await setup();
+    const google = await t.start('google');
+    const outlook = await t.start('outlook');
+    expect(google.cookie).toMatch(/^__Host-oauth_n_google=/);
+    expect(outlook.cookie).toMatch(/^__Host-oauth_n_outlook=/);
+
+    // Outlook の Cookie だけを付けた Google のコールバックは通さない
+    const mismatched = await t.callback(
+      { code: 'AUTH-CODE-VALUE', state: google.state },
+      outlook.cookie,
+    );
+    expect(locationOf(mismatched)).toBe(`${BASE}/settings?integration=error`);
+    expect(t.logs()).toContain('cookie_mismatch');
+    // 同じ値を、古い名前・Google の名前でない Cookie で送っても通さない
+    const value = google.cookie.split('=')[1];
+    for (const header of [`oauth_n=${value}`, `oauth_n_google=${value}`]) {
+      const response = await t.callback({ code: 'AUTH-CODE-VALUE', state: google.state }, header);
+      expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+    }
+    expect(t.provider.exchanges).toEqual([]);
+
+    // Outlook を始めたあとでも、Google のコールバックは成功する（ブラウザは両方の Cookie を送る）
+    const both = `${outlook.cookie}; ${google.cookie}`;
+    const done = await t.callback({ code: 'AUTH-CODE-VALUE', state: google.state }, both);
+    expect(locationOf(done)).toBe(`${BASE}/settings?integration=connected`);
+    const outlookDone = await t.callback(
+      { code: 'AUTH-CODE-VALUE', state: outlook.state },
+      both,
+      'outlook',
+    );
+    expect(locationOf(outlookDone)).toBe(`${BASE}/settings?integration=connected`);
+  });
+
+  it('連携の行を作れなかったら（交換の間に退会）、置いたシークレットを残さない', async () => {
+    const t = await setup();
+    const { state, cookie } = await t.start();
+    t.provider.state.onExchange = () => t.repos.users.delete(U1);
+    const response = await t.callback({ code: 'AUTH-CODE-VALUE', state }, cookie);
+    expect(response.statusCode).toBe(302);
+    expect(locationOf(response)).toBe(`${BASE}/settings?integration=error`);
+    expect(t.provider.exchanges).toHaveLength(1);
+    expect(t.secrets.store.size).toBe(0);
   });
 
   it('連携を始めたあとで退会した利用者には、何も作らない', async () => {
@@ -688,6 +770,31 @@ describe('計画生成・退会とのつながり', () => {
       'カレンダーの予定を取得できなかったため、予定なしで計画を作りました',
     ]);
     expect((await t.list())[0]!.status).toBe('error');
+  });
+
+  it('連携が切れたら、その連携の予定を GET /api/calendar/events に出さない', async () => {
+    const t = await setup();
+    await t.connect('google');
+    await t.connect('outlook');
+    await t.repos.users.update(U1, { calendarUsageConsent: true });
+    const titles = async () =>
+      ((await t.call('GET', '/api/calendar/events')).json().items as { title: string }[]).map(
+        (e) => e.title,
+      );
+    // Google・Outlook とも同じ代用品を使うので、どちらにも同じ予定が入る
+    t.provider.state.events = [{ ...EVENT, start: NOW, end: new Date(NOW.getTime() + 3600_000) }];
+    await options();
+    expect(await titles()).toEqual(['歯医者', '歯医者']);
+
+    // Google のシークレットが無くなった（＝再連携が要る）。Outlook は取れる
+    await t.secrets.delete(U1, 'google');
+    const plan = await options();
+    expect(plan.warnings).toEqual([]);
+    expect((await t.list()).map((i) => i.status)).toEqual(['error', 'connected']);
+    const events = (await t.call('GET', '/api/calendar/events')).json().items as {
+      provider: string;
+    }[];
+    expect(events.map((e) => e.provider)).toEqual(['outlook']);
   });
 
   it('退会すると、その利用者のトークンが消える', async () => {

@@ -3,6 +3,7 @@
  * 2つの違いは、URL・スコープ・応答の形だけ。トークン・認可コードは、ログにもエラーにも出さない
  * （失敗は ExternalApiError：どの呼び出しが・どの種類で失敗したかだけを持つ）。
  */
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { ExternalApiError, requestJson, type HttpOptions } from './http.js';
 import type { OAuthClient } from './integration-secrets.js';
@@ -25,7 +26,7 @@ export interface ProviderEvent {
 
 export interface CalendarProviderClient {
   scope: string;
-  /** state の署名と PKCE に使う鍵（クライアントシークレット） */
+  /** state の署名と PKCE に使う鍵（クライアントシークレットから導いた値） */
   signingKey: string;
   authorizationUrl(p: { state: string; codeChallenge: string; redirectUri: string }): string;
   exchangeCode(p: {
@@ -145,7 +146,8 @@ function createProvider(
   };
   return {
     scope: spec.scope,
-    signingKey: client.clientSecret,
+    // クライアントシークレットそのものは、この部品の外へ出さない（用途ごとに導いた値を使う）
+    signingKey: createHmac('sha256', client.clientSecret).update('oauth-state').digest('base64url'),
     authorizationUrl({ state, codeChallenge, redirectUri }) {
       const url = new URL(spec.authorizeUrl);
       url.search = new URLSearchParams({

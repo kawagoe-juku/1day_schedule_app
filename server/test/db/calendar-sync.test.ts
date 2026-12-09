@@ -3,7 +3,7 @@
  * 取り込みは実際にコミットするので、useTestDb（テストごとの巻き戻し）は使わず、
  * このファイル専用の利用者 ID を使って、終わったら消す。
  */
-import { like } from 'drizzle-orm';
+import { eq, like } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   TokenRejectedError,
@@ -16,7 +16,7 @@ import { syncCalendars, syncedCalendar, type CalendarDeps } from '../../src/cale
 import { createDb, type DbConnection } from '../../src/db/client.js';
 import type { CalendarProvider } from '../../src/db/repositories/calendar-integration-repository.js';
 import { repositories } from '../../src/db/repositories/index.js';
-import { user } from '../../src/db/schema.js';
+import { calendarEvent, user } from '../../src/db/schema.js';
 import { testDatabaseUrl } from '../helpers/test-db.js';
 
 const U1 = 'calsync-test-user-1';
@@ -254,6 +254,56 @@ describe('カレンダーの取り込み', () => {
       lastError: 'secret_missing',
     });
     expect(t.outlook.calls).toEqual([]);
+  });
+
+  it('連携が切れたら、その連携の取り込み済みの予定をすべて消す。もう片方の予定は残す', async () => {
+    const t = await setup(['google', 'outlook']);
+    t.google.state.events = [event('g1', '2026-12-09T10:00', '2026-12-09T11:00')];
+    t.outlook.state.events = [event('m1', '2026-12-09T13:00', '2026-12-09T14:00')];
+    await syncCalendars(t.deps, U1, DATES);
+    // 今日・明日以外の日の行（過ぎた日の残り）も消す
+    const google = (await t.integration('google'))!;
+    await t.repos.calendarEvents.upsertMany([
+      {
+        userId: U1,
+        calendarIntegrationId: google.id,
+        externalEventId: 'old',
+        eventTitle: 'old',
+        eventDate: '2026-12-01',
+        startTime: jst('2026-12-01T10:00'),
+        endTime: jst('2026-12-01T11:00'),
+      },
+    ]);
+    const googleRows = () =>
+      conn.db.$count(calendarEvent, eq(calendarEvent.calendarIntegrationId, google.id));
+    expect(await googleRows()).toBe(2);
+
+    t.google.state.listError = new TokenRejectedError();
+    const entries = await syncedCalendar(t.deps).list(U1, DATES);
+    expect(entries.map((e) => e.title)).toEqual(['m1']);
+    expect(await googleRows()).toBe(0);
+    expect((await t.rows('2026-12-09')).map((e) => e.id)).toEqual(['m1']);
+    expect(await t.integration('google')).toMatchObject({ status: 'error' });
+  });
+
+  it('更新を待つ間に解除・退会されたら、シークレットを作り直さない', async () => {
+    const t = await setup();
+    await t.secrets.put(U1, 'google', {
+      refreshToken: 'REFRESH',
+      accessToken: 'ACCESS-OLD',
+      expiresAt: NOW.toISOString(),
+    });
+    t.google.client.refresh = async () => {
+      // 連携先の応答を待つ間に、解除がシークレットを消す
+      await t.secrets.delete(U1, 'google');
+      return { accessToken: 'ACCESS-NEW', expiresInSeconds: 3600 };
+    };
+    expect(await syncCalendars(t.deps, U1, DATES)).toEqual({ total: 1, failed: 1 });
+    expect(await t.secrets.get(U1, 'google')).toBeUndefined();
+    expect(t.secrets.store.size).toBe(0);
+    // 一時的な失敗として扱い、状態は変えない
+    expect(await t.integration()).toMatchObject({ status: 'connected' });
+    expect(t.google.calls).toEqual([]);
   });
 
   it('片方だけ失敗なら、もう片方の予定を返す', async () => {

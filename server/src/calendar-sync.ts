@@ -123,11 +123,18 @@ async function syncOne(
   const { userId } = integration;
   const provider = integration.provider as CalendarProvider;
   const now = (deps.now?.() ?? new Date()).getTime();
-  /** 再連携が要る状態にする（次回からは、再連携まで連携先を呼ばない） */
+  /**
+   * 再連携が要る状態にする（次回からは、再連携まで連携先を呼ばない）。
+   * 取り込み済みの予定も消す（切れた連携の古い予定を、計画や API に出さない）
+   */
   const reject = async (reason: string) => {
-    await repositories(deps.db).calendarIntegrations.update(userId, provider, {
-      status: 'error',
-      lastError: reason,
+    await deps.db.transaction(async (tx) => {
+      const repos = repositories(tx);
+      await repos.calendarIntegrations.update(userId, provider, {
+        status: 'error',
+        lastError: reason,
+      });
+      await repos.calendarEvents.deleteByIntegration(integration.id);
     });
     return reason;
   };
@@ -146,7 +153,8 @@ async function syncOne(
         accessToken: fresh.accessToken,
         expiresAt: new Date(now + fresh.expiresInSeconds * 1000).toISOString(),
       };
-      await deps.secrets.put(userId, provider, tokens);
+      // 無ければ作らない（更新の間に解除・退会されていたら、消したシークレットを作り直さない）
+      await deps.secrets.update(userId, provider, tokens);
     }
     const events = await client.listEvents(
       tokens.accessToken,

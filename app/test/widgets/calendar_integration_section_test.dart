@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:ai_schedule_app/routing/app_router.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../api/fake_http_adapter.dart';
 import '../helpers.dart';
 
 const _list = '/api/integrations';
@@ -115,6 +117,30 @@ void main() {
     expect(find.text('現在ご利用いただけません'), findsNothing);
     expect(env.openedUrls, hasLength(1));
     await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('応答を待つ間に設定画面を離れたら、同意画面へは移らない', (tester) async {
+    final response = Completer<ResponseBody>();
+    final env = await _pump(
+      tester,
+      prepare: (env) => env.failures[_google] = (_) => response.future,
+    );
+    await tester.ensureVisible(find.byKey(const Key('calendar-google')));
+    await tester.tap(find.byKey(const Key('calendar-google')));
+    await tester.pump();
+
+    containerOf(tester).read(routerProvider).go('/');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('calendar-google')), findsNothing);
+
+    response.complete(
+      FakeHttpAdapter.jsonResponse(200, {
+        'authorizationUrl': 'https://provider.example.com/auth?p=google',
+      }),
+    );
+    await tester.pumpAndSettle();
+    expect(env.requestsTo(_google, method: 'POST'), hasLength(1));
+    expect(env.openedUrls, isEmpty);
   });
 
   testWidgets('ほかの失敗は、サーバの文をその連携先の下に出す', (tester) async {

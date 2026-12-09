@@ -76,6 +76,20 @@ describe('連携トークンの保管（Secrets Manager）', () => {
     expect(await secrets.get('user-1', 'google')).toEqual({ ...TOKENS, accessToken: 'ACCESS-2' });
   });
 
+  it('update は、あるものだけを書き換える。無ければ作らずに失敗する', async () => {
+    const { aws, secrets } = setup();
+    const error = await secrets.update('user-1', 'google', TOKENS).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ExternalApiError);
+    expect(error).toMatchObject({ errorType: 'ResourceNotFoundException' });
+    expect(aws.calls.map((c) => c.command)).toEqual(['PutSecretValueCommand']);
+    expect(aws.values.size).toBe(0);
+
+    await secrets.put('user-1', 'google', TOKENS);
+    await secrets.update('user-1', 'google', { ...TOKENS, accessToken: 'ACCESS-2' });
+    expect(aws.calls.at(-1)!.command).toBe('PutSecretValueCommand');
+    expect((await secrets.get('user-1', 'google'))!.accessToken).toBe('ACCESS-2');
+  });
+
   it('形の違う値・JSON でない値は、無いのと同じに扱う', async () => {
     const { secrets } = setup({
       [`${PREFIX}user-1/google`]: '{"refreshToken":"R"}',
@@ -135,7 +149,12 @@ describe('メモリの代用', () => {
     await secrets.put('u1', 'outlook', TOKENS);
     await secrets.put('u2', 'google', TOKENS);
     expect(await secrets.get('u1', 'google')).toEqual(TOKENS);
+    await secrets.update('u1', 'google', { ...TOKENS, accessToken: 'ACCESS-2' });
+    expect((await secrets.get('u1', 'google'))!.accessToken).toBe('ACCESS-2');
     await secrets.delete('u1', 'google');
+    expect(await secrets.get('u1', 'google')).toBeUndefined();
+    // 無ければ作らない
+    await expect(secrets.update('u1', 'google', TOKENS)).rejects.toBeInstanceOf(ExternalApiError);
     expect(await secrets.get('u1', 'google')).toBeUndefined();
     await secrets.deleteAll('u1');
     expect([...secrets.store.keys()]).toEqual([secrets.name('u2', 'google')]);

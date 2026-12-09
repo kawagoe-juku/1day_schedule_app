@@ -38,8 +38,6 @@ const StatePayload = z.object({ u: z.string(), p: z.string(), n: z.string(), e: 
 
 /** 連携を始めてから、コールバックが戻るまでに待つ時間 */
 const STATE_TTL_SECONDS = 600;
-const COOKIE = 'oauth_n';
-const COOKIE_PATH = '/api/integrations';
 /** 連携後に戻る画面（固定。外から渡された URL へは飛ばさない） */
 const RETURN_PATH = '/settings';
 
@@ -47,8 +45,12 @@ const hmac = (key: string, value: string) =>
   createHmac('sha256', key).update(value).digest('base64url');
 /** PKCE の verifier。保存せず、開始時とコールバックで同じ計算をする */
 const codeVerifier = (key: string, nonce: string) => hmac(key, `pkce.${nonce}`);
-const safeEqual = (a: string, b: string) =>
-  a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+/** 長さはバイト数で比べる（文字数が同じでも、ASCII 以外を含むとバイト数が違い、timingSafeEqual が例外を投げる） */
+const safeEqual = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
 
 function signState(key: string, payload: z.infer<typeof StatePayload>): string {
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
@@ -76,9 +78,17 @@ export async function integrationRoutes(
   const now = opts.now ?? calendar?.now ?? (() => new Date());
   const redirectUri = (provider: CalendarProvider) =>
     `${publicBaseUrl}/api/integrations/${provider}/callback`;
-  const cookie = (value: string, maxAge: number) =>
-    `${COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=${COOKIE_PATH}; Max-Age=${maxAge}` +
-    (publicBaseUrl.startsWith('https:') ? '; Secure' : '');
+  const secure = publicBaseUrl.startsWith('https:');
+  /**
+   * Cookie の名前。連携先ごとに分ける（片方の開始が、もう片方を上書きしない）。
+   * https では __Host- を付け、親ドメインを共有するほかのサイトから上書きできないようにする
+   * （__Host- は Secure・Path=/・Domain なしが条件。手元の http では使えない）
+   */
+  const cookieName = (provider: CalendarProvider) =>
+    `${secure ? '__Host-' : ''}oauth_n_${provider}`;
+  const cookie = (provider: CalendarProvider, value: string, maxAge: number) =>
+    `${cookieName(provider)}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}` +
+    (secure ? '; Secure' : '');
 
   app.get('/api/integrations', async (request) => {
     if (!request.user) throw unauthorized();
@@ -115,7 +125,9 @@ export async function integrationRoutes(
     const codeChallenge = createHash('sha256')
       .update(codeVerifier(client.signingKey, nonce))
       .digest('base64url');
-    void reply.header('set-cookie', cookie(nonce, STATE_TTL_SECONDS));
+    void reply
+      .header('set-cookie', cookie(provider, nonce, STATE_TTL_SECONDS))
+      .header('cache-control', 'no-store');
     return {
       authorizationUrl: client.authorizationUrl({
         state,
@@ -136,7 +148,8 @@ export async function integrationRoutes(
       const { provider } = parseInput(ProviderParam, request.params);
       const finish = (result: 'connected' | 'denied' | 'error'): FastifyReply =>
         reply
-          .header('set-cookie', cookie('', 0))
+          .header('set-cookie', cookie(provider, '', 0))
+          .header('cache-control', 'no-store')
           .redirect(`${publicBaseUrl}${RETURN_PATH}?integration=${result}`);
       const fail = (reason: string) => {
         request.log.warn({ provider, reason }, 'calendar integration callback failed');
@@ -150,7 +163,7 @@ export async function integrationRoutes(
       if (!state || state.p !== provider) return fail('invalid_state');
       if (state.e * 1000 <= now().getTime()) return fail('state_expired');
       // 始めた人のブラウザでだけ完了できる（他人に自分のカレンダーを結び付けさせない）
-      const nonce = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]+)`).exec(
+      const nonce = new RegExp(`(?:^|;\\s*)${cookieName(provider)}=([A-Za-z0-9_-]+)`).exec(
         request.headers.cookie ?? '',
       )?.[1];
       if (!nonce || !safeEqual(nonce, state.n)) return fail('cookie_mismatch');
@@ -175,12 +188,18 @@ export async function integrationRoutes(
           accessToken: tokens.accessToken,
           expiresAt: new Date(now().getTime() + tokens.expiresInSeconds * 1000).toISOString(),
         });
-        await repos.calendarIntegrations.upsert({
-          userId: state.u,
-          provider,
-          secretName: calendar.secrets.name(state.u, provider),
-          scope: client.scope,
-        });
+        try {
+          await repos.calendarIntegrations.upsert({
+            userId: state.u,
+            provider,
+            secretName: calendar.secrets.name(state.u, provider),
+            scope: client.scope,
+          });
+        } catch (error) {
+          // 行を作れなかった（この間に退会したなど）ら、置いたシークレットを残さない
+          await calendar.secrets.delete(state.u, provider).catch(() => {});
+          throw error;
+        }
       } catch (error) {
         // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
         return fail(

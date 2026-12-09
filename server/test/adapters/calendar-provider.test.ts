@@ -67,6 +67,16 @@ describe('認可 URL', () => {
     });
   });
 
+  it('署名の鍵は、クライアントシークレットから導いた別の値（同じシークレットなら毎回同じ）', () => {
+    const { google, outlook } = setup();
+    expect(google.signingKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(google.signingKey).not.toContain('CLIENT-SECRET');
+    expect(setup().google.signingKey).toBe(google.signingKey);
+    expect(outlook.signingKey).toBe(google.signingKey);
+    const other = createGoogleCalendar({ clientId: 'client-id', clientSecret: 'OTHER-SECRET' });
+    expect(other.signingKey).not.toBe(google.signingKey);
+  });
+
   it('クライアントシークレットは URL に入らない', () => {
     const { google, outlook } = setup();
     expect(google.authorizationUrl(params)).not.toContain('CLIENT-SECRET');

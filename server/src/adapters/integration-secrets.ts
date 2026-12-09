@@ -30,8 +30,10 @@ export interface IntegrationSecrets {
   name(userId: string, provider: CalendarProvider): string;
   /** 無ければ undefined */
   get(userId: string, provider: CalendarProvider): Promise<StoredTokens | undefined>;
-  /** 無ければ作る */
+  /** 無ければ作る（連携の開始だけが使う） */
   put(userId: string, provider: CalendarProvider, tokens: StoredTokens): Promise<void>;
+  /** あるものを書き換える。無ければ作らずに失敗する（トークンの更新の書き戻し） */
+  update(userId: string, provider: CalendarProvider, tokens: StoredTokens): Promise<void>;
   /** 無ければ何もしない */
   delete(userId: string, provider: CalendarProvider): Promise<void>;
   /** 利用者のトークンをすべて消す（無ければ何もしない） */
@@ -45,7 +47,12 @@ export interface SecretsClient {
 
 const NOT_FOUND = 'ResourceNotFoundException';
 const createClient = (region: string): SecretsClient => {
-  const client = new SecretsManagerClient({ region, maxAttempts: 2 });
+  // 解除・退会・コールバックで長く待たせないよう、時間の上限を付ける
+  const client = new SecretsManagerClient({
+    region,
+    maxAttempts: 2,
+    requestHandler: { connectionTimeout: 2000, requestTimeout: 3000 },
+  });
   return { send: (command) => client.send(command as GetSecretValueCommand) };
 };
 
@@ -114,6 +121,16 @@ export function createIntegrationSecrets(options: {
         await call(client, 'createSecret', new CreateSecretCommand({ Name: SecretId, ...value }));
       }
     },
+    async update(userId, provider, tokens) {
+      await call(
+        client,
+        'putSecretValue',
+        new PutSecretValueCommand({
+          SecretId: name(userId, provider),
+          SecretString: JSON.stringify(tokens),
+        }),
+      );
+    },
     async delete(userId, provider) {
       try {
         // 復旧期間を置くと、その間は同じ名前で作れない（再連携できない）ので、すぐに消す
@@ -147,6 +164,12 @@ export function memoryIntegrationSecrets(prefix = 'mock/integration/'): Integrat
     name,
     get: async (userId, provider) => store.get(name(userId, provider)),
     async put(userId, provider, tokens) {
+      store.set(name(userId, provider), tokens);
+    },
+    async update(userId, provider, tokens) {
+      if (!store.has(name(userId, provider))) {
+        throw new ExternalApiError('secrets-manager', 'putSecretValue', 'http', 400);
+      }
       store.set(name(userId, provider), tokens);
     },
     async delete(userId, provider) {
