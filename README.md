@@ -70,6 +70,7 @@ curl http://localhost:3000/api/health/ready  # {"status":"ok","checks":{"db":"ok
 | コマンド | 内容 |
 | --- | --- |
 | `npm run dev` | サーバを開発モードで起動 |
+| `npm run dev:mock` | サーバを、外部サービスをモックにして起動（下の「モックで動かす」） |
 | `npm test` | 単体テスト（Vitest） |
 | `npm run test:db` | DB を使うテスト（ローカルDBが必要。テスト用の `schedule_app_test` を自動で作り、データは残さない） |
 | `npm run lint` | ESLint と Prettier のチェック |
@@ -88,9 +89,27 @@ curl http://localhost:3000/api/health/ready  # {"status":"ok","checks":{"db":"ok
 | `npm run tools:setup` | AWS CLI・AWS CDK の導入と Docker の確認（macOS、初回のみ） |
 | `npm run app:setup` | Flutter（Web）環境のセットアップと動作確認（macOS、初回のみ） |
 | `npm run app:dev` | Webアプリを Chrome で起動 |
+| `npm run app:dev:mock` | Webアプリを、モックの認証で Chrome で起動（`npm run dev:mock` のサーバと組で使う） |
 | `npm run app:test` | Webアプリの静的解析とテスト |
 | `npm run app:generate` | Webアプリの API クライアントを `api/openapi.yaml` から作り直す |
 | `npm run app:build` | Webアプリをビルド（`app/build/web`） |
+
+## モックで動かす
+
+AWS・Google Maps・NAVITIME を呼ばずに、手元で画面を一通り動かせる（ローカルDBは使う）。
+
+```bash
+npm run db:up && npm run db:migrate
+npm run dev:mock       # サーバ：MOCK_EXTERNAL=true
+npm run app:dev:mock   # 画面：--dart-define=MOCK_AUTH=true
+```
+
+- サーバ（`MOCK_EXTERNAL=true`）：AI（Bedrock）・Google Maps・乗換案内・認証（Cognito）をモックに替える。`server/.env` にキーがあっても実物は呼ばない。起動時のログに「モックで動かしています」と出る。
+  - AI は入力文を正規表現で粗く読む（時刻、「◯◯駅」、待ち合わせ・打ち合わせ・歯医者などの語、カレーの食材・牛乳・パン・洗剤などの買う物）。読み取りの質は実物と違う。
+  - 場所は 東京・渋谷・新宿・品川・横浜 の各駅だけを知っている（ほかは近くの仮の候補を2件）。店は近くに2件（終日営業）。電車は「徒歩 → モック線 → 乗換 → モック中央線 → 徒歩」の固定の形。
+  - 認証は `mock-` で始まるトークンをそのまま利用者の ID として通す。
+- 画面（`MOCK_AUTH=true`）：どのメールアドレス・パスワードでもログインできる。メールアドレスを変えると別の利用者になる（初回設定からやり直せる）。
+- 既定は OFF。認証を外す設定なので、`NODE_ENV=production`（AWS 上は dev も該当）ではサーバが起動せず、画面は `APP_ENV=local` 以外では動かない。開発環境（dev）は常に実物で動く。
 
 ## Feature Flag
 

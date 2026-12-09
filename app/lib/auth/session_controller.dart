@@ -3,8 +3,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
+import '../config/app_config.dart';
 import 'amplify_auth_service.dart';
 import 'auth_service.dart';
+import 'mock_auth_service.dart';
 
 /// 無操作でログインを打ち切るまでの時間（要件 3.3.1：無操作24時間）。
 ///
@@ -70,8 +72,21 @@ class _PreferencesActivityStore implements ActivityStore {
 
 /// 認証の実体。テストでは代用品に差し替える。
 final authServiceProvider = Provider<AuthService>(
-  (ref) => AmplifyAuthService(),
+  (ref) => authServiceFor(
+    ref.watch(appConfigProvider).env,
+    mock: const bool.fromEnvironment('MOCK_AUTH'),
+  ),
 );
+
+/// [mock]（`--dart-define=MOCK_AUTH=true`）なら、手元での確認用の認証にする。
+/// 認証を外す経路なので、local 以外のビルドに入っていたら動かさない。
+AuthService authServiceFor(AppEnv env, {required bool mock}) {
+  if (!mock) return AmplifyAuthService();
+  if (env != AppEnv.local) {
+    throw StateError('MOCK_AUTH は APP_ENV=local のときだけ使えます');
+  }
+  return MockAuthService();
+}
 
 final activityStoreProvider = Provider<ActivityStore>(
   (ref) => _PreferencesActivityStore(),
