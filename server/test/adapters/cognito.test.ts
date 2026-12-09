@@ -92,6 +92,61 @@ describe('Cognito の利用者情報', () => {
     expect((error as ExternalApiError).errorType).toBe('TooManyRequestsException');
   });
 
+  it.each([
+    ['globalSignOut', 'GlobalSignOut'],
+    ['deleteUser', 'DeleteUser'],
+  ] as const)(
+    '%s は、アクセストークンで %s を呼ぶ（本文の無い応答も成功）',
+    async (method, target) => {
+      const { api, client } = setup(json({}), new Response(null, { status: 200 }));
+      await client[method]('user-123', 'access-token');
+      await client[method]('user-123', 'access-token');
+      const call = api.calls[0]!;
+      expect(call.url.href).toBe(URL);
+      expect(call.headers.get('x-amz-target')).toBe(`AWSCognitoIdentityProviderService.${target}`);
+      expect(call.headers.get('content-type')).toBe('application/x-amz-json-1.1');
+      expect(call.body).toEqual({ AccessToken: 'access-token' });
+    },
+  );
+
+  it.each(['globalSignOut', 'deleteUser'] as const)(
+    '%s は、トークンが失効していれば CognitoTokenRejectedError、ほかの失敗は ExternalApiError',
+    async (method) => {
+      const { client } = setup(
+        json({}, 400, { 'x-amzn-errortype': 'NotAuthorizedException:' }),
+        json({}, 400, { 'x-amzn-errortype': 'TooManyRequestsException:' }),
+      );
+      await expect(client[method]('user-123', 't')).rejects.toBeInstanceOf(
+        CognitoTokenRejectedError,
+      );
+      await expect(client[method]('user-123', 't')).rejects.toBeInstanceOf(ExternalApiError);
+    },
+  );
+
+  it('deleteUser は、すでに削除されていれば成功にする。globalSignOut は失効として扱う', async () => {
+    const gone = () => json({}, 400, { 'x-amzn-errortype': 'UserNotFoundException:' });
+    const { client } = setup(gone(), gone());
+    await expect(client.deleteUser('user-123', 't')).resolves.toBeUndefined();
+    await expect(client.globalSignOut('user-123', 't')).rejects.toBeInstanceOf(
+      CognitoTokenRejectedError,
+    );
+  });
+
+  it.each(['globalSignOut', 'deleteUser'] as const)(
+    '%s が成功したら、覚えていたメールアドレスを捨てる',
+    async (method) => {
+      const { api, client } = setup(
+        getUserResponse('user@example.com'),
+        json({}),
+        getUserResponse('user@example.com'),
+      );
+      await client.getEmail('user-123', 't');
+      await client[method]('user-123', 't');
+      await client.getEmail('user-123', 't');
+      expect(api.calls).toHaveLength(3);
+    },
+  );
+
   it('メールアドレスのない利用者は例外にする', async () => {
     const { client } = setup(getUserResponse());
     await expect(client.getEmail('user-123', 't')).rejects.toThrow('メールアドレス');

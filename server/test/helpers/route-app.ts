@@ -19,18 +19,28 @@ export const fakeVerifier: TokenVerifier = {
   },
 };
 
-/** 決まったメールアドレスを返す。calls に呼ばれた内容が残る。failWith を入れると、その例外を投げる */
+/**
+ * 決まったメールアドレスを返す。calls に getEmail の呼ばれた内容が、actions に全端末ログアウト・削除の
+ * 呼ばれた順が残る。failWith を入れると、その例外を投げる
+ */
 export function fakeCognito(email = TEST_EMAIL) {
   const calls: { userId: string; accessToken: string }[] = [];
+  const actions: string[] = [];
   const state: { failWith?: Error } = {};
+  const act = (name: string) => async (userId: string, accessToken: string) => {
+    actions.push(`${name}:${userId}:${accessToken}`);
+    if (state.failWith) throw state.failWith;
+  };
   const client: CognitoUserClient = {
     async getEmail(userId, accessToken) {
       calls.push({ userId, accessToken });
       if (state.failWith) throw state.failWith;
       return email;
     },
+    globalSignOut: act('globalSignOut'),
+    deleteUser: act('deleteUser'),
   };
-  return { client, calls, state };
+  return { client, calls, actions, state };
 }
 
 /** メモリ上のプロファイルの保存先（既定値は DB の定義と同じ） */

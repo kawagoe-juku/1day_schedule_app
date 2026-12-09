@@ -22,6 +22,8 @@ import { toLoggableError } from './logging.js';
 import { RateLimitedError } from './rate-limit.js';
 
 export { toLoggableError };
+import type { IntegrationSecrets } from './adapters/integration-secrets.js';
+import { accountRoutes } from './routes/account.js';
 import { healthRoutes } from './routes/health.js';
 import { memoRoutes, type RecordRouteOptions } from './routes/memos.js';
 import { planRoutes, type PlanRouteOptions } from './routes/plans.js';
@@ -88,6 +90,8 @@ export interface BuildAppOptions {
   plans?: PlanRouteOptions;
   /** メモ・ルーティン・設定の API が使うもの。DB が未設定なら、500 を返す */
   records?: RecordRouteOptions;
+  /** カレンダー連携のトークンの保管先（退会のときに消す）。指定しなければ「消すものが無い」として扱う */
+  secrets?: IntegrationSecrets;
   logger?: FastifyServerOptions['logger'];
 }
 
@@ -100,6 +104,7 @@ export async function buildApp({
   cognito,
   plans = {},
   records = {},
+  secrets,
   logger,
 }: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
@@ -208,6 +213,7 @@ export async function buildApp({
   await app.register(memoRoutes, records);
   await app.register(routineRoutes, records);
   await app.register(settingsRoutes, records);
+  await app.register(accountRoutes, { db: records.db, cognito, secrets });
 
   return app;
 }

@@ -203,4 +203,7 @@ export const mockCognito: CognitoUserClient = {
   async getEmail(userId) {
     return `${userId.replace(/^mock-/, '')}@mock.invalid`;
   },
+  // モックのトークンは失効させられない（画面側がログアウトする）
+  async globalSignOut() {},
+  async deleteUser() {},
 };
