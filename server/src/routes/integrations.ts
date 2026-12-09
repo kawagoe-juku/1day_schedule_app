@@ -195,11 +195,17 @@ export async function integrationRoutes(
           expiresAt: new Date(now().getTime() + tokens.expiresInSeconds * 1000).toISOString(),
         });
         try {
-          await repos.calendarIntegrations.upsert({
-            userId: state.u,
-            provider,
-            secretName,
-            scope: client.scope,
+          // 再連携では、前の連携（別のアカウントかもしれない）の取り込み済みの予定を、行の書き換えと一緒に消す。
+          // 最終取得の時刻も空に戻る（upsert）
+          await calendar.db.transaction(async (tx) => {
+            const inTx = repositories(tx);
+            const row = await inTx.calendarIntegrations.upsert({
+              userId: state.u,
+              provider,
+              secretName,
+              scope: client.scope,
+            });
+            await inTx.calendarEvents.deleteByIntegration(row.id);
           });
         } catch (error) {
           // 行を作れなかった（この間に退会したなど）ら、置いたシークレットを残さない

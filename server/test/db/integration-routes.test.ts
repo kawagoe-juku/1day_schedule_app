@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
-import { like } from 'drizzle-orm';
+import { eq, like } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -22,7 +22,7 @@ import { loadConfig } from '../../src/config.js';
 import { createDb, type DbConnection } from '../../src/db/client.js';
 import type { CalendarProvider } from '../../src/db/repositories/calendar-integration-repository.js';
 import { repositories } from '../../src/db/repositories/index.js';
-import { user } from '../../src/db/schema.js';
+import { calendarEvent, user } from '../../src/db/schema.js';
 import { fakeAi, fakeMaps, fakeNavitime, HOME, INPUT, NOW } from '../helpers/agent-fakes.js';
 import { schemaErrors } from '../helpers/openapi.js';
 import { fakeCognito, fakeVerifier } from '../helpers/route-app.js';
@@ -683,6 +683,35 @@ describe('GET /api/calendar/events', () => {
       row(google!.id, 'tomorrow', '2026-11-26'),
     ]);
   };
+
+  it('再連携すると、前の連携の取り込み済みの予定を消し、最終取得の時刻を空に戻す。もう片方は残る', async () => {
+    const t = await setup();
+    await seed(t);
+    await t.repos.users.update(U1, { calendarUsageConsent: true });
+    await t.repos.calendarIntegrations.update(U1, 'google', { lastSyncedAt: NOW });
+    await t.repos.calendarIntegrations.update(U1, 'outlook', { lastSyncedAt: NOW });
+    const ids = async () =>
+      ((await t.call('GET', '/api/calendar/events')).json().items as { title: string }[]).map(
+        (e) => e.title,
+      );
+    expect((await ids()).sort()).toEqual(['today-g', 'today-o']);
+
+    // 解除を挟まずに、別のアカウントで連携し直す
+    expect(locationOf(await t.connect('google'))).toBe(`${BASE}/settings?integration=connected`);
+    expect(await ids()).toEqual(['today-o']);
+    const [google, outlook] = await t.repos.calendarIntegrations.listByUser(U1);
+    // 昨日・明日の分も残さない
+    expect(
+      await conn.db
+        .select()
+        .from(calendarEvent)
+        .where(eq(calendarEvent.calendarIntegrationId, google!.id)),
+    ).toEqual([]);
+    expect(google!.lastSyncedAt).toBeNull();
+    expect(outlook!.lastSyncedAt).toEqual(NOW);
+    const listed = await t.call('GET', '/api/integrations');
+    expect(schemaErrors('IntegrationList', listed.json())).toEqual([]);
+  });
 
   it('同意が OFF なら空', async () => {
     const t = await setup();
