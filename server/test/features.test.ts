@@ -61,7 +61,7 @@ describe('assertFeatureEnabled', () => {
       logger: false,
       verifier: { verify: async () => ({ sub: 'user-1', exp: 0 }) },
     });
-    app.post('/api/speech/transcribe', async () => {
+    app.post('/api/flag-check', async () => {
       assertFeatureEnabled(config, 'voiceInput');
       return { ok: true };
     });
@@ -70,7 +70,7 @@ describe('assertFeatureEnabled', () => {
   const call = (target: FastifyInstance) =>
     target.inject({
       method: 'POST',
-      url: '/api/speech/transcribe',
+      url: '/api/flag-check',
       headers: { authorization: 'Bearer token' },
     });
 

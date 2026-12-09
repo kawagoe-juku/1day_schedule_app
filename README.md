@@ -129,6 +129,15 @@ npm run app:dev:mock   # 画面：--dart-define=MOCK_AUTH=true
 
 OFF の機能の API は、処理の最初に `assertFeatureEnabled(config, '<機能名>')` を呼び、`501 FEATURE_DISABLED` を返す。
 
+準備のみの機能は、入口（スタブ）だけがある。どれも外部サービスを呼ばず、Flag を ON にしても、中身の処理はまだ無い。
+
+| 機能 | 入口 | いまの動き |
+| --- | --- | --- |
+| 音声入力 | `POST /api/speech/transcribe`（`server/src/routes/speech.ts`） | 録音データ（2MB まで）を受け取って捨て、`501` を返す |
+| 通知の配信 | `GET/PUT /api/notification-settings`（`server/src/routes/settings.ts`） | 受け取るかどうかを保存するだけ。`deliveryAvailable` は常に `false` |
+| 延期再計画・出発検知 | `POST /agent/plans/{planId}/replan`・`…/departure-detected`（`server/src/routes/plans.ts`） | 入力を確かめて `501` を返す |
+| 運行情報の監視・出発アラートの段階通知 | `runOperationMonitoring`・`runStagedNotification`（`server/src/batch/prepared.ts`） | 何もしない（`{ skipped: true }`）。定期実行の仕組み・AWS のリソースは無い |
+
 ## 外部 API クライアント
 
 外部 API は `server/src/adapters/` のクライアント経由で呼ぶ（`createExternalClients(config)` で作る）。

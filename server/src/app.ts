@@ -31,6 +31,7 @@ import { profileRoutes, type ProfileStore } from './routes/profile.js';
 import { routineRoutes } from './routes/routines.js';
 import { sessionRoutes } from './routes/session.js';
 import { settingsRoutes } from './routes/settings.js';
+import { speechRoutes } from './routes/speech.js';
 
 /** クライアント指定の x-request-id は、ログ・応答ヘッダーに安全な形式のみ受け付ける */
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -214,6 +215,7 @@ export async function buildApp({
   await app.register(routineRoutes, records);
   await app.register(settingsRoutes, records);
   await app.register(accountRoutes, { db: records.db, cognito, secrets });
+  await app.register(speechRoutes, { config });
 
   return app;
 }
