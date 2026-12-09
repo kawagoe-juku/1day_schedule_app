@@ -220,6 +220,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             enabled: !_busy,
             maxLength: HomeScreen.inputMaxLength,
             maxLines: 4,
+            // 入力を直し始めたら、前の入力へのエラーを消す
+            onChanged: (_) {
+              if (_error != null) setState(() => _error = null);
+            },
             decoration: const InputDecoration(
               hintText: '例：明日、東京駅に13時に待ち合わせ。帰りにカレーの食材を買いたい',
             ),

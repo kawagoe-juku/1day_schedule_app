@@ -82,6 +82,7 @@ curl http://localhost:3000/api/health/ready  # {"status":"ok","checks":{"db":"ok
 | `npm run db:psql` | ローカルDBに psql で接続 |
 | `npm run db:migrate` | 未適用のマイグレーションを適用（接続先は `server/.env` の `DATABASE_URL`。AWS 上ではサーバの起動時に自動で適用する） |
 | `npm run db:rollback` | 直近のマイグレーションを1件取り消す（テーブルとデータが消える。本番では実行できない） |
+| `npm run batch:cleanup` | 削除バッチを1回動かす（作成から7日を過ぎたメモと、前日以前のカレンダー予定を消し、件数を1行出す。接続先は `server/.env` の `DATABASE_URL`） |
 | `npm run db:generate -- --name <名前>` | スキーマ定義の変更からマイグレーションの SQL を作る |
 | `npm run aws:check` | 開発環境の AWS の状態確認（変更しない。結果は `logs/aws-check.log`） |
 | `npm run infra:release` | 開発環境への手動デプロイ（初回・障害時用）。テスト→差分表示→確認のうえデプロイ |

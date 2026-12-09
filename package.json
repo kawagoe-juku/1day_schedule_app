@@ -25,6 +25,7 @@
     "db:generate": "npm run db:generate -w server --",
     "db:migrate": "npm run db:migrate -w server",
     "db:rollback": "npm run db:rollback -w server",
+    "batch:cleanup": "npm run batch:cleanup -w server",
     "infra:release": "bash scripts/infra-deploy.sh",
     "app:setup": "bash scripts/setup-flutter-mac.sh",
     "app:dev": "cd app && flutter run -d chrome",

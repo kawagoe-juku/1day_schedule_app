@@ -182,7 +182,57 @@ describe('findStores', () => {
     await expect(findStores(maps, stops, [], options)).resolves.toEqual({
       candidates: [],
       failedStopIds: [],
+      stats: { s1: { returned: 0, far: 0, noHours: 0, closed: 0, chain: false } },
     });
+  });
+
+  it('営業を確かめられた店が1件も無い立寄りでは、営業時間が分からない店を候補にする', async () => {
+    const drugstore = [{ id: 's1', category: 'drugstore' as const, chain: 'サンプル薬局' }];
+    const { maps } = fakeMaps({
+      search: ({ near }) =>
+        near === HOME
+          ? [
+              place('営業時間なし2', north(HOME, 300)),
+              place('営業時間なし1', north(HOME, 100)),
+              place('夜だけ', north(HOME, 200), ['18:00', '23:00']),
+              place('遠い店', north(HOME, 1200)),
+            ]
+          : [place('駅前・営業時間なし', north(TOKYO, 50))],
+    });
+    const { candidates, stats } = await findStores(maps, drugstore, anchors, options);
+    // 置き方は、時刻のあるものを両方。閉まっていると分かっている店は使わない
+    expect(candidates.map((c) => [c.candidate, c.anchor, c.store.name, c.when])).toEqual([
+      ['c1', 'home', '営業時間なし1', ['before', 'after']],
+      ['c2', 'home', '営業時間なし2', ['before', 'after']],
+      ['c3', 'e1', '駅前・営業時間なし', ['before', 'after']],
+    ]);
+    expect(candidates.every((c) => c.hoursUnknown === true)).toBe(true);
+    // 落ちた理由の内訳（件数だけ。店名・検索語は入らない）
+    expect(stats).toEqual({ s1: { returned: 5, far: 1, noHours: 3, closed: 1, chain: true } });
+  });
+
+  it('営業を確かめられた店が1件でもあれば、営業時間が分からない店は使わない', async () => {
+    const { maps } = fakeMaps({
+      search: ({ near }) =>
+        near === HOME
+          ? [place('営業時間なし', north(HOME, 100))]
+          : [place('駅前の店', north(TOKYO, 50), allDay)],
+    });
+    const { candidates, stats } = await findStores(maps, stops, anchors, options);
+    expect(candidates.map((c) => [c.store.name, c.hoursUnknown])).toEqual([
+      ['駅前の店', undefined],
+    ]);
+    expect(stats.s1).toMatchObject({ returned: 2, noHours: 1, closed: 0 });
+  });
+
+  it('閉まっていると分かっている店だけなら、候補は無い', async () => {
+    const { maps } = fakeMaps({
+      search: ({ near }) =>
+        near === HOME ? [place('夜だけ', north(HOME, 200), ['18:00', '23:00'])] : [],
+    });
+    const { candidates, stats } = await findStores(maps, stops, anchors, options);
+    expect(candidates).toEqual([]);
+    expect(stats.s1).toMatchObject({ returned: 1, noHours: 0, closed: 1 });
   });
 
   it('検索がすべて失敗した立寄りは failedStopIds に入れ、例外にしない', async () => {

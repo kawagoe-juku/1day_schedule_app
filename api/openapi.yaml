@@ -441,6 +441,7 @@ paths:
       tags: [memos]
       operationId: listMemos
       summary: メモを全件取得する（ページングなし）
+      description: 作成から7日を過ぎたメモは返さない（削除バッチが消す前でも）
       responses:
         '200':
           description: メモ一覧（作成日時の新しい順）
@@ -554,6 +555,7 @@ paths:
       tags: [routines]
       operationId: updateRoutine
       summary: ルーティンを更新する
+      description: 全体を置き換える。省略した項目（場所・時刻）は未設定になる。スキップの状態は変わらない
       requestBody:
         required: true
         content:
@@ -1666,7 +1668,7 @@ components:
           description: 改行区切りの本文。1行が1品目
         checkedLines:
           type: array
-          description: チェック済みの行番号（0始まり）
+          description: チェック済みの行番号。本文を `\n` で分けた行の番号（0始まり。空行も数える）
           items:
             type: integer
             minimum: 0
@@ -1691,6 +1693,9 @@ components:
       type: object
       additionalProperties: false
       minProperties: 1
+      description: |
+        `checkedLines` は、更新後の本文の行数より小さい番号だけを指定できる。
+        本文だけを更新したとき、行数を超えるチェックは外れる
       properties:
         memoText:
           type: string

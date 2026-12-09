@@ -548,6 +548,8 @@ async function advance(
           id: stop.id,
           category: stop.category,
           candidates: found.candidates.filter((c) => c.stopId === stop.id).length,
+          // 候補から落ちた理由の内訳（件数だけ。店名・検索語は出さない）
+          ...found.stats[stop.id],
           // AI が番号の代わりに店名などを書いても、ログには出さない
           chosen: logged(decisions.stopovers.find((s) => s.stopId === stop.id)?.candidate),
         })),
@@ -595,7 +597,7 @@ async function advance(
       // ほかの立寄りと同じ店になったら、別の候補があれば、そちらを先にする
       options.sort((a, b) => Number(used.has(a.placeId)) - Number(used.has(b.placeId)));
       used.add(options[0]!.placeId);
-      Object.assign(stop, { anchor, when, options });
+      Object.assign(stop, { anchor, when, options, hoursUnknown: picked.hoursUnknown });
     }
     slots = decisions.slots;
     candidateCount = found.candidates.length;
@@ -653,6 +655,11 @@ async function advance(
   for (const stop of stops) {
     if (composed.droppedStopIds.includes(stop.id))
       Object.assign(stop, { options: undefined, selected: false });
+    else if (stop.options?.[0] && stop.hoursUnknown) {
+      warnings.push(
+        `「${stop.options[0].name}」の営業時間を確認できませんでした。お出かけ前にご確認ください`,
+      );
+    }
   }
   // 立寄りがすべて外れて、何も残らなかったとき（生成回数は数えない）
   if (composed.items.length === 0) {

@@ -5,6 +5,7 @@
  */
 import type { LatLng } from '../adapters/google-maps.js';
 import type { Repositories } from '../db/repositories/index.js';
+import { MEMO_RETENTION_MS } from '../db/repositories/memo-repository.js';
 import type { PointProgramCode } from '../db/repositories/point-program-repository.js';
 import type { User } from '../db/repositories/user-repository.js';
 import type { PlanEvent } from './draft.js';
@@ -90,7 +91,10 @@ export async function loadContext(
     : Promise.resolve([]);
   const [routines, memos, programs, calendarEntries] = await Promise.all([
     repos.routines.listByUser(userId),
-    user.memoUsageConsent ? repos.memos.listByUser(userId) : [],
+    // 残す期間を過ぎたメモは、削除バッチが消す前でも使わない
+    user.memoUsageConsent
+      ? repos.memos.listByUser(userId, new Date(now.getTime() - MEMO_RETENTION_MS))
+      : [],
     repos.pointPrograms.listByUser(userId),
     entries,
   ]);

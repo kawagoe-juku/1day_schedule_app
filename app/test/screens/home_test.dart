@@ -51,6 +51,11 @@ void main() {
     expect(find.text('用事を入力してください'), findsOneWidget);
     expect(env.planRequests, isEmpty);
 
+    // 入力を始めたら、エラーは消える
+    await enter(tester, 'home-input', '明');
+    await tester.pump();
+    expect(find.text('用事を入力してください'), findsNothing);
+
     await enter(tester, 'home-input', 'あ' * 501);
     final field = tester.widget<TextField>(find.byKey(const Key('home-input')));
     expect(field.controller!.text.length, 500);

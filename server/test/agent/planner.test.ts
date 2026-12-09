@@ -356,11 +356,12 @@ describe('整合性チェック', () => {
       outcome.composed?.items.filter((i) => i.itemType === 'stopover').map((i) => i.sourceId),
     ).toEqual(expect.arrayContaining(['s2', 's3']));
     // 調査用の記録には、件数と選ばれた番号だけを出す（番号の形でない値は出さない）
+    const found = { returned: 2, far: 0, noHours: 0, closed: 0, chain: false };
     expect(logs).toEqual([
       {
         stops: [
-          { id: 's2', category: 'supermarket', candidates: 2, chosen: 'c99' },
-          { id: 's3', category: 'drugstore', candidates: 2, chosen: 'invalid' },
+          { id: 's2', category: 'supermarket', candidates: 2, chosen: 'c99', ...found },
+          { id: 's3', category: 'drugstore', candidates: 2, chosen: 'invalid', ...found },
         ],
       },
     ]);
@@ -382,6 +383,54 @@ describe('整合性チェック', () => {
     expect(outcome.draft.slots?.find((s) => s.slot === 'return_stops')?.decision).toBe(
       '立寄りはありません',
     );
+  });
+
+  it('営業時間が分からない店しか無い立寄りは、その店を使い、確認を促す注意を出す。内訳を記録に出す', async () => {
+    const unknown = (near: { lat: number; lng: number }) => ({
+      placeId: `unknown-${near.lat}`,
+      name: near.lat === HOME.lat ? 'サンプル薬局 自宅前店' : 'サンプル薬局 駅前店',
+      location: { lat: near.lat + 0.001, lng: near.lng },
+    });
+    const { deps } = setup(
+      { interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }) },
+      {
+        stores: (search) =>
+          search.query.includes('ドラッグストア') ? [unknown(search.near ?? HOME)] : undefined,
+      },
+    );
+    const logs: Record<string, unknown>[] = [];
+    const outcome = await startPlan({ ...deps, log: (data) => logs.push(data) }, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    const drugstore = outcome.draft.stops.find((s) => s.category === 'drugstore');
+    expect(drugstore).toMatchObject({ hoursUnknown: true });
+    const name = drugstore!.options![0]!.name;
+    expect(
+      outcome.composed?.items.filter((i) => i.itemType === 'stopover').map((i) => i.sourceId),
+    ).toContain(drugstore!.id);
+    // 営業を確かめられたスーパーには、注意を出さない
+    expect(outcome.warnings).toEqual([
+      `「${name}」の営業時間を確認できませんでした。お出かけ前にご確認ください`,
+    ]);
+    expect(logs).toEqual([
+      {
+        stops: [
+          expect.objectContaining({ category: 'supermarket', candidates: 2, noHours: 0 }),
+          {
+            id: drugstore!.id,
+            category: 'drugstore',
+            candidates: 2,
+            chosen: expect.anything(),
+            returned: 2,
+            far: 0,
+            noHours: 2,
+            closed: 0,
+            chain: false,
+          },
+        ],
+      },
+    ]);
+    // 店名・検索語は、記録に出さない
+    expect(JSON.stringify(logs)).not.toContain('薬局');
   });
 
   it('AI が選んだ置き方が、その店の営業時間に合わなければ、合う置き方にする', async () => {

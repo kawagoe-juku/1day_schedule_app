@@ -4,7 +4,7 @@ import type { CognitoUserClient } from '../adapters/cognito.js';
 import type { GoogleMapsClient, LatLng } from '../adapters/google-maps.js';
 import type { User, UserUpdate } from '../db/repositories/user-repository.js';
 import { externalServiceError, unauthorized, validationError } from '../errors.js';
-import { parseInput } from '../validation.js';
+import { parseInput, text } from '../validation.js';
 import { toJstIso } from './session.js';
 
 /** プロファイルの保存先。実体は userRepository（テストではメモリ上の代用品に差し替える） */
@@ -26,17 +26,6 @@ export interface ProfileRouteOptions {
 }
 
 export const MAX_FREQUENT_STATIONS = 20;
-
-const isControlCharacter = (char: string) => {
-  const code = char.charCodeAt(0);
-  return code <= 0x1f || code === 0x7f;
-};
-
-/** 制御文字（NUL など。PostgreSQL が受け付けず、保存時に失敗する）を含まない文字列 */
-const text = () =>
-  z.string().refine((value) => ![...value].some(isControlCharacter), {
-    message: '使用できない文字が含まれています',
-  });
 
 const FrequentStation = z.strictObject({
   stationCode: text().trim().min(1).max(50).optional(),

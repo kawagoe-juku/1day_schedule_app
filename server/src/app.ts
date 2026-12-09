@@ -23,8 +23,10 @@ import { RateLimitedError } from './rate-limit.js';
 
 export { toLoggableError };
 import { healthRoutes } from './routes/health.js';
+import { memoRoutes, type RecordRouteOptions } from './routes/memos.js';
 import { planRoutes, type PlanRouteOptions } from './routes/plans.js';
 import { profileRoutes, type ProfileStore } from './routes/profile.js';
+import { routineRoutes } from './routes/routines.js';
 import { sessionRoutes } from './routes/session.js';
 
 /** クライアント指定の x-request-id は、ログ・応答ヘッダーに安全な形式のみ受け付ける */
@@ -83,6 +85,8 @@ export interface BuildAppOptions {
   cognito?: CognitoUserClient;
   /** 計画の API（/agent/plans）が使うもの。DB・AI・Google Maps が未設定なら、計画の API は 500 を返す */
   plans?: PlanRouteOptions;
+  /** メモ・ルーティンの API が使うもの。DB が未設定なら、500 を返す */
+  records?: RecordRouteOptions;
   logger?: FastifyServerOptions['logger'];
 }
 
@@ -94,6 +98,7 @@ export async function buildApp({
   external = {},
   cognito,
   plans = {},
+  records = {},
   logger,
 }: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
@@ -199,6 +204,8 @@ export async function buildApp({
   await app.register(profileRoutes, { users, cognito, googleMaps: external.googleMaps });
   await app.register(geoRoutes, { googleMaps: external.googleMaps, navitime: external.navitime });
   await app.register(planRoutes, plans);
+  await app.register(memoRoutes, records);
+  await app.register(routineRoutes, records);
 
   return app;
 }
