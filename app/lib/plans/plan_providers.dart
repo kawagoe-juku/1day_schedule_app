@@ -30,6 +30,17 @@ final planProvider = FutureProvider.autoDispose.family<Plan, int>(
   (ref, id) => ref.watch(apiProvider).plans.getPlan(planId: id),
 );
 
+/// 地図に使う、ブラウザ用の Google Maps のキー。未設定・取得できないときは null（簡易地図にする）。
+final googleMapsKeyProvider = FutureProvider<String?>((ref) async {
+  try {
+    final config = await ref.watch(apiProvider).account.getAppConfig();
+    final key = config.googleMapsBrowserKey ?? '';
+    return key.isEmpty ? null : key;
+  } on Object {
+    return null;
+  }
+});
+
 /// 計画 ID ごとの買う品目。サーバは保存しないので、画面が持っておき、修正のときに送り返す
 /// （再読み込みで消える）。
 final purchaseItemsProvider = Provider<Map<int, List<PlanPurchaseItemsItem>>>(

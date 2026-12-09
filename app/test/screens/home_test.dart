@@ -34,6 +34,12 @@ Future<void> _generate(WidgetTester tester, [String text = _text]) async {
   await _tap(tester, 'home-generate');
 }
 
+/// 送信（生成・回答）だけを取り出す（結果画面の取得は除く）。
+List<RequestOptions> posts(TestEnvironment env) => [
+  for (final request in env.planRequests)
+    if (request.method == 'POST') request,
+];
+
 Map<String, Object?> _clarifying(Map<String, Object?> clarification) =>
     planJson(status: 'clarifying', clarification: clarification);
 
@@ -333,7 +339,7 @@ void main() {
     reply = null;
     await tester.tap(find.text(LoadErrorView.retryLabel));
     await tester.pumpAndSettle();
-    expect(env.planRequests, hasLength(2));
+    expect(posts(env), hasLength(2));
     expect(currentLocation(tester), '/plans/12');
   });
 
@@ -365,8 +371,8 @@ void main() {
     failing = false;
     await tester.tap(find.text(LoadErrorView.retryLabel));
     await tester.pumpAndSettle();
-    expect(env.planRequests, hasLength(3));
-    expect(bodyOf(env.planRequests[2]), bodyOf(env.planRequests[1]));
+    expect(posts(env), hasLength(3));
+    expect(bodyOf(posts(env)[2]), bodyOf(posts(env)[1]));
     expect(currentLocation(tester), '/plans/12');
   });
 
