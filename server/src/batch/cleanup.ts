@@ -39,7 +39,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const result = await runCleanup(connection.db, new Date());
     log({ level: 'info', msg: 'cleanup finished', ...result });
   } catch (error) {
-    log({ level: 'error', msg: 'cleanup failed', ...toLoggableError(error) });
+    const loggable = toLoggableError(error);
+    // pino を通さないので、Error は自分で展開する（JSON.stringify では {} になる）
+    const detail =
+      loggable.err instanceof Error
+        ? {
+            err: {
+              type: loggable.err.name,
+              message: loggable.err.message,
+              stack: loggable.err.stack,
+            },
+          }
+        : loggable;
+    log({ level: 'error', msg: 'cleanup failed', ...detail });
     process.exitCode = 1;
   } finally {
     await connection?.close();

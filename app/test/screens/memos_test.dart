@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -210,6 +212,45 @@ void main() {
     expect(_checked(tester, 'memo-check-1-0'), isTrue);
   });
 
+  testWidgets('チェックの保存中は、そのメモを編集できず、続けて押しても1回だけ送る', (tester) async {
+    final env = await _pump(tester, memos: [_memo(1, '卵\nパン')]);
+
+    final reply = Completer<ResponseBody>();
+    env.recordFailure = (_) => reply.future;
+    final check = find.byKey(const Key('memo-check-1-0'));
+    await tester.tap(check);
+    await tester.tap(check);
+    await tester.pump(const Duration(seconds: 1));
+    expect(env.requestsTo('$_path/1', method: 'PUT'), hasLength(1));
+    OutlinedButton edit() =>
+        tester.widget<OutlinedButton>(find.byKey(const Key('memo-edit-1')));
+    expect(edit().onPressed, isNull);
+
+    reply.complete(errorResponse(500, 'INTERNAL_ERROR', 'テスト用の失敗'));
+    await tester.pumpAndSettle();
+    expect(edit().onPressed, isNotNull);
+  });
+
+  testWidgets('保存中は、ボタンを押しても二重に送らない', (tester) async {
+    final env = await _pump(tester);
+    await _tap(tester, 'memo-new');
+    await enter(tester, 'memo-body', '卵');
+
+    final reply = Completer<ResponseBody>();
+    env.recordFailure = (_) => reply.future;
+    final save = find.byKey(const Key('memo-save'));
+    await tester.tap(save);
+    await tester.pump();
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    await tester.tap(save, warnIfMissed: false);
+    await tester.pump(const Duration(seconds: 1));
+    expect(env.requestsTo(_path, method: 'POST'), hasLength(1));
+
+    reply.complete(errorResponse(500, 'INTERNAL_ERROR', 'テスト用の失敗'));
+    await tester.pumpAndSettle();
+    expect(find.text('テスト用の失敗'), findsOneWidget);
+  });
+
   testWidgets('削除は確認してから。「いいえ」なら何もしない（IT-129）', (tester) async {
     final env = await _pump(tester, memos: [_memo(1, '卵'), _memo(2, '電池')]);
 
@@ -237,10 +278,16 @@ void main() {
     );
 
     expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
+    // 一覧が出るまでは、作成できない
+    FilledButton create() =>
+        tester.widget<FilledButton>(find.byKey(const Key('memo-new')));
+    expect(create().onPressed, isNull);
+
     await tester.tap(find.text(LoadErrorView.retryLabel));
     await tester.pumpAndSettle();
     expect(find.text('卵'), findsOneWidget);
     expect(env.requestsTo(_path), hasLength(2));
+    expect(create().onPressed, isNotNull);
   });
 
   testWidgets('保存で通信できなければ、フォームの下にエラーと再試行を出す。入力は残る', (tester) async {

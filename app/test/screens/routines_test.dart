@@ -254,6 +254,23 @@ void main() {
     expect(find.text('今日はスキップ'), findsNothing);
   });
 
+  testWidgets('スキップを続けて2回押しても、1回だけ送る', (tester) async {
+    final env = await _pump(tester, routines: [_routine(1, '通院')]);
+
+    final reply = Completer<ResponseBody>();
+    env.recordFailure = (_) => reply.future;
+    final skip = find.byKey(const Key('routine-skip-1'));
+    await tester.tap(skip);
+    await tester.tap(skip);
+    await tester.pump(const Duration(seconds: 1));
+    expect(env.requestsTo('$_path/1/skip', method: 'PUT'), hasLength(1));
+    expect(tester.widget<OutlinedButton>(skip).onPressed, isNull);
+
+    reply.complete(errorResponse(500, 'INTERNAL_ERROR', 'テスト用の失敗'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<OutlinedButton>(skip).onPressed, isNotNull);
+  });
+
   testWidgets('取得に失敗したら、エラーと再試行を出す（IT-121）', (tester) async {
     final env = await _pump(
       tester,
@@ -263,11 +280,16 @@ void main() {
 
     expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
     expect(find.text('通院'), findsNothing);
+    // 一覧が出るまでは、登録できない
+    FilledButton create() =>
+        tester.widget<FilledButton>(find.byKey(const Key('routine-new')));
+    expect(create().onPressed, isNull);
 
     await tester.tap(find.text(LoadErrorView.retryLabel));
     await tester.pumpAndSettle();
     expect(find.text('通院'), findsOneWidget);
     expect(env.requestsTo(_path), hasLength(2));
+    expect(create().onPressed, isNotNull);
   });
 
   testWidgets('保存の 400 は、サーバの文を入力欄の下に出す', (tester) async {

@@ -45,7 +45,9 @@ class _MemosScreenState extends ConsumerState<MemosScreen> {
     String? done,
     String? failed,
   }) async {
-    setState(() => _busy.add(memo.id));
+    // 同じフレームの2回目も止める（二重送信を防ぐ）
+    if (!_busy.add(memo.id)) return;
+    setState(() {});
     try {
       await action(ref.read(memosProvider.notifier));
       if (mounted && done != null) _snack(done);
@@ -104,10 +106,13 @@ class _MemosScreenState extends ConsumerState<MemosScreen> {
                 const SizedBox(height: 16),
                 FilledButton(
                   key: const Key('memo-new'),
-                  onPressed: () => setState(() {
-                    _editing = null;
-                    _formOpen = true;
-                  }),
+                  // 一覧が出るまでは押せない（取得前に足すと、一覧が作った1件だけになる）
+                  onPressed: memos.hasValue
+                      ? () => setState(() {
+                          _editing = null;
+                          _formOpen = true;
+                        })
+                      : null,
                   child: const Text('新規作成'),
                 ),
               ],
@@ -167,10 +172,13 @@ class _MemosScreenState extends ConsumerState<MemosScreen> {
                 OutlinedButton(
                   key: Key('memo-edit-${memo.id}'),
                   style: small,
-                  onPressed: () => setState(() {
-                    _editing = memo;
-                    _formOpen = true;
-                  }),
+                  // チェックの保存中に開くと、古いチェックを引き継いで保存してしまう
+                  onPressed: busy
+                      ? null
+                      : () => setState(() {
+                          _editing = memo;
+                          _formOpen = true;
+                        }),
                   child: const Text('編集'),
                 ),
                 const SizedBox(width: 8),

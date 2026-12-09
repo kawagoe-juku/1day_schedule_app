@@ -293,6 +293,27 @@ describe('AppStack', () => {
         ),
       );
       expect(bedrock).toHaveLength(1);
+
+      // Scheduler のロールが動かせるのは、バッチのタスク定義だけ
+      const logicalId = (name: string) =>
+        Object.entries(enabled.findResources('AWS::ECS::TaskDefinition')).find(
+          ([, td]) => (td as { Properties: { Family: string } }).Properties.Family === name,
+        )![0];
+      const statements = policies(enabled).flatMap((p) => p.Properties.PolicyDocument.Statement);
+      const having = (action: string) =>
+        statements.filter((s) => [s.Action].flat().includes(action));
+      const runTask = having('ecs:RunTask');
+      expect(runTask).toHaveLength(1);
+      expect(JSON.stringify(runTask[0]!.Resource)).toContain(logicalId('schedule-app-dev-batch'));
+      expect(JSON.stringify(runTask[0]!.Resource)).not.toContain(
+        logicalId('schedule-app-dev-server'),
+      );
+      // 渡せるロールは、バッチのタスクロール・実行ロールの2つだけ
+      const passRole = having('iam:PassRole');
+      expect(passRole).toHaveLength(1);
+      const passed = [passRole[0]!.Resource].flat().map((r) => JSON.stringify(r));
+      expect(passed).toHaveLength(2);
+      for (const role of passed) expect(role).toContain('BatchTaskDef');
     });
   });
 

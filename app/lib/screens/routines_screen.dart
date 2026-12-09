@@ -42,7 +42,9 @@ class _RoutinesScreenState extends ConsumerState<RoutinesScreen> {
     Future<void> Function(RoutinesController controller) action,
     String done,
   ) async {
-    setState(() => _busy.add(routine.id));
+    // 同じフレームの2回目も止める（二重送信を防ぐ）
+    if (!_busy.add(routine.id)) return;
+    setState(() {});
     try {
       await action(ref.read(routinesProvider.notifier));
       if (mounted) _snack(done);
@@ -101,10 +103,13 @@ class _RoutinesScreenState extends ConsumerState<RoutinesScreen> {
                 const SizedBox(height: 16),
                 FilledButton(
                   key: const Key('routine-new'),
-                  onPressed: () => setState(() {
-                    _editing = null;
-                    _formOpen = true;
-                  }),
+                  // 一覧が出るまでは押せない（取得前に足すと、一覧が登録した1件だけになる）
+                  onPressed: routines.hasValue
+                      ? () => setState(() {
+                          _editing = null;
+                          _formOpen = true;
+                        })
+                      : null,
                   child: const Text('新規登録'),
                 ),
               ],
