@@ -174,7 +174,7 @@ class _CalendarIntegrationSectionState
           ),
         ),
         const Text(
-          '予定を計画に使うには、プライバシー設定の「カレンダー予定の利用に同意」をオンにして保存してください。',
+          '連携すると、プライバシー設定の「カレンダー予定の利用に同意」がオンになります。オフにすると、予定は計画に使われません。',
           style: TextStyle(color: AppColors.textMuted, fontSize: 13),
         ),
       ],
