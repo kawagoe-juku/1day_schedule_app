@@ -370,6 +370,37 @@ describe('GET /api/integrations/{provider}/callback', () => {
     expect(await t.cipher.decrypt(row.tokenCiphertext, tokenAad(U1, 'outlook'))).toBeUndefined();
   });
 
+  it('連携と同時に「カレンダー予定の利用」の同意がオンになる。拒否・失敗では変わらない', async () => {
+    const t = await setup();
+    const consent = async (userId = U1) =>
+      (await t.repos.users.findById(userId))!.calendarUsageConsent;
+    await t.repos.users.ensure(U2);
+    expect(await consent()).toBe(false);
+
+    const denied = await t.start();
+    await t.callback({ error: 'access_denied', state: denied.state }, denied.cookie);
+    t.provider.state.exchangeError = new TokenRejectedError();
+    await t.connect();
+    t.provider.state.exchangeError = undefined;
+    t.cipherState.encryptError = new ExternalApiError('kms', 'generateDataKey', 'timeout');
+    await t.connect();
+    t.cipherState.encryptError = undefined;
+    expect(await consent()).toBe(false);
+
+    expect(locationOf(await t.connect())).toBe(`${BASE}/settings?integration=connected`);
+    expect(await consent()).toBe(true);
+    // ほかの利用者の同意は変えない
+    expect(await consent(U2)).toBe(false);
+
+    // オフに戻した人が連携し直したときも、オンにする。解除ではオフに戻さない
+    await t.repos.users.update(U1, { calendarUsageConsent: false });
+    await t.connect('outlook');
+    expect(await consent()).toBe(true);
+    await t.call('DELETE', '/api/integrations/google');
+    await t.call('DELETE', '/api/integrations/outlook');
+    expect(await consent()).toBe(true);
+  });
+
   it('同意を拒否したら denied。連携先は呼ばず、何も作らない', async () => {
     const t = await setup();
     const { state, cookie } = await t.start();
@@ -744,6 +775,8 @@ describe('GET /api/calendar/events', () => {
   it('同意が OFF なら空', async () => {
     const t = await setup();
     await seed(t);
+    // 連携でオンになった同意を、設定でオフに戻した
+    await t.repos.users.update(U1, { calendarUsageConsent: false });
     expect((await t.call('GET', '/api/calendar/events')).json()).toEqual({ items: [] });
   });
 
@@ -821,6 +854,8 @@ describe('計画生成・退会とのつながり', () => {
   it('同意が OFF なら、連携していても連携先を呼ばず、予定を使わない', async () => {
     const t = await setup();
     await t.connect();
+    // 連携でオンになった同意を、設定でオフに戻した
+    await t.repos.users.update(U1, { calendarUsageConsent: false });
     t.provider.state.events = [EVENT];
     t.provider.state.listError = new Error('呼ばれないはず');
     const plan = await options();

@@ -206,6 +206,9 @@ export async function integrationRoutes(
             scope: client.scope,
           });
           await inTx.calendarEvents.deleteByIntegration(row.id);
+          // 連携したら、予定を計画に使う（「カレンダー予定の利用」の同意をオンにする。再連携でも同じ。
+          // 解除してもオフには戻さない。使いたくなければ、設定でオフにできる）
+          await inTx.users.update(state.u, { calendarUsageConsent: true });
         });
       } catch (error) {
         // 外部 API の失敗の文は「どの呼び出しが・どの種類で」だけ（http.ts）。ほかは種類の名前だけを残す
