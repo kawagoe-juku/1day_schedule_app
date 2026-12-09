@@ -87,6 +87,8 @@ export interface DraftStop {
   options?: Store[];
   anchor?: string;
   when?: 'before' | 'after';
+  /** 選んだ店の営業時間を確かめられなかった（計画に入れたら、注意で確認を促す） */
+  hoursUnknown?: boolean;
 }
 
 export interface Pending {

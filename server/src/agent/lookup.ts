@@ -68,6 +68,22 @@ export interface StoreCandidate {
   when: ('before' | 'after')[];
   distanceMeters: number;
   store: Store;
+  /** 営業時間が分からない店（営業を確かめられた店が1件も無い立寄りでだけ、候補にする） */
+  hoursUnknown?: true;
+}
+
+/** 立寄りごとの、検索結果の内訳（調査用のログに出す。件数だけで、店名・検索語は入れない） */
+export interface StoreSearchStats {
+  /** Google が返した件数（置ける場所ごとの合計） */
+  returned: number;
+  /** 1km より遠い */
+  far: number;
+  /** 営業時間が分からない */
+  noHours: number;
+  /** その時刻に営業していない */
+  closed: number;
+  /** チェーン名を付けて探したか */
+  chain: boolean;
 }
 
 export interface StoreSearchOptions {
@@ -79,7 +95,8 @@ export interface StoreSearchOptions {
 
 /**
  * 立寄りごとに、置ける場所の近く（1km 以内）の店を探す。場所ごとに近い順で3件まで。
- * 営業時間が分からない店・その時刻に営業していない店は候補にしない。
+ * その時刻に営業していない店は候補にしない。営業時間が分からない店は、営業を確かめられた店が
+ * 1件も無い立寄りでだけ候補にする（hoursUnknown。計画に入れたら、注意で確認を促す）。
  * 検索に失敗した立寄りは failedStopIds に入れる（計画は、立寄りなしで続ける）
  */
 export async function findStores(
@@ -87,14 +104,22 @@ export async function findStores(
   stops: readonly { id: string; category: StoreCategory; chain?: string | null }[],
   anchors: readonly StoreAnchor[],
   options: StoreSearchOptions,
-): Promise<{ candidates: StoreCandidate[]; failedStopIds: string[] }> {
+): Promise<{
+  candidates: StoreCandidate[];
+  failedStopIds: string[];
+  /** 立寄りの ID ごと */
+  stats: Record<string, StoreSearchStats>;
+}> {
   const failedStopIds: string[] = [];
+  const stats: Record<string, StoreSearchStats> = {};
   const perStop = await Promise.all(
     stops.map(async (stop) => {
       // 種類の分からない買い物（other）は、チェーン名があるときだけ探す
       const label = stop.category === 'other' ? undefined : STORE_LABEL[stop.category];
       const query = [stop.chain, label].filter(Boolean).join(' ');
       if (!query) return [];
+      const stat = { returned: 0, far: 0, noHours: 0, closed: 0, chain: !!stop.chain };
+      stats[stop.id] = stat;
       const results = await Promise.allSettled(
         anchors.map((anchor) =>
           maps.searchPlaces({
@@ -109,17 +134,26 @@ export async function findStores(
         failedStopIds.push(stop.id);
       }
 
-      const found = results.flatMap((result, index) => {
+      const all = results.flatMap((result, index) => {
         const anchor = anchors[index]!;
         if (result.status === 'rejected') return [];
+        stat.returned += result.value.length;
         return result.value.flatMap((place) => {
           if (!place.location || !place.name) return [];
           const distance = distanceMeters(anchor.location, place.location);
+          if (distance > STORE_RADIUS_METERS) {
+            stat.far += 1;
+            return [];
+          }
+          const hoursUnknown = place.openingPeriods === undefined;
+          // 営業時間が分からない店は、時刻のある置き方をすべて選べることにしておく
           const when = (['before', 'after'] as const).filter((w) => {
             const at = anchor[w];
-            return at !== undefined && isOpenAt(place, at) === true;
+            return at !== undefined && (hoursUnknown || isOpenAt(place, at) === true);
           });
-          if (distance > STORE_RADIUS_METERS || when.length === 0) return [];
+          if (hoursUnknown) stat.noHours += 1;
+          else if (when.length === 0) stat.closed += 1;
+          if (when.length === 0) return [];
           const store: Store = {
             placeId: place.placeId,
             name: place.name,
@@ -128,9 +162,20 @@ export async function findStores(
             openingPeriods: place.openingPeriods,
             pointProgramCode: pointProgramOf(place.name, options.programs),
           };
-          return [{ anchor: anchor.id, when, distanceMeters: Math.round(distance), store }];
+          return [
+            {
+              anchor: anchor.id,
+              when,
+              distanceMeters: Math.round(distance),
+              store,
+              ...(hoursUnknown && { hoursUnknown }),
+            },
+          ];
         });
       });
+      // 営業を確かめられた店があれば、それだけを使う
+      const open = all.filter((c) => !c.hoursUnknown);
+      const found = open.length > 0 ? open : all;
       const targets = found.filter((c) => c.store.pointProgramCode);
       const pool = options.pointsFirst && targets.length > 0 ? targets : found;
       return anchors
@@ -143,7 +188,7 @@ export async function findStores(
         .map((c, index) => ({ stopId: stop.id, candidate: `c${index + 1}`, ...c }));
     }),
   );
-  return { candidates: perStop.flat(), failedStopIds };
+  return { candidates: perStop.flat(), failedStopIds, stats };
 }
 
 // ---- 移動

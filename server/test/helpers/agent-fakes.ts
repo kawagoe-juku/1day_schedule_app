@@ -105,7 +105,7 @@ export const allDay = [{ open: at('00:00'), close: at('00:00', '2026-11-28') }];
 export function fakeMaps(
   options: {
     places?: Record<string, Place[]>;
-    stores?: (search: PlaceSearch) => Place[] | Error;
+    stores?: (search: PlaceSearch) => Place[] | Error | undefined;
   } = {},
 ) {
   const searches: PlaceSearch[] = [];

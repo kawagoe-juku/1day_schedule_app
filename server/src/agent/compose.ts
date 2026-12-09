@@ -426,6 +426,8 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
     // 営業時間（確定した時刻で、滞在の間ずっと）：次の候補に替える。無ければ外す
     seg.points.forEach((point, i) => {
       if (!point.stop || !point.store) return;
+      // 営業時間が分からない店（ほかに候補が無いときだけ入る）は確かめられない。注意は planner が出す
+      if (!point.store.openingPeriods) return;
       const from = seg.arriveBy ? add(r.dep[i]!, -point.dwell) : r.arr[i - 1]!;
       const open = (store: Store) => isOpenDuring(store, from, add(from, point.dwell)) === true;
       if (open(point.store)) return;
