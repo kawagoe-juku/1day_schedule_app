@@ -50,6 +50,7 @@ TypeScript の CDK アプリ。ルートの npm workspaces に含まれる。ア
 | バックアップ | 7日 | 7日 | 7日 |
 | 削除保護（DB・Cognito・ALB。削除時もログ・S3 を残す） | なし | あり | あり |
 | ログ保持 | 30日 | 90日 | 90日 |
+| 削除バッチの定期実行（`app.cleanupSchedule`） | 無効 | 無効 | 無効 |
 
 ## 自動デプロイ（`lib/pipeline-stack.ts`）
 
@@ -128,4 +129,8 @@ curl -H "Authorization: Bearer $TOKEN" https://dev.super-ai-schedule-app.com/api
 - **証明書の受け渡し**：CloudFront 用証明書（us-east-1）は、CertCloudFront の出力値を東京の Web スタックが参照する。証明書を作り直すと ARN が変わるので、続けて Web もデプロイする。この参照は CloudFormation が依存を守らないため、削除は Web → CertCloudFront の順に行う。
 - **dev の作り直し**：シークレットは削除後も最大30日は同じ名前で作れない。すぐ作り直すときは `aws secretsmanager delete-secret --secret-id <名前> --force-delete-without-recovery` で完全に削除する。
 - **RDS の CA 証明書**：`server/Dockerfile` はビルド時に AWS の CA バンドルを取得し、checksum で検証する。AWS がバンドルを更新するとビルドが失敗するので、新しい checksum（`sha256sum`）に差し替える。
+- **削除バッチの定期実行**：作成から7日を過ぎたメモと、前日以前のカレンダー予定を消すバッチ（`server/src/batch/cleanup.ts`）。`lib/config.ts` の `app.cleanupSchedule` を `true` にした環境にだけ、EventBridge Scheduler（毎日 03:00 日本時間）とバッチ用の ECS タスク定義（サーバと同じイメージ・DB のシークレットだけ）ができる。いまは3環境とも無効で、AWS のリソースは増えない。
+  - 有効にすると増える費用（概算）：Scheduler は無料枠内（月30回）。Fargate は 0.25 vCPU・0.5 GB を1日1分弱で、月に数円未満。dev は、止まっていた Aurora が毎日1回起きるぶん（月に数十円程度）。stg・prod は DB が常時起動なので増えない。
+  - 結果は、サーバと同じロググループ（`/schedule-app/<stage>/server`）の `batch` で始まるストリームに、件数の1行（`cleanup finished`）で出る。失敗の通知は無い（ログだけ）。
+  - 有効にした最初の日は、翌朝のログで、タスクが起動して件数の行が出たことを確かめる。
 - **dev の DB の自動停止**：dev の Aurora は使われないと停止する。停止中の最初の `/api/health/ready` は 503 になり、起動後（数十秒）に 200 に戻る。

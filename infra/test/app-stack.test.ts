@@ -5,16 +5,15 @@ import { describe, expect, it } from 'vitest';
 import { AppStack } from '../lib/app-stack.js';
 import { AuthStack } from '../lib/auth-stack.js';
 import { CertificateStack } from '../lib/certificate-stack.js';
-import { STAGES } from '../lib/config.js';
+import { STAGES, type StageConfig } from '../lib/config.js';
 import { DataStack } from '../lib/data-stack.js';
 import { NetworkStack } from '../lib/network-stack.js';
 
 const env = { account: '123456789012', region: 'ap-northeast-1' };
 const hostedZoneId = 'Z0000000000000000000';
 
-const synth = (stage: keyof typeof STAGES) => {
+const synth = (stage: keyof typeof STAGES, config: StageConfig = STAGES[stage]) => {
   const app = new App();
-  const config = STAGES[stage];
   const network = new NetworkStack(app, `T-${stage}-Network`, {
     config,
     eipAllocationIds: ['eipalloc-1', 'eipalloc-2'],
@@ -227,6 +226,73 @@ describe('AppStack', () => {
       TargetType: 'ip',
       HealthCheckPath: '/api/health',
       Matcher: { HttpCode: '200' },
+    });
+  });
+
+  describe('削除バッチの定期実行', () => {
+    const taskDefs = (t: Template) =>
+      Object.values(t.findResources('AWS::ECS::TaskDefinition')) as {
+        Properties: {
+          Family: string;
+          ContainerDefinitions: {
+            Command?: string[];
+            PortMappings?: unknown[];
+            Environment: { Name: string }[];
+            Secrets: { Name: string }[];
+          }[];
+        };
+      }[];
+    const family = (t: Template, name: string) =>
+      taskDefs(t).find((td) => td.Properties.Family === name);
+
+    it('既定（3環境とも無効）では、スケジュールもバッチのタスク定義も作らない', () => {
+      for (const t of [dev, synth('stg'), prod]) {
+        t.resourceCountIs('AWS::Scheduler::Schedule', 0);
+        t.resourceCountIs('AWS::ECS::TaskDefinition', 1);
+      }
+    });
+
+    it('有効にすると、毎日 03:00（日本時間）に、DB だけを使うバッチのタスクを動かす', () => {
+      const config = { ...STAGES.dev, app: { ...STAGES.dev.app, cleanupSchedule: true } };
+      const enabled = synth('dev', config);
+      enabled.hasResourceProperties('AWS::Scheduler::Schedule', {
+        Name: 'schedule-app-dev-cleanup',
+        ScheduleExpression: 'cron(0 3 * * ? *)',
+        ScheduleExpressionTimezone: 'Asia/Tokyo',
+        State: 'ENABLED',
+        Target: Match.objectLike({
+          EcsParameters: Match.objectLike({
+            LaunchType: 'FARGATE',
+            NetworkConfiguration: {
+              AwsvpcConfiguration: Match.objectLike({ AssignPublicIp: 'DISABLED' }),
+            },
+          }),
+        }),
+      });
+      enabled.resourceCountIs('AWS::Scheduler::Schedule', 1);
+      enabled.resourceCountIs('AWS::ECS::TaskDefinition', 2);
+
+      const batch = family(enabled, 'schedule-app-dev-batch')!.Properties.ContainerDefinitions[0]!;
+      expect(batch.Command).toEqual(['node', 'server/dist/batch/cleanup.js']);
+      expect(batch.PortMappings).toBeUndefined();
+      expect(batch.Secrets.map((s) => s.Name).sort()).toEqual([
+        'DB_HOST',
+        'DB_PASSWORD',
+        'DB_USER',
+      ]);
+      expect(batch.Environment.map((e) => e.Name)).not.toContain('DB_MIGRATE_ON_START');
+
+      // サーバのタスク定義は、無効のときと同じ
+      expect(family(enabled, 'schedule-app-dev-server')).toEqual(
+        family(dev, 'schedule-app-dev-server'),
+      );
+      // バッチのタスクには、Bedrock の権限を付けない（付くのはサーバのタスクロールだけ）
+      const bedrock = policies(enabled).filter((p) =>
+        p.Properties.PolicyDocument.Statement.some((s) =>
+          [s.Action].flat().join().includes('bedrock'),
+        ),
+      );
+      expect(bedrock).toHaveLength(1);
     });
   });
 

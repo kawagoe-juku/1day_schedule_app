@@ -1,4 +1,4 @@
-import { CfnOutput, Duration, Stack, type StackProps } from 'aws-cdk-lib';
+import { CfnOutput, Duration, Stack, TimeZone, type StackProps } from 'aws-cdk-lib';
 import type { ICertificate } from 'aws-cdk-lib/aws-certificatemanager';
 import type { IUserPool, IUserPoolClient } from 'aws-cdk-lib/aws-cognito';
 import { SecurityGroup, SubnetType, type ISecurityGroup, type IVpc } from 'aws-cdk-lib/aws-ec2';
@@ -24,6 +24,8 @@ import {
   TargetType,
 } from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import { PolicyStatement } from 'aws-cdk-lib/aws-iam';
+import { Schedule, ScheduleExpression } from 'aws-cdk-lib/aws-scheduler';
+import { EcsRunFargateTask } from 'aws-cdk-lib/aws-scheduler-targets';
 import { LogGroup } from 'aws-cdk-lib/aws-logs';
 import { ARecord, RecordTarget } from 'aws-cdk-lib/aws-route53';
 import { LoadBalancerTarget } from 'aws-cdk-lib/aws-route53-targets';
@@ -89,14 +91,15 @@ export class AppStack extends Stack {
 
     const cluster = new Cluster(this, 'Cluster', { clusterName: name, vpc: props.vpc });
 
+    const runtimePlatform = {
+      cpuArchitecture: CpuArchitecture.ARM64,
+      operatingSystemFamily: OperatingSystemFamily.LINUX,
+    };
     const taskDefinition = new FargateTaskDefinition(this, 'TaskDef', {
       family: `${name}-server`,
       cpu: app.cpu,
       memoryLimitMiB: app.memoryMiB,
-      runtimePlatform: {
-        cpuArchitecture: CpuArchitecture.ARM64,
-        operatingSystemFamily: OperatingSystemFamily.LINUX,
-      },
+      runtimePlatform,
     });
 
     const logGroup = new LogGroup(this, 'ServerLogs', {
@@ -116,29 +119,37 @@ export class AppStack extends Stack {
     const external = (secret: ExternalSecret) =>
       EcsSecret.fromSecretsManager(props.externalSecrets[secret], EXTERNAL_SECRETS[secret].key);
 
+    // サーバと削除バッチで共通の設定
+    const environment = {
+      NODE_ENV: 'production',
+      HOST: '0.0.0.0',
+      PORT: String(APP_PORT),
+      LOG_LEVEL: 'info',
+      APP_STAGE: stage,
+      COGNITO_USER_POOL_ID: props.userPool.userPoolId,
+      COGNITO_WEB_CLIENT_ID: props.webClient.userPoolClientId,
+      BEDROCK_MODEL_ID,
+      // DB 名は秘密ではないので通常の環境変数で渡す（ホスト・ユーザー・パスワードはシークレットから。ポートは既定の 5432）
+      DB_NAME: DATABASE_NAME,
+    };
+    const dbSecrets = {
+      DB_HOST: EcsSecret.fromSecretsManager(props.dbSecret, 'host'),
+      DB_USER: EcsSecret.fromSecretsManager(props.dbSecret, 'username'),
+      DB_PASSWORD: EcsSecret.fromSecretsManager(props.dbSecret, 'password'),
+    };
+
     taskDefinition.addContainer('server', {
       containerName: 'server',
       image,
       portMappings: [{ containerPort: APP_PORT }],
       logging: LogDrivers.awsLogs({ logGroup, streamPrefix: 'server' }),
       environment: {
-        NODE_ENV: 'production',
-        HOST: '0.0.0.0',
-        PORT: String(APP_PORT),
-        LOG_LEVEL: 'info',
-        APP_STAGE: stage,
-        COGNITO_USER_POOL_ID: props.userPool.userPoolId,
-        COGNITO_WEB_CLIENT_ID: props.webClient.userPoolClientId,
-        BEDROCK_MODEL_ID,
-        // DB 名は秘密ではないので通常の環境変数で渡す（ホスト・ユーザー・パスワードはシークレットから。ポートは既定の 5432）
-        DB_NAME: DATABASE_NAME,
+        ...environment,
         // 起動時に未適用のマイグレーションを適用してから受付を始める（失敗した版は起動せず、前の版に戻る）
         DB_MIGRATE_ON_START: 'true',
       },
       secrets: {
-        DB_HOST: EcsSecret.fromSecretsManager(props.dbSecret, 'host'),
-        DB_USER: EcsSecret.fromSecretsManager(props.dbSecret, 'username'),
-        DB_PASSWORD: EcsSecret.fromSecretsManager(props.dbSecret, 'password'),
+        ...dbSecrets,
         GOOGLE_MAPS_SERVER_KEY: external('googleMapsServer'),
         NAVITIME_RAPIDAPI_KEY: external('navitime'),
       },
@@ -175,6 +186,40 @@ export class AppStack extends Stack {
     this.service
       .autoScaleTaskCount({ minCapacity: app.minTasks, maxCapacity: app.maxTasks })
       .scaleOnCpuUtilization('Cpu', { targetUtilizationPercent: 60 });
+
+    if (app.cleanupSchedule) {
+      // 削除バッチ：サーバと同じイメージを、毎日 03:00（日本時間）に単発のタスクとして動かす。
+      // 使うのは DB だけ（外部 API キーと Bedrock の権限は付けない）。マイグレーションはサーバに任せる
+      const batchTask = new FargateTaskDefinition(this, 'BatchTaskDef', {
+        family: `${name}-batch`,
+        cpu: 256,
+        memoryLimitMiB: 512,
+        runtimePlatform,
+      });
+      batchTask.addContainer('batch', {
+        containerName: 'batch',
+        image,
+        command: ['node', 'server/dist/batch/cleanup.js'],
+        logging: LogDrivers.awsLogs({ logGroup, streamPrefix: 'batch' }),
+        environment,
+        secrets: dbSecrets,
+      });
+      new Schedule(this, 'CleanupSchedule', {
+        scheduleName: `${name}-cleanup`,
+        description: 'Daily cleanup of expired memos and past calendar events',
+        schedule: ScheduleExpression.cron({
+          minute: '0',
+          hour: '3',
+          timeZone: TimeZone.ASIA_TOKYO,
+        }),
+        target: new EcsRunFargateTask(cluster, {
+          taskDefinition: batchTask,
+          vpcSubnets: { subnetType: SubnetType.PRIVATE_WITH_EGRESS },
+          securityGroups: [appSg],
+          assignPublicIp: false,
+        }),
+      });
+    }
 
     this.loadBalancer = new ApplicationLoadBalancer(this, 'Alb', {
       loadBalancerName: name,

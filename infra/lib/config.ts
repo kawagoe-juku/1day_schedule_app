@@ -31,6 +31,12 @@ export interface StageConfig {
     readonly maxTasks: number;
     /** ECS Exec（稼働中のコンテナに入って調査する機能）を有効にするか */
     readonly ecsExec: boolean;
+    /**
+     * 削除バッチ（7日を過ぎたメモ・前日以前のカレンダー予定）を毎日 03:00（日本時間）に動かすか。
+     * true にすると、EventBridge Scheduler のスケジュール1つと、バッチ用のタスク定義・ロールができ、
+     * Fargate のタスクが1日1回（1分弱）動く。dev は、止まっていた Aurora が毎日1回起きる
+     */
+    readonly cleanupSchedule: boolean;
   };
   /** Aurora Serverless v2 */
   readonly database: {
@@ -73,7 +79,14 @@ export const STAGES: Record<StageConfig['stage'], StageConfig> = {
     appDomain: `dev.${ROOT_DOMAIN}`,
     retainOnDelete: false,
     network: { vpcCidr: '10.100.0.0/16', azCount: 2, natGateways: 1 },
-    app: { cpu: 256, memoryMiB: 512, minTasks: 1, maxTasks: 2, ecsExec: true },
+    app: {
+      cpu: 256,
+      memoryMiB: 512,
+      minTasks: 1,
+      maxTasks: 2,
+      ecsExec: true,
+      cleanupSchedule: false,
+    },
     database: { minAcu: 0, maxAcu: 2, readers: 0, backupRetentionDays: 7 },
     ops: { logRetentionDays: 30 },
     ci: { branch: 'main' },
@@ -84,7 +97,14 @@ export const STAGES: Record<StageConfig['stage'], StageConfig> = {
     appDomain: `stg.${ROOT_DOMAIN}`,
     retainOnDelete: true,
     network: { vpcCidr: '10.101.0.0/16', azCount: 2, natGateways: 1 },
-    app: { cpu: 256, memoryMiB: 512, minTasks: 1, maxTasks: 2, ecsExec: true },
+    app: {
+      cpu: 256,
+      memoryMiB: 512,
+      minTasks: 1,
+      maxTasks: 2,
+      ecsExec: true,
+      cleanupSchedule: false,
+    },
     database: { minAcu: 0.5, maxAcu: 2, readers: 0, backupRetentionDays: 7 },
     ops: { logRetentionDays: 90 },
   },
@@ -94,7 +114,14 @@ export const STAGES: Record<StageConfig['stage'], StageConfig> = {
     appDomain: ROOT_DOMAIN,
     retainOnDelete: true,
     network: { vpcCidr: '10.102.0.0/16', azCount: 2, natGateways: 2 },
-    app: { cpu: 256, memoryMiB: 512, minTasks: 2, maxTasks: 4, ecsExec: false },
+    app: {
+      cpu: 256,
+      memoryMiB: 512,
+      minTasks: 2,
+      maxTasks: 4,
+      ecsExec: false,
+      cleanupSchedule: false,
+    },
     database: { minAcu: 0.5, maxAcu: 4, readers: 1, backupRetentionDays: 7 },
     ops: { logRetentionDays: 90 },
   },
