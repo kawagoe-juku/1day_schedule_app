@@ -19,6 +19,27 @@ export function externalSecretName(stage: string, secret: ExternalSecret): strin
   return stage === 'dev' ? `ai-schedule-app/${name}` : `ai-schedule-app/${stage}/${name}`;
 }
 
+/**
+ * カレンダー連携の OAuth クライアント（Secrets Manager に手動で登録する）。
+ * 外部 API キーと違い、ECS の secrets では注入しない（未登録でもサーバが起動するよう、サーバが使うときに読む）。
+ */
+export const OAUTH_CLIENT_SECRETS = {
+  google: 'google-oauth-client',
+  microsoft: 'microsoft-oauth-client',
+} as const;
+
+export function oauthClientSecretName(
+  stage: string,
+  client: keyof typeof OAUTH_CLIENT_SECRETS,
+): string {
+  const name = OAUTH_CLIENT_SECRETS[client];
+  return stage === 'dev' ? `ai-schedule-app/${name}` : `ai-schedule-app/${stage}/${name}`;
+}
+
+/** 利用者ごとの連携トークンのシークレット名の前半（サーバが `<userId>/<provider>` を続けて作る） */
+export const integrationSecretPrefix = (stage: string): string =>
+  `ai-schedule-app/${stage}/integration/`;
+
 /** DB の認証情報（Data スタックが自動生成する） */
 export const dbSecretName = (stage: string): string => `ai-schedule-app/${stage}/db`;
 

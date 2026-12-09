@@ -15,6 +15,7 @@ class CalendarClient {
   /// 当日のカレンダー予定（キャッシュ）を取得する
   ///
   /// カレンダー予定の利用同意がOFFの場合は空配列を返す。
+  /// 返すのは、最後に計画を作ったときに取り込んだ内容（ここでは連携先へ取りにいかない）。
   Future<models.CalendarEventList> listCalendarEvents({
     Map<String, Object?> extra = const {
       "openapi.servers": [
@@ -94,6 +95,8 @@ class CalendarClient {
   ///
   /// 返却した `authorizationUrl` にブラウザを遷移させる。同意後はプロバイダから
   /// `GET /api/integrations/{provider}/callback` にリダイレクトされる。
+  /// 応答の Cookie（HttpOnly・10分）で、開始したブラウザとコールバックを結び付ける。
+  /// 連携が使えない環境（OAuth クライアントが未登録など）では `501 FEATURE_DISABLED` を返す。
   Future<models.IntegrationStart> startIntegration({
     Map<String, Object?> extra = const {
       "openapi.servers": [
@@ -142,7 +145,8 @@ class CalendarClient {
 
   /// 外部連携を解除する
   ///
-  /// トークン（Secrets Manager）と当日予定キャッシュを削除する。
+  /// トークン（Secrets Manager）と予定キャッシュを削除する。Google は連携先の許可も取り消す。
+  /// トークンの削除に失敗したときは `502` を返し、連携は残る（もう一度解除できる）。
   Future<void> deleteIntegration({
     Map<String, Object?> extra = const {
       "openapi.servers": [
@@ -188,8 +192,9 @@ class CalendarClient {
 
   /// OAuthコールバック（プロバイダからのリダイレクト先）
   ///
-  /// ブラウザのリダイレクトで呼ばれるためJWTは不要。`state` で開始時のユーザーと照合する。
-  /// 処理後、Webアプリの設定画面（またはオンボーディングStep5）へ302でリダイレクトする。
+  /// ブラウザのリダイレクトで呼ばれるためJWTは不要。`state`（乱数）と開始時の Cookie（署名つき・10分）で、
+  /// 開始したユーザー・ブラウザと照合する。成功・拒否・失敗のどれでも、Webアプリの設定画面
+  /// （`/settings`。固定）へ302でリダイレクトする。
   Future<void> integrationCallback({
     Map<String, Object?> extra = const {
       "openapi.servers": [
@@ -202,7 +207,7 @@ class CalendarClient {
     Options? options,
     required models.CalendarProvider provider,
     String? code,
-    required String state,
+    String? state,
 
     /// 同意拒否時にプロバイダが付与
     String? error,
@@ -227,7 +232,7 @@ class CalendarClient {
       options: _options,
       queryParameters: <String, Object?>{
         if (code != null) "code": code,
-        "state": state,
+        if (state != null) "state": state,
         if (error != null) "error": error,
       },
       cancelToken: cancelToken,

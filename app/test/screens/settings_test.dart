@@ -83,15 +83,57 @@ void main() {
     expect(_canSave(tester), isFalse);
   });
 
-  testWidgets('カレンダー連携は準備中で、押せない', (tester) async {
-    await _pump(tester);
+  testWidgets('カレンダー連携の状態を出す（未連携なら「連携」を押せる）', (tester) async {
+    final env = await _pump(tester);
+    expect(env.requestsTo('/api/integrations'), hasLength(1));
     for (final key in ['calendar-google', 'calendar-outlook']) {
       expect(
         tester.widget<OutlinedButton>(find.byKey(Key(key))).onPressed,
-        isNull,
+        isNotNull,
       );
     }
-    expect(find.text('Google カレンダー連携（準備中）'), findsOneWidget);
+    expect(find.text('未連携'), findsNWidgets(2));
+  });
+
+  group('カレンダー連携から戻ってきたとき', () {
+    for (final (result, message) in [
+      ('connected', 'カレンダーと連携しました'),
+      ('denied', '連携をキャンセルしました'),
+      ('error', '連携できませんでした。もう一度お試しください'),
+    ]) {
+      testWidgets('integration=$result：結果を知らせて、クエリを消す', (tester) async {
+        await pumpApp(tester, initialLocation: '/settings?integration=$result');
+        expectScreen('アカウント・設定');
+        expect(find.text(message), findsOneWidget);
+        // 再読み込みしても、二重に知らせない
+        expect(currentLocation(tester), '/settings');
+      });
+    }
+
+    testWidgets('知らない値は知らせず、クエリだけ消す', (tester) async {
+      await pumpApp(tester, initialLocation: '/settings?integration=xyz');
+      expectScreen('アカウント・設定');
+      expect(find.byType(SnackBar), findsNothing);
+      expect(currentLocation(tester), '/settings');
+    });
+
+    testWidgets('ログインが切れていたら、ログインのあとで設定画面に戻って知らせる', (tester) async {
+      final env = TestEnvironment()..addUser();
+      await pumpApp(
+        tester,
+        env: env,
+        initialLocation: '/settings?integration=connected',
+      );
+      expectScreen('ログイン');
+      expect(find.text('カレンダーと連携しました'), findsNothing);
+
+      await enter(tester, 'auth-email', testEmail);
+      await enter(tester, 'auth-password', testPassword);
+      await tapKey(tester, 'auth-submit');
+      expectScreen('アカウント・設定');
+      expect(find.text('カレンダーと連携しました'), findsOneWidget);
+      expect(currentLocation(tester), '/settings');
+    });
   });
 
   testWidgets('優先条件を変えて保存すると、その項目だけを送る（IT-133）', (tester) async {

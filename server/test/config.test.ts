@@ -9,6 +9,18 @@ describe('loadConfig', () => {
     expect(c.DATABASE_URL).toBeUndefined();
   });
 
+  it('カレンダー連携の設定は任意。PUBLIC_BASE_URL は既定が手元の画面で、末尾の / を落とす', () => {
+    const c = loadConfig({});
+    expect(c.PUBLIC_BASE_URL).toBe('http://localhost:8080');
+    expect(c.INTEGRATION_SECRET_PREFIX).toBeUndefined();
+    expect(c.GOOGLE_OAUTH_SECRET_NAME).toBeUndefined();
+    expect(c.MS_OAUTH_SECRET_NAME).toBeUndefined();
+    expect(loadConfig({ PUBLIC_BASE_URL: 'https://dev.example.com/' }).PUBLIC_BASE_URL).toBe(
+      'https://dev.example.com',
+    );
+    expect(() => loadConfig({ PUBLIC_BASE_URL: 'dev.example.com' })).toThrow('PUBLIC_BASE_URL');
+  });
+
   it('PORTは数値に変換される', () => {
     expect(loadConfig({ PORT: '8080' }).PORT).toBe(8080);
   });

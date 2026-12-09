@@ -7,6 +7,9 @@ class CalendarEvent {
     required this.id,
     required this.provider,
     required this.title,
+
+    /// 終日の予定（startTime・endTime は、その日の 0:00 と翌日 0:00）
+    required this.isAllDay,
     required this.startTime,
     required this.endTime,
     this.location,
@@ -17,6 +20,7 @@ class CalendarEvent {
     id: json["id"] as int,
     provider: CalendarProvider.fromJson(json["provider"]),
     title: json["title"] as String,
+    isAllDay: json["isAllDay"] as bool,
     startTime: DateTime.parse(json["startTime"] as String).toUtc(),
     endTime: DateTime.parse(json["endTime"] as String).toUtc(),
     location: json.containsKey("location") ? json["location"] as String : null,
@@ -32,6 +36,9 @@ class CalendarEvent {
 
   final String title;
 
+  /// 終日の予定（startTime・endTime は、その日の 0:00 と翌日 0:00）
+  final bool isAllDay;
+
   final DateTime startTime;
 
   final DateTime endTime;
@@ -42,6 +49,7 @@ class CalendarEvent {
     "id",
     "provider",
     "title",
+    "isAllDay",
     "startTime",
     "endTime",
     "location",
@@ -55,6 +63,7 @@ class CalendarEvent {
     "id": this.id,
     "provider": this.provider.toJson(),
     "title": this.title,
+    "isAllDay": this.isAllDay,
     "startTime": this.startTime.toUtc().toIso8601String(),
     "endTime": this.endTime.toUtc().toIso8601String(),
     if (this.location != null) "location": this.location,

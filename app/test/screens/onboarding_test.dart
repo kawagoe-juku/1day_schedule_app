@@ -477,11 +477,13 @@ void main() {
   });
 
   group('Step5 カレンダー連携', () {
-    testWidgets('Google・Outlook のボタンがあり、連携しなくても先へ進める', (tester) async {
-      await _pumpOnboarding(tester);
+    testWidgets('案内だけを出し（連携は設定画面で行う）、先へ進める', (tester) async {
+      final env = await _pumpOnboarding(tester);
       await _goToStep(tester, 5);
-      expect(find.text('Google カレンダー連携'), findsOneWidget);
-      expect(find.text('Outlook カレンダー連携'), findsOneWidget);
+      expect(find.textContaining('初回設定のあと「設定」から行えます'), findsOneWidget);
+      expect(find.textContaining('カレンダー連携（準備中）'), findsNothing);
+      expect(find.byKey(const Key('onboarding-calendar-google')), findsNothing);
+      expect(env.requestsTo('/api/integrations'), isEmpty);
 
       await _next(tester);
       expect(find.text('進捗: 6/6'), findsOneWidget);

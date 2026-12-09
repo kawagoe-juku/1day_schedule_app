@@ -22,9 +22,10 @@ import { toLoggableError } from './logging.js';
 import { RateLimitedError } from './rate-limit.js';
 
 export { toLoggableError };
-import type { IntegrationSecrets } from './adapters/integration-secrets.js';
+import { syncedCalendar, type CalendarDeps } from './calendar-sync.js';
 import { accountRoutes } from './routes/account.js';
 import { healthRoutes } from './routes/health.js';
+import { integrationRoutes } from './routes/integrations.js';
 import { memoRoutes, type RecordRouteOptions } from './routes/memos.js';
 import { planRoutes, type PlanRouteOptions } from './routes/plans.js';
 import { profileRoutes, type ProfileStore } from './routes/profile.js';
@@ -91,8 +92,11 @@ export interface BuildAppOptions {
   plans?: PlanRouteOptions;
   /** メモ・ルーティン・設定の API が使うもの。DB が未設定なら、500 を返す */
   records?: RecordRouteOptions;
-  /** カレンダー連携のトークンの保管先（退会のときに消す）。指定しなければ「消すものが無い」として扱う */
-  secrets?: IntegrationSecrets;
+  /**
+   * カレンダー連携に使うもの（トークンの保管先・連携先）。連携が使えない環境では渡さない
+   * （「連携する」は 501、計画は保存済みの予定を読むだけ、退会では消すシークレットが無い）
+   */
+  integrations?: CalendarDeps;
   logger?: FastifyServerOptions['logger'];
 }
 
@@ -105,7 +109,7 @@ export async function buildApp({
   cognito,
   plans = {},
   records = {},
-  secrets,
+  integrations,
   logger,
 }: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
@@ -210,11 +214,25 @@ export async function buildApp({
   await app.register(sessionRoutes);
   await app.register(profileRoutes, { users, cognito, googleMaps: external.googleMaps });
   await app.register(geoRoutes, { googleMaps: external.googleMaps, navitime: external.navitime });
-  await app.register(planRoutes, plans);
+  await app.register(planRoutes, {
+    ...plans,
+    // 連携が使えるなら、計画を作るたびに連携先から予定を取り直す
+    calendar: plans.calendar ?? (integrations && syncedCalendar(integrations)),
+  });
   await app.register(memoRoutes, records);
   await app.register(routineRoutes, records);
   await app.register(settingsRoutes, records);
-  await app.register(accountRoutes, { db: records.db, cognito, secrets });
+  await app.register(accountRoutes, {
+    db: records.db,
+    cognito,
+    secrets: integrations?.secrets,
+  });
+  await app.register(integrationRoutes, {
+    db: records.db,
+    calendar: integrations,
+    publicBaseUrl: config.PUBLIC_BASE_URL,
+    now: records.now,
+  });
   await app.register(speechRoutes, { config });
 
   return app;

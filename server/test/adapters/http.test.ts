@@ -204,6 +204,48 @@ describe('createEmfMetrics', () => {
   });
 });
 
+describe('フォーム形式の本文（OAuth のトークン発行）', () => {
+  const URL_TOKEN = 'https://auth.example.com/token';
+  const tokenRequest = {
+    service: 'example',
+    operation: 'token',
+    method: 'POST' as const,
+    url: URL_TOKEN,
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'a b&c' }),
+    schema: z.object({ ok: z.boolean() }),
+  };
+
+  it('URLSearchParams はフォーム形式で送る（JSON の本文はこれまでどおり）', async () => {
+    const h = harness();
+    h.api.on('POST', URL_TOKEN, () => json({ ok: true }));
+    await requestJson(tokenRequest, h.options);
+    await requestJson({ ...tokenRequest, body: { a: 1 } }, h.options);
+    expect(h.api.calls[0]!.headers.get('content-type')).toBe('application/x-www-form-urlencoded');
+    expect(h.api.calls[0]!.body).toBe('grant_type=refresh_token&refresh_token=a+b%26c');
+    expect(h.api.calls[1]!.headers.get('content-type')).toBe('application/json');
+    expect(h.api.calls[1]!.body).toEqual({ a: 1 });
+  });
+
+  it('エラー応答の error（決まった語）だけを種類として持ち、説明文は持たない', async () => {
+    const h = harness({ retries: 0 });
+    h.api.on(
+      'POST',
+      URL_TOKEN,
+      () => json({ error: 'invalid_grant', error_description: 'Token SECRET-TOKEN revoked' }, 400),
+      () => json({ error: { message: 'SECRET-TOKEN' } }, 400),
+      () => json({ error: 'Free text with SECRET-TOKEN' }, 400),
+    );
+    const errors: ExternalApiError[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      errors.push(
+        (await requestJson(tokenRequest, h.options).catch((e: unknown) => e)) as ExternalApiError,
+      );
+    }
+    expect(errors.map((e) => e.errorType)).toEqual(['invalid_grant', undefined, undefined]);
+    expect(JSON.stringify(errors) + errors.map((e) => e.message).join()).not.toContain('SECRET');
+  });
+});
+
 describe('外部 API の失敗を API の応答にする', () => {
   let app: FastifyInstance | undefined;
   afterEach(async () => {

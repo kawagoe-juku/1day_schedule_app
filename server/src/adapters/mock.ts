@@ -3,6 +3,8 @@
  * 通信はしない。本番（NODE_ENV=production）では、設定の読み込み（config.ts）が起動を止める。
  */
 import type { TokenVerifier } from '../auth.js';
+import type { CalendarProvider } from '../db/repositories/calendar-integration-repository.js';
+import type { CalendarProviderClient } from './calendar-provider.js';
 import type { CognitoUserClient } from './cognito.js';
 import { distanceMeters, type GoogleMapsClient, type LatLng, type Place } from './google-maps.js';
 import type { NavitimeClient, TransitSection } from './navitime.js';
@@ -208,3 +210,53 @@ export const mockCognito: CognitoUserClient = {
   async globalSignOut() {},
   async deleteUser() {},
 };
+
+const HOUR = 3600_000;
+
+/**
+ * カレンダーの連携先のモック。同意画面は出さず、「連携する」を押すとすぐコールバックへ戻る。
+ * 予定は、今日の2件（時刻あり・終日）と明日の1件
+ */
+export function mockCalendarProvider(provider: CalendarProvider): CalendarProviderClient {
+  const label = provider === 'google' ? 'モック' : 'モック・Outlook';
+  const tokens = {
+    accessToken: 'mock-access',
+    refreshToken: 'mock-refresh',
+    expiresInSeconds: 3600,
+  };
+  return {
+    scope: 'mock',
+    signingKey: 'mock-signing-key',
+    authorizationUrl: ({ state, redirectUri }) =>
+      `${redirectUri}?${new URLSearchParams({ code: 'mock-code', state })}`,
+    exchangeCode: async () => tokens,
+    refresh: async () => tokens,
+    async listEvents(_accessToken, from) {
+      const at = (hours: number) => new Date(from.getTime() + hours * HOUR);
+      return [
+        {
+          id: `mock-${provider}-1`,
+          title: `（${label}）定例ミーティング`,
+          isAllDay: false,
+          start: at(10),
+          end: at(11),
+          location: '渋谷駅',
+        },
+        {
+          id: `mock-${provider}-2`,
+          title: `（${label}）終日の予定`,
+          isAllDay: true,
+          start: at(0),
+          end: at(24),
+        },
+        {
+          id: `mock-${provider}-3`,
+          title: `（${label}）歯医者`,
+          isAllDay: false,
+          start: at(24 + 14),
+          end: at(24 + 15),
+        },
+      ];
+    },
+  };
+}
