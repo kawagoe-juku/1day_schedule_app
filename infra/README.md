@@ -130,7 +130,7 @@ curl -H "Authorization: Bearer $TOKEN" https://dev.super-ai-schedule-app.com/api
 ## 運用上の注意
 
 - **固定出口 IP**：外部 API へは EgressIp スタックの Elastic IP から出る。Google のサーバ用キーの IP 制限にはこの IP を登録する（値は `npm run aws:check` の SSM パラメータ `network/egress-ip-*/public-ip` で確認できる）。
-- **画面ファイル**：Web スタックは `app/build/web` がビルド済みのときだけ S3 に配置する。ないときは synth で警告が出るので、先に `flutter build web` を実行する。
+- **画面ファイル**：Web スタックは `app/build/web` がビルド済みのときだけ S3 に配置する。ないときは synth で警告が出るので、先に `flutter build web` を実行する。フォント（`*.ttf`）だけは別の配置（`DeployWebFonts`）で、種類 `font/ttf` を付けて置く（付けないと `binary/octet-stream` になり、CloudFront が圧縮しない）。
 - **CloudFront → ALB のヘッダー**（`X-Origin-Verify`、シークレット `ai-schedule-app/<stage>/origin-verify`）：値はデプロイ時に CloudFront と ALB の両方へ読み込まれる。手で値を変えると両者が食い違い `/api` が 404 になるため、ローテーションはしない。変えるときは App と Web を続けてデプロイする。
 - **証明書の受け渡し**：CloudFront 用証明書（us-east-1）は、CertCloudFront の出力値を東京の Web スタックが参照する。証明書を作り直すと ARN が変わるので、続けて Web もデプロイする。この参照は CloudFormation が依存を守らないため、削除は Web → CertCloudFront の順に行う。
 - **dev の作り直し**：シークレットは削除後も最大30日は同じ名前で作れない。すぐ作り直すときは `aws secretsmanager delete-secret --secret-id <名前> --force-delete-without-recovery` で完全に削除する。
