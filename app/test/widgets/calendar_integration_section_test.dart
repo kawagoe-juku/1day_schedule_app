@@ -58,6 +58,11 @@ void main() {
     expect(find.text('Outlook カレンダーと連携'), findsOneWidget);
     expect(find.text('連携を解除'), findsNothing);
     expect(find.textContaining('カレンダー予定の利用に同意'), findsWidgets);
+    // 連携すると同意がオンになることを、あらかじめ伝える
+    expect(
+      find.textContaining('連携すると、プライバシー設定の「カレンダー予定の利用に同意」がオンになります'),
+      findsOneWidget,
+    );
   });
 
   testWidgets('連携中は連携日と最終取得、切れたら再連携の案内を出す', (tester) async {

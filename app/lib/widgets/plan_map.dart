@@ -129,34 +129,62 @@ gm.LatLng _gm(LatLng point) =>
     gm.LatLng(point.lat.toDouble(), point.lng.toDouble());
 
 /// Google の地図（google_maps_flutter）。線・ピンは [PlanMapData] をそのまま渡す。
-class _GooglePlanMap extends StatelessWidget {
+class _GooglePlanMap extends StatefulWidget {
   const _GooglePlanMap({required this.data});
 
   final PlanMapData data;
 
   @override
-  Widget build(BuildContext context) {
-    final bounds = data.bounds!;
-    final single =
-        bounds.southwest.lat == bounds.northeast.lat &&
-        bounds.southwest.lng == bounds.northeast.lng;
+  State<_GooglePlanMap> createState() => _GooglePlanMapState();
+}
+
+class _GooglePlanMapState extends State<_GooglePlanMap> {
+  gm.GoogleMapController? _controller;
+  Size? _size;
+
+  /// ルート全体が収まる範囲にする（1点だけのときは、その点を中心にしたまま）
+  void _fit() {
+    final bounds = widget.data.bounds!;
+    if (bounds.southwest.lat == bounds.northeast.lat &&
+        bounds.southwest.lng == bounds.northeast.lng) {
+      return;
+    }
+    _controller?.moveCamera(
+      gm.CameraUpdate.newLatLngBounds(
+        gm.LatLngBounds(
+          southwest: _gm(bounds.southwest),
+          northeast: _gm(bounds.northeast),
+        ),
+        40,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      // 地図の大きさが変わったら（表示の切替など）、範囲を合わせ直す
+      final size = constraints.biggest;
+      if (_size != null && _size != size) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _fit();
+        });
+      }
+      _size = size;
+      return _buildMap();
+    },
+  );
+
+  Widget _buildMap() {
+    final data = widget.data;
     return gm.GoogleMap(
       initialCameraPosition: gm.CameraPosition(
-        target: _gm(bounds.southwest),
+        target: _gm(data.bounds!.southwest),
         zoom: 15,
       ),
-      // ルート全体が収まる範囲にする（1点だけのときは、その点を中心にしたまま）
       onMapCreated: (controller) {
-        if (single) return;
-        controller.moveCamera(
-          gm.CameraUpdate.newLatLngBounds(
-            gm.LatLngBounds(
-              southwest: _gm(bounds.southwest),
-              northeast: _gm(bounds.northeast),
-            ),
-            40,
-          ),
-        );
+        _controller = controller;
+        _fit();
       },
       polylines: {
         for (final (index, segment) in data.segments.indexed)

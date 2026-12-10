@@ -43,6 +43,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   void initState() {
     super.initState();
     if (widget.integrationResult == null) return;
+    // 連携できたときは、サーバが「カレンダー予定の利用に同意」をオンにしている。前に取得した設定を使わない
+    if (widget.integrationResult == 'connected') {
+      ref.invalidate(settingsProvider);
+    }
     final message = _integrationResults[widget.integrationResult];
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;

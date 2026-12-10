@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:ai_schedule_app/api/api_exception.dart';
+import 'package:ai_schedule_app/auth/session_controller.dart';
 import 'package:ai_schedule_app/plans/plan_providers.dart';
+import 'package:ai_schedule_app/plans/plan_store.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -432,6 +434,218 @@ void main() {
     expect(find.text('確認の内容が更新されました。もう一度回答してください'), findsOneWidget);
   });
 
+  group('確認質問の途中からの再開', () {
+    /// 確認の途中の計画 ID がブラウザに残った状態で、ホームを開く（再読み込みのあと）。
+    Future<TestEnvironment> reopen(
+      WidgetTester tester,
+      FutureOr<ResponseBody> Function(RequestOptions request) handler,
+    ) {
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.planHandler = handler;
+      env.stored['home.pendingPlanId'] = 12;
+      return pumpApp(tester, env: env);
+    }
+
+    testWidgets('確認待ちになったら計画の ID を覚え、完成したら忘れる', (tester) async {
+      await _pumpHome(
+        tester,
+        (r) => planResponse(
+          r,
+          r.uri.path == '/agent/plans'
+              ? _clarifying(clarificationJson())
+              : planJson(),
+        ),
+      );
+      expect(await PlanStore.pendingPlanId(), isNull);
+      await _generate(tester);
+      expect(await PlanStore.pendingPlanId(), 12);
+
+      await enter(tester, 'clarify-answer', '15時');
+      await _tap(tester, 'clarify-submit');
+      expect(currentLocation(tester), '/plans/12');
+      expect(await PlanStore.pendingPlanId(), isNull);
+    });
+
+    testWidgets('再読み込みのあと、続きの確認カードを出し、続きから答えられる', (tester) async {
+      final env = await reopen(
+        tester,
+        (r) => planResponse(
+          r,
+          r.method == 'GET'
+              ? _clarifying(clarificationJson(token: 7, question: '何時ごろですか？'))
+              : planJson(),
+        ),
+      );
+      expect(env.planRequests.single.uri.path, '/agent/plans/12');
+      expect(find.text('何時ごろですか？'), findsOneWidget);
+      expect(find.byKey(const Key('home-input')), findsNothing);
+
+      // 続きから答えられる
+      await enter(tester, 'clarify-answer', '15時');
+      await _tap(tester, 'clarify-submit');
+      expect(bodyOf(posts(env).single), {'token': 7, 'answer': '15時'});
+      expect(currentLocation(tester), '/plans/12');
+    });
+
+    testWidgets('対象日が今日の計画は、続きの確認カードを出す', (tester) async {
+      await reopen(
+        tester,
+        (r) => planResponse(r, {
+          ..._clarifying(clarificationJson()),
+          'targetDate': '2026-11-11',
+        }),
+      );
+      expect(find.byKey(const Key('clarify-answer')), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('対象日を過ぎた計画は、確認カードを出さず、ID を忘れて通常入力を出す', (tester) async {
+      final env = await reopen(
+        tester,
+        (r) => planResponse(r, {
+          ..._clarifying(clarificationJson()),
+          'targetDate': '2026-11-10',
+        }),
+      );
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(find.byKey(const Key('clarify-answer')), findsNothing);
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(posts(env), isEmpty);
+    });
+
+    testWidgets('再開したカードで「入力をやり直す」と、元の入力文に戻って ID を忘れる', (tester) async {
+      await reopen(
+        tester,
+        (r) => planResponse(r, _clarifying(clarificationJson())),
+      );
+      await tester.tap(find.text('入力をやり直す'));
+      await tester.pumpAndSettle();
+      expect(find.text(_text), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), isNull);
+    });
+
+    testWidgets('完成済みの計画なら、ID を忘れて通常入力を出す', (tester) async {
+      await reopen(tester, (r) => planResponse(r, planJson()));
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expectScreen('ホーム');
+      expect(await PlanStore.pendingPlanId(), isNull);
+    });
+
+    testWidgets('見つからない計画なら、ID を忘れて通常入力を出す', (tester) async {
+      await reopen(
+        tester,
+        (r) => errorResponse(404, 'NOT_FOUND', '対象が見つかりません'),
+      );
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), isNull);
+    });
+
+    testWidgets('サーバの一時的な失敗（502）では、通常入力を出し、ID は残す', (tester) async {
+      await reopen(
+        tester,
+        (r) =>
+            errorResponse(502, 'EXTERNAL_SERVICE_ERROR', '外部サービスの呼び出しに失敗しました'),
+      );
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('取り直しは 5 秒で打ち切り、通常入力を出す。ID は残す', (tester) async {
+      final start = tester.binding.clock.now();
+      await reopen(tester, (r) => Completer<ResponseBody>().future);
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      // 計画の API の上限（15 秒）までは待たない
+      expect(
+        tester.binding.clock.now().difference(start),
+        lessThan(planRequestTimeout),
+      );
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('未ログインで開いたとき・サインインの直後に、残っていた覚え書きを消す', (tester) async {
+      final env = TestEnvironment()..addUser();
+      env.stored['home.pendingPlanId'] = 12;
+      env.stored['plan.purchaseItems.12'] =
+          '[{"sourceId":"s1","items":["カレーの食材"]}]';
+      await pumpApp(tester, env: env);
+      expectScreen('ログイン');
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(await PlanStore.purchaseItems(12), isNull);
+
+      // サインアウトの消去より後に、保存が終わった場合
+      await PlanStore.savePurchaseItems(12, const []);
+      await enter(tester, 'auth-email', testEmail);
+      await enter(tester, 'auth-password', testPassword);
+      await tapKey(tester, 'auth-submit');
+      expectScreen('ホーム');
+      expect(await PlanStore.purchaseItems(12), isNull);
+    });
+
+    testWidgets('無操作のまま24時間たっていたら、覚え書きも消す', (tester) async {
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.stored['home.pendingPlanId'] = 12;
+      env.stored['plan.purchaseItems.12'] = '[]';
+      env.activity.value = env.now.subtract(sessionIdleTimeout);
+      await pumpApp(tester, env: env);
+      expectScreen('ログイン');
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(await PlanStore.purchaseItems(12), isNull);
+    });
+
+    testWidgets('通信できないときは、通常入力を出し、ID は残す', (tester) async {
+      await reopen(
+        tester,
+        (r) => throw DioException.connectionError(
+          requestOptions: r,
+          reason: 'テスト用の通信エラー',
+        ),
+      );
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('回答した計画が無くなっていたら（404）、通常入力に戻して ID を忘れる', (tester) async {
+      await _pumpHome(
+        tester,
+        (r) => r.uri.path == '/agent/plans'
+            ? planResponse(r, _clarifying(clarificationJson()))
+            : errorResponse(404, 'NOT_FOUND', '対象が見つかりません'),
+      );
+      await _generate(tester);
+      await enter(tester, 'clarify-answer', '15時');
+      await _tap(tester, 'clarify-submit');
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(find.textContaining('確認の途中の計画が見つかりません'), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), isNull);
+    });
+
+    testWidgets('ログアウトすると、確認の途中の計画と買う品目を消す', (tester) async {
+      await _pumpHome(
+        tester,
+        (r) => planResponse(r, {
+          ..._clarifying(clarificationJson()),
+          'purchaseItems': [
+            {
+              'sourceId': 's1',
+              'items': ['カレーの食材'],
+            },
+          ],
+        }),
+      );
+      await _generate(tester);
+      expect(await PlanStore.purchaseItems(12), isNotNull);
+
+      await containerOf(tester)
+          .read(sessionControllerProvider.notifier)
+          .signOut();
+      await tester.pumpAndSettle();
+      expectScreen('ログイン');
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(await PlanStore.purchaseItems(12), isNull);
+      expect(containerOf(tester).read(purchaseItemsProvider), isEmpty);
+    });
+  });
+
   testWidgets('対象日を過ぎた計画（409）は、通常入力に戻す', (tester) async {
     await _pumpHome(
       tester,
@@ -447,6 +661,7 @@ void main() {
     await _tap(tester, 'clarify-submit');
     expect(find.byKey(const Key('home-input')), findsOneWidget);
     expect(find.textContaining('対象日を過ぎたため、続けられません'), findsOneWidget);
+    expect(await PlanStore.pendingPlanId(), isNull);
   });
 
   testWidgets('計画を作れなかったとき（status=error）は、理由を出して入力に戻す', (tester) async {

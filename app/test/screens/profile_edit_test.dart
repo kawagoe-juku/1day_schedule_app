@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:ai_schedule_app/api/generated/api.dart';
+import 'package:ai_schedule_app/auth/auth_service.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:ai_schedule_app/widgets/suggestion_field.dart';
 import 'package:dio/dio.dart';
@@ -300,6 +301,41 @@ void main() {
     expect(find.text(testEmail), findsNothing);
     // ほかの入力は残り、プロファイルは保存しない
     expect(_saved(env), isEmpty);
+  });
+
+  testWidgets('メールアドレスの変更：確認コードを再送できる。再送のあと30秒は押せない', (tester) async {
+    final env = await _pump(tester);
+    await _tap(tester, 'profile-email-change');
+    // アドレスを送る前は、再送を出さない
+    expect(find.byKey(const Key('email-resend')), findsNothing);
+    await enter(tester, 'email-change-email', 'new@example.com');
+    await tapKey(tester, 'email-change-next');
+
+    bool canResend() => tester
+        .widget<TextButton>(find.byKey(const Key('email-resend')))
+        .enabled;
+
+    // 失敗は入力欄の下に出し、すぐやり直せる
+    env.auth.failOn['resendEmailChangeCode'] = AuthFailureKind.tooManyAttempts;
+    await tapKey(tester, 'email-resend');
+    expect(find.textContaining('試行回数が多すぎます'), findsOneWidget);
+    expect(find.text('確認コードを再送しました'), findsNothing);
+    expect(canResend(), isTrue);
+
+    await tapKey(tester, 'email-resend');
+    expect(find.text('確認コードを再送しました'), findsOneWidget);
+    expect(find.textContaining('試行回数が多すぎます'), findsNothing);
+    expect(canResend(), isFalse);
+    await tester.pump(const Duration(seconds: 29));
+    expect(canResend(), isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(canResend(), isTrue);
+    expect(env.auth.calls.where((c) => c == 'resendEmailChangeCode').length, 2);
+
+    // 再送のあとも、届いたコードで変更できる
+    await enter(tester, 'email-change-code', FakeAuthService.validCode);
+    await tapKey(tester, 'email-change-next');
+    expect(find.text('メールアドレスを変更しました'), findsOneWidget);
   });
 
   testWidgets('メールアドレスの変更：使用済みのアドレスは理由を出す。キャンセルすると何も変わらない', (tester) async {

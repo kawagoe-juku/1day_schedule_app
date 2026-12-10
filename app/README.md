@@ -23,7 +23,7 @@
 | `/` | ホーム／入力 | 2.2.2 | 6.1 |
 | `/login` | ログイン（サインイン・サインアップ・パスワードリセット） | 2.2.1 | 4.3 |
 | `/onboarding` | 初回オンボーディング | 2.2.1 | 4.5 |
-| `/plans/<計画ID>` | 行動計画結果 | 2.2.3 | 6.2・6.3 |
+| `/plans/<計画ID>` | 行動計画（見本の名前は「行動計画結果」） | 2.2.3 | 6.2・6.3 |
 | `/routines` | ルーティン設定 | 2.2.4 | 7.3 |
 | `/memos` | メモ・買い物リスト | 2.2.5 | 7.4 |
 | `/settings` | アカウント・設定 | 2.2.6 | 8.5 |
@@ -39,7 +39,7 @@ Cognito（メールアドレス＋パスワード）に Amplify Flutter でつ�
 | --- | --- |
 | `lib/auth/auth_service.dart` | 認証の操作と失敗の種類（画面はこれだけを使う） |
 | `lib/auth/amplify_auth_service.dart` | Amplify を使った実体 |
-| `lib/auth/session_controller.dart` | ログインの状態。起動時の復元、無操作24時間での打ち切り（`sessionIdleTimeout`）、アクセストークンの受け渡し |
+| `lib/auth/session_controller.dart` | ログインの状態。起動時の復元、無操作24時間での打ち切り（`sessionIdleTimeout`。Cognito のリフレッシュトークンは 30 日に延ばしたが、こちらは変えていない）、アクセストークンの受け渡し |
 | `lib/auth/validators.dart` | メールアドレス・パスワード・確認コードの入力チェック |
 
 - Cognito の接続先（User Pool ID など）は、起動時に `GET /api/config` で取得する。ビルド時の設定は要らない。
@@ -97,11 +97,26 @@ try {
 | `LoadErrorView` | 上の失敗時の表示だけを使いたいとき |
 | `FormFieldFrame`（`lib/widgets/form_field_frame.dart`） | 入力項目。ラベル・必須の `*`・入力欄のすぐ下の入力エラー。サーバが返した項目別のエラーは `ApiException.fieldErrors` から渡す |
 
-## 地図（行動計画結果）
+## 地図（行動計画）
 
 - 線とピンは、計画から `buildPlanMapData`（`lib/plans/plan_map_data.dart`）で作る。線は移動手段ごとに色分け（電車＝青、徒歩＝緑、自転車＝橙、車＝赤）。電車は駅を結ぶ直線で、乗換駅と、降りる駅の出口にピンを置く。
 - 表示は `PlanMap`（`lib/widgets/plan_map.dart`）。ブラウザ用の Google Maps のキーがあれば google_maps_flutter（Web は google_maps_flutter_web）、無ければ・読み込めなければ、地図タイルを使わない簡易地図にする（線・ピン・凡例は同じ）。
 - キーは `GET /api/config` の `googleMapsBrowserKey` で受け取る（サーバの環境変数 `GOOGLE_MAPS_BROWSER_KEY`）。手元とテストは、キーなし＝簡易地図で動く（Google への通信なし）。
+- タイムラインの見出しの右で、地図／均等／一覧を切り替える（既定は均等）。「地図」は地図を画面の高さの約 65% に広げ（広い幅では地図2：右1）、「一覧」は地図を出さない。選んだ表示は、画面を開いている間だけ覚える。
+
+## ブラウザに残すもの
+
+再読み込みしても続けられるよう、次をブラウザ（localStorage。`shared_preferences`）に残す。どれも、ログアウト・ログイン切れで消す。
+
+| キー | 内容 | 場所 |
+| --- | --- | --- |
+| `session.lastActiveAt` | 最後に操作した時刻（無操作24時間の判定） | `lib/auth/session_controller.dart` |
+| `home.pendingPlanId` | 確認質問の途中の計画 ID。ホームを開いたときに計画を取り直し、確認の途中なら続きのカードを出す。完成・失敗・「入力をやり直す」・期限切れ・404 で消す（通信できないときや、サーバの一時的な失敗のときは残す）。未ログインでの起動時とサインインの直後にも消す | `lib/plans/plan_store.dart` |
+| `plan.purchaseItems.<計画ID>` | 買う品目（サーバは保存しない）。新しい計画から 20 件まで | `lib/plans/plan_store.dart` |
+
+## フォント
+
+日本語フォント（Noto Sans JP の Regular・SemiBold を、JIS 第1・第2水準＋かな・英数・記号に絞ったもの）を同梱している。最初の表示で文字が「□」にならないようにするため。収録範囲・ライセンス・作り直し方は `assets/fonts/README.md`。
 
 ## 手元での確認（モック）
 

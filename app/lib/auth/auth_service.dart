@@ -131,6 +131,9 @@ abstract interface class AuthService {
   /// 確認が済むまでは、元のアドレスでログインする。
   Future<void> requestEmailChange({required String email});
 
+  /// メールアドレスの変更の確認コードを、新しいアドレスへ送り直す。
+  Future<void> resendEmailChangeCode();
+
   /// 確認コードで、メールアドレスの変更を確定する。
   Future<void> confirmEmailChange({required String code});
 }

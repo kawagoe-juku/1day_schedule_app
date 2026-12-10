@@ -6,8 +6,10 @@ import 'package:go_router/go_router.dart';
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../api/generated/api.dart';
+import '../auth/session_controller.dart';
 import '../plans/plan_map_data.dart';
 import '../plans/plan_providers.dart';
+import '../plans/plan_store.dart';
 import '../routing/app_router.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_frame.dart';
@@ -18,11 +20,14 @@ import '../widgets/load_error_view.dart';
 import '../widgets/plan_map.dart';
 import '../widgets/plan_timeline.dart';
 
+/// 地図とタイムラインの見せ方
+enum PlanView { map, balanced, list }
+
 /// 2.2.3 行動計画結果画面。地図・タイムラインを出し、自然文での修正と項目の削除ができる。
 class PlanResultScreen extends ConsumerStatefulWidget {
   const PlanResultScreen({super.key, required this.planId});
 
-  static const title = '行動計画結果';
+  static const title = '行動計画';
   static const reviseMaxLength = 500;
 
   /// 表示する行動計画の ID
@@ -37,6 +42,9 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
 
   /// 修正・削除の応答で受け取った、最新の計画（無ければ、取得した計画を出す）
   Plan? _latest;
+
+  /// 地図を大きく／均等／一覧だけ。この画面を開いている間だけ覚える
+  var _view = PlanView.balanced;
 
   /// 送信中（二重送信を防ぐ）
   bool _busy = false;
@@ -204,7 +212,13 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
   }
 
   /// 計画を出せないとき（見つからない・確認の途中・作れなかった）
-  Widget _buildUnavailable(String message, [List<String> details = const []]) {
+  ///
+  /// [resumeId] があれば、ホームでその計画の確認質問の続きを出す。
+  Widget _buildUnavailable(
+    String message, {
+    List<String> details = const [],
+    int? resumeId,
+  }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -212,7 +226,10 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
         for (final detail in details) Text('・$detail'),
         const SizedBox(height: 16),
         FilledButton(
-          onPressed: () => context.go(AppRoutes.home),
+          onPressed: () async {
+            if (resumeId != null) await PlanStore.setPendingPlanId(resumeId);
+            if (mounted) context.go(AppRoutes.home);
+          },
           child: const Text('ホームへ'),
         ),
       ],
@@ -221,27 +238,41 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
 
   Widget _buildPlan(Plan plan) {
     if (plan.status == PlanStatus.clarifying) {
-      return _buildUnavailable('この計画は確認の途中です。ホームで入力し直してください');
+      // 対象日を過ぎた計画は、ホームでも続けられない
+      if (plan.targetDate.compareTo(jstDate(ref.read(clockProvider)())) < 0) {
+        return _buildUnavailable('この計画は確認の途中のまま、対象日を過ぎました。ホームで入力し直してください');
+      }
+      return _buildUnavailable(
+        'この計画は確認の途中です。ホームで続きの確認に答えてください',
+        resumeId: plan.id,
+      );
     }
     if (plan.status != PlanStatus.completed) {
-      return _buildUnavailable('計画を作れませんでした', plan.warnings);
+      return _buildUnavailable('計画を作れませんでした', details: plan.warnings);
     }
     final wide = MediaQuery.sizeOf(context).width >= AppSizes.wideBreakpoint;
     final mapsKey = ref.watch(googleMapsKeyProvider);
+    final large = _view == PlanView.map;
+    // 「地図」では、画面の高さの約 65% を地図にする
+    final mapHeight = large
+        ? MediaQuery.sizeOf(context).height * 0.65
+        : (wide ? 360.0 : 240.0);
     final map = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (mapsKey.isLoading)
-          SizedBox(height: wide ? 360 : 240)
+        if (_view == PlanView.list)
+          const SizedBox.shrink()
+        else if (mapsKey.isLoading)
+          SizedBox(height: mapHeight)
         else
           PlanMap(
             // 計画が変わったら、表示範囲を合わせ直す
             key: ValueKey(plan.updatedAt),
             data: buildPlanMapData(plan),
-            height: wide ? 360 : 240,
+            height: mapHeight,
             googleMapsKey: mapsKey.value,
           ),
-        const SizedBox(height: 8),
+        if (_view != PlanView.list) const SizedBox(height: 8),
         // 残り時間は準備のみ（値は出さない）
         const Text(
           '残り時間: --:--（準備中）',
@@ -274,9 +305,41 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'タイムライン',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    const Text(
+                      'タイムライン',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    SegmentedButton<PlanView>(
+                      showSelectedIcon: false,
+                      style: const ButtonStyle(
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      segments: const [
+                        ButtonSegment(
+                          value: PlanView.map,
+                          label: Text('地図', key: Key('view-map')),
+                        ),
+                        ButtonSegment(
+                          value: PlanView.balanced,
+                          label: Text('均等', key: Key('view-balanced')),
+                        ),
+                        ButtonSegment(
+                          value: PlanView.list,
+                          label: Text('一覧', key: Key('view-list')),
+                        ),
+                      ],
+                      selected: {_view},
+                      onSelectionChanged: (selected) =>
+                          setState(() => _view = selected.first),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 4),
                 PlanTimeline(
@@ -299,11 +362,15 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
         _buildRevise(plan),
       ],
     );
-    return wide
+    // 広い幅：「地図」は地図2：右1、「均等」は地図を固定幅で並べる。「一覧」は縦に並べる（地図は無い）
+    return wide && _view != PlanView.list
         ? Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SizedBox(width: 420, child: map),
+              if (large)
+                Expanded(flex: 2, child: map)
+              else
+                SizedBox(width: 420, child: map),
               const SizedBox(width: 24),
               Expanded(child: rest),
             ],

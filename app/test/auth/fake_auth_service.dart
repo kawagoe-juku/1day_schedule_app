@@ -135,6 +135,10 @@ class FakeAuthService implements AuthService {
   }
 
   @override
+  Future<void> resendEmailChangeCode() async =>
+      _record('resendEmailChangeCode');
+
+  @override
   Future<void> confirmEmailChange({required String code}) async {
     _record('confirmEmailChange:$code');
     if (code != validCode) {

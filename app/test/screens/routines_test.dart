@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../api/fake_http_adapter.dart';
 import '../helpers.dart';
 
 const _path = '/api/routines';
@@ -284,16 +285,49 @@ void main() {
 
     expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
     expect(find.text('通院'), findsNothing);
-    // 一覧が出るまでは、登録できない
-    FilledButton create() =>
-        tester.widget<FilledButton>(find.byKey(const Key('routine-new')));
-    expect(create().onPressed, isNull);
 
     await tester.tap(find.text(LoadErrorView.retryLabel));
     await tester.pumpAndSettle();
     expect(find.text('通院'), findsOneWidget);
     expect(env.requestsTo(_path), hasLength(2));
-    expect(create().onPressed, isNotNull);
+  });
+
+  testWidgets('取得に失敗していても新規登録でき、保存のあとに一覧を取り直す', (tester) async {
+    final env = await _pump(
+      tester,
+      routines: [_routine(5, '通院')],
+      prepare: (env) => env.recordFailure = _connectionError,
+    );
+    expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
+
+    await _tap(tester, 'routine-new');
+    await _fill(tester, name: '習い事', start: '10:00', end: '11:00');
+    await _tap(tester, 'routine-save');
+    expect(find.text('保存しました'), findsOneWidget);
+    // 登録した1件だけにせず、取り直した一覧を出す
+    expect(find.text('通院'), findsOneWidget);
+    expect(find.text('習い事'), findsOneWidget);
+    expect(env.requestsTo(_path), hasLength(2));
+  });
+
+  testWidgets('保存のあとの取り直しも失敗したら、登録した1件だけにせず、エラーと再試行を出す', (tester) async {
+    final env = await _pump(
+      tester,
+      routines: [_routine(5, '通院')],
+      prepare: (env) => env.recordFailure = _connectionError,
+    );
+    await _tap(tester, 'routine-new');
+    await _fill(tester, name: '習い事', start: '10:00', end: '11:00');
+    // 保存は成功し、そのあとの一覧の取得が失敗する
+    env.recordFailure = (_) {
+      env.recordFailure = _connectionError;
+      return FakeHttpAdapter.jsonResponse(201, _routine(9, '習い事'));
+    };
+    await _tap(tester, 'routine-save');
+    expect(find.text('保存しました'), findsOneWidget);
+    expect(find.text('習い事'), findsNothing);
+    expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
+    expect(find.text(LoadErrorView.retryLabel), findsOneWidget);
   });
 
   testWidgets('保存の 400 は、サーバの文を入力欄の下に出す', (tester) async {

@@ -4,6 +4,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../config/app_config.dart';
+import '../plans/plan_providers.dart';
+import '../plans/plan_store.dart';
 import 'amplify_auth_service.dart';
 import 'auth_service.dart';
 import 'mock_auth_service.dart';
@@ -129,6 +131,8 @@ class SessionController extends Notifier<SessionState> {
         ),
       );
       if (!await _auth.isSignedIn()) {
+        // サインアウトを通らずにログイン情報が消えていたときも、前の利用者の覚え書きを残さない
+        await _forget();
         state = const SessionSignedOut();
       } else if (await _isIdleTooLong()) {
         await _expire();
@@ -177,6 +181,8 @@ class SessionController extends Notifier<SessionState> {
     final outcome = await _auth.signIn(email: email, password: password);
     if (outcome == SignInOutcome.signedIn) {
       state = const SessionLoading();
+      // サインアウトの消去より後に保存が終わった覚え書きも、次の利用者に渡さない
+      await _forget();
       await _enter();
     }
     return outcome;
@@ -193,7 +199,7 @@ class SessionController extends Notifier<SessionState> {
       if (failure.kind == AuthFailureKind.signOutFailed) rethrow;
       // それ以外（サーバ側の取り消しの失敗など）は、端末のログイン情報が消えているので先へ進む
     }
-    await _activity.clear();
+    await _forget();
     state = const SessionSignedOut();
   }
 
@@ -206,8 +212,15 @@ class SessionController extends Notifier<SessionState> {
     } on AuthFailure {
       // 消せなくても、使えないログイン情報が残るだけ。次の起動時にもう一度ここへ来る
     }
-    await _activity.clear();
+    await _forget();
     state = const SessionSignedOut();
+  }
+
+  /// この端末に残した、利用者の覚え書き（最後の操作の時刻・確認の途中の計画・買う品目）を消す。
+  Future<void> _forget() async {
+    await _activity.clear();
+    ref.read(purchaseItemsProvider).clear();
+    await PlanStore.clear();
   }
 
   /// 初回設定が終わったことを反映する（オンボーディングの完了時に呼ぶ）。

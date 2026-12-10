@@ -19,6 +19,7 @@ OAuth クライアントを Google・Microsoft に登録し、その値（クラ
    - 公開ステータス：**テスト**のまま
    - **テストユーザー**：確認に使う Google アカウントを追加する
    - スコープ（データアクセス）：`https://www.googleapis.com/auth/calendar.events.readonly`
+     （Wrike 8.1 の記載 `calendar.readonly` より狭い、予定の読み取りだけのスコープにした。2026-12-09 に確認済み）
 4. 「認証情報」→「認証情報を作成」→「OAuth クライアント ID」。
    - 種類：**ウェブ アプリケーション**
    - 承認済みのリダイレクト URI：`https://dev.super-ai-schedule-app.com/api/integrations/google/callback`
