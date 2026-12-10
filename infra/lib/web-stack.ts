@@ -1,4 +1,11 @@
-import { Annotations, CfnOutput, Duration, Stack, type StackProps } from 'aws-cdk-lib';
+import {
+  Annotations,
+  CfnOutput,
+  CustomResource,
+  Duration,
+  Stack,
+  type StackProps,
+} from 'aws-cdk-lib';
 import type { ICertificate } from 'aws-cdk-lib/aws-certificatemanager';
 import {
   AllowedMethods,
@@ -165,13 +172,25 @@ export class WebStack extends Stack {
       // フォント（.ttf）は別に配置して、種類を付ける。付けないと binary/octet-stream になり、
       // CloudFront が圧縮しない（圧縮するのは font/ttf など、決まった種類だけ）。
       // 互いのファイルを消さないよう、どちらも相手の分を対象から外す（外したものは prune でも消えない）
-      new BucketDeployment(this, 'DeployWeb', { ...deployment, exclude: [FONT_FILES] });
-      new BucketDeployment(this, 'DeployWebFonts', {
+      const web = new BucketDeployment(this, 'DeployWeb', {
+        ...deployment,
+        exclude: [FONT_FILES],
+      });
+      const fonts = new BucketDeployment(this, 'DeployWebFonts', {
         ...deployment,
         exclude: ['*'],
         include: [FONT_FILES],
         contentType: 'font/ttf',
       });
+      // フォントを先に置く。新しい画面が、まだ無いフォントを取りに行く瞬間を作らない。
+      // 配置どうしを丸ごと依存させると、共用の Lambda レイヤーを挟んで循環するので、
+      // 実際にファイルを置くカスタムリソースどうしだけをつなぐ。
+      const copy = (d: BucketDeployment) =>
+        d.node.children.find((c) => c instanceof CustomResource);
+      const webCopy = copy(web);
+      const fontsCopy = copy(fonts);
+      if (!webCopy || !fontsCopy) throw new Error('配置のカスタムリソースが見つかりません');
+      webCopy.node.addDependency(fontsCopy);
     }
 
     new CfnOutput(this, 'WebUrl', { value: `https://${appDomain}` });

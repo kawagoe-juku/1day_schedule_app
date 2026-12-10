@@ -219,6 +219,13 @@ describe('WebStack', () => {
         Include: ['*.ttf'],
         SystemMetadata: { 'content-type': 'font/ttf' },
       });
+      // フォントを先に置く（新しい画面が、まだ無いフォントを取りに行かないように）
+      const copies = t.findResources('Custom::CDKBucketDeployment');
+      const fontsId = Object.keys(copies).find((id) => id.startsWith('DeployWebFonts'));
+      const webId = Object.keys(copies).find((id) => !id.startsWith('DeployWebFonts'));
+      expect(fontsId).toBeDefined();
+      expect(copies[webId ?? '']?.DependsOn).toContain(fontsId);
+      expect(copies[fontsId ?? '']?.DependsOn ?? []).not.toContain(webId);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
