@@ -33,6 +33,9 @@ import { PROJECT, type StageConfig } from './config.js';
 /** Flutter Web のビルド成果物（`flutter build web` の出力先） */
 const DEFAULT_WEB_BUILD_DIR = join(REPO_ROOT, 'app/build/web');
 
+/** 画面ファイルのうち、フォント（同梱の日本語フォント。`app/assets/fonts`） */
+const FONT_FILES = '*.ttf';
+
 /**
  * 画面のパス（拡張子のない URL）を /index.html に読み替える（Flutter のページ遷移後の再読み込み対策）。
  * 既定の振り分け（S3）にだけ付けるので、/api・/agent の 404 は画面に置き換わらない。
@@ -151,13 +154,23 @@ export class WebStack extends Stack {
         `画面ファイル（${webBuildDir}）がないため S3 へ配置しません。先に flutter build web を実行してください`,
       );
     } else if (webBuildDir !== false) {
-      new BucketDeployment(this, 'DeployWeb', {
+      const deployment = {
         sources: [Source.asset(webBuildDir)],
         destinationBucket: this.bucket,
         distribution: this.distribution,
         distributionPaths: ['/*'],
         prune: true,
         memoryLimit: 512,
+      };
+      // フォント（.ttf）は別に配置して、種類を付ける。付けないと binary/octet-stream になり、
+      // CloudFront が圧縮しない（圧縮するのは font/ttf など、決まった種類だけ）。
+      // 互いのファイルを消さないよう、どちらも相手の分を対象から外す（外したものは prune でも消えない）
+      new BucketDeployment(this, 'DeployWeb', { ...deployment, exclude: [FONT_FILES] });
+      new BucketDeployment(this, 'DeployWebFonts', {
+        ...deployment,
+        exclude: ['*'],
+        include: [FONT_FILES],
+        contentType: 'font/ttf',
       });
     }
 

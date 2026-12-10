@@ -196,14 +196,28 @@ describe('WebStack', () => {
     }
   });
 
-  it('画面ファイルはビルド済みのときだけ配置し、キャッシュを消す', () => {
+  it('画面ファイルはビルド済みのときだけ配置し、キャッシュを消す。フォントは種類を付けて別に配置する', () => {
     expect(Object.keys(synth('dev').findResources('Custom::CDKBucketDeployment'))).toHaveLength(0);
     const dir = mkdtempSync(join(tmpdir(), 'web-'));
     try {
       writeFileSync(join(dir, 'index.html'), '<html></html>');
-      synth('dev', dir).hasResourceProperties('Custom::CDKBucketDeployment', {
+      const t = synth('dev', dir);
+      t.resourceCountIs('Custom::CDKBucketDeployment', 2);
+      // フォント以外。フォントは対象から外す（prune でも消さない）
+      t.hasResourceProperties('Custom::CDKBucketDeployment', {
         Prune: true,
         DistributionPaths: ['/*'],
+        Exclude: ['*.ttf'],
+        Include: Match.absent(),
+        SystemMetadata: Match.absent(),
+      });
+      // フォントだけ。CloudFront が圧縮する種類（font/ttf）を付ける
+      t.hasResourceProperties('Custom::CDKBucketDeployment', {
+        Prune: true,
+        DistributionPaths: ['/*'],
+        Exclude: ['*'],
+        Include: ['*.ttf'],
+        SystemMetadata: { 'content-type': 'font/ttf' },
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
