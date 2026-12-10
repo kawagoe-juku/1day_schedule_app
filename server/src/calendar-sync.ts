@@ -121,8 +121,7 @@ export function createCalendarDeps(
   };
 }
 
-/** 解除・退会のとき、連携先での許可の取り消し（復号を含む）を待つ時間の上限 */
-export const REVOKE_TIMEOUT_MS = 3000;
+export { REVOKE_TIMEOUT_MS } from './adapters/calendar-provider.js';
 
 /**
  * 期限つきで実行する。時間内に終われば true。

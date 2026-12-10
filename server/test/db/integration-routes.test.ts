@@ -698,7 +698,7 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     expect(await t.linked()).toBe(0);
   });
 
-  it('取り消し（復号を含む）の応答が返らなくても、3秒で打ち切って解除する', async () => {
+  it('取り消し（復号を含む）の応答が返らなくても、10秒で打ち切って解除する', async () => {
     const t = await setup();
     await t.connect();
     // KMS が応答しない
@@ -706,22 +706,22 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
     const startedAt = Date.now();
     expect((await t.call('DELETE', '/api/integrations/google')).statusCode).toBe(204);
     const elapsed = Date.now() - startedAt;
-    expect(elapsed).toBeGreaterThanOrEqual(2900);
-    expect(elapsed).toBeLessThan(4500);
+    expect(elapsed).toBeGreaterThanOrEqual(9900);
+    expect(elapsed).toBeLessThan(11_500);
     expect(await t.linked()).toBe(0);
     expect(t.provider.revoked).toEqual([]);
     expect(t.logs()).toContain('"reason":"timeout"');
-  }, 10_000);
+  }, 20_000);
 
   it.each([
     ['解除', '/api/integrations/google'],
     ['退会', '/api/account'],
   ])(
-    '%s：復号が期限（3秒）より遅れて終わっても、そのあとで取り消しを呼ばない（その間の再連携の許可を消さない）',
+    '%s：復号が期限（10秒）より遅れて終わっても、そのあとで取り消しを呼ばない（その間の再連携の許可を消さない）',
     async (_name, url) => {
       const t = await setup();
       await t.connect();
-      t.cipherState.decryptDelayMs = 3300;
+      t.cipherState.decryptDelayMs = 10_300;
       expect((await t.call('DELETE', url)).statusCode).toBe(204);
       expect(await t.linked()).toBe(0);
       // 遅れていた復号が終わるまで待つ
@@ -735,7 +735,7 @@ describe('DELETE /api/integrations/{provider}（解除）', () => {
       expect((await t.call('DELETE', url)).statusCode).toBe(204);
       expect(t.provider.revoked).toEqual(['REFRESH-TOKEN-VALUE']);
     },
-    15_000,
+    40_000,
   );
 
   it('解除のあと、もう一度連携できる。連携日時は新しくなり、エラーの状態も戻る（IT-138）', async () => {
@@ -1032,18 +1032,18 @@ describe('計画生成・退会とのつながり', () => {
     }
   });
 
-  it('退会：取り消しの応答が返らなくても、3秒で打ち切って退会を続ける', async () => {
+  it('退会：取り消しの応答が返らなくても、10秒で打ち切って退会を続ける', async () => {
     const t = await setup();
     await t.connect('google');
     t.provider.client.revoke = () => new Promise(() => {});
     const startedAt = Date.now();
     expect((await t.call('DELETE', '/api/account')).statusCode).toBe(204);
     const elapsed = Date.now() - startedAt;
-    expect(elapsed).toBeGreaterThanOrEqual(2900);
-    expect(elapsed).toBeLessThan(4500);
+    expect(elapsed).toBeGreaterThanOrEqual(9900);
+    expect(elapsed).toBeLessThan(11_500);
     expect(await t.linked()).toBe(0);
     expect(t.logs()).toContain('"reason":"timeout"');
-  }, 10_000);
+  }, 20_000);
 });
 
 describe('OAuth クライアントが未登録の環境（実物の組み立て）', () => {
