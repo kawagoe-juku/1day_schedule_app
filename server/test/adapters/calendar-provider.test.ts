@@ -6,7 +6,7 @@ import {
 } from '../../src/adapters/calendar-provider.js';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { mockCalendarProvider } from '../../src/adapters/mock.js';
-import { createFakeFetch, hang, json, status } from '../helpers/fake-fetch.js';
+import { createFakeFetch, hang, json, status, type Responder } from '../helpers/fake-fetch.js';
 
 const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
 const GOOGLE_EVENTS = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
@@ -408,6 +408,41 @@ describe('取り消し', () => {
 });
 
 describe('取り消しの打ち切り', () => {
+  it('取り消しは、予定の取得用の短い打ち切り（http.timeoutMs）では切らない。取得・更新は短い打ち切りで切る', async () => {
+    const api = createFakeFetch();
+    const google = createGoogleCalendar(client, { fetch: api.fetch, retries: 0, timeoutMs: 50 });
+    /** 150ms 遅れて返す（その前に打ち切られたら、本物の fetch と同じように失敗する） */
+    const slow =
+      (response: () => Response): Responder =>
+      (call) =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve(response()), 150);
+          call.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(call.signal.reason);
+          });
+        });
+    api.on(
+      'POST',
+      GOOGLE_REVOKE,
+      slow(() => status(200)),
+    );
+    api.on(
+      'GET',
+      GOOGLE_EVENTS,
+      slow(() => json({ items: [] })),
+    );
+    api.on(
+      'POST',
+      GOOGLE_TOKEN,
+      slow(() => tokenResponse()),
+    );
+
+    await expect(google.revoke!('REFRESH')).resolves.toBeUndefined();
+    await expect(google.listEvents('ACCESS', FROM, TO)).rejects.toMatchObject({ kind: 'timeout' });
+    await expect(google.refresh('REFRESH')).rejects.toMatchObject({ kind: 'timeout' });
+  });
+
   it('打ち切り済みの合図では、取り消しの要求を送らない。途中で打ち切ると中断し、再試行しない', async () => {
     const api = createFakeFetch();
     const google = createGoogleCalendar(client, { fetch: api.fetch, retries: 2 });
