@@ -83,7 +83,7 @@ export async function accountRoutes(
               }
             }),
           );
-        // 全体で3秒まで待つ（期限のあとは、取り消しの要求を送らない・中断する）
+        // 全体で10秒まで待つ（期限のあとは、取り消しの要求を送らない・中断する）
         if (!(await withinDeadline(revoking, REVOKE_TIMEOUT_MS))) {
           request.log.warn({ reason: 'timeout' }, 'calendar token revoke failed');
         }

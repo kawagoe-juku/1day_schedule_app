@@ -41,6 +41,9 @@ export interface CalendarProviderClient {
   revoke?(token: string, signal?: AbortSignal): Promise<void>;
 }
 
+/** 解除・退会のとき、連携先での許可の取り消し（復号を含む）を待つ時間の上限 */
+export const REVOKE_TIMEOUT_MS = 10_000;
+
 /** トークンが連携先に拒否された（利用者が許可を取り消した・期限が切れた）。再連携が必要 */
 export class TokenRejectedError extends Error {
   constructor() {
@@ -237,7 +240,8 @@ function createProvider(
                 schema: z.unknown(),
                 signal,
               },
-              http,
+              // 取り消しは、全体の期限（signal）まで待つ。予定の取得用の短い打ち切りでは切らない
+              { ...http, timeoutMs: REVOKE_TIMEOUT_MS },
             );
           },
         }

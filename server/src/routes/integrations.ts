@@ -225,7 +225,7 @@ export async function integrationRoutes(
   );
 
   /**
-   * 解除。連携先での取り消し（Google だけ。失敗しても・3秒を超えても続ける）→ 行（トークンも、予定も CASCADE で消える）の順
+   * 解除。連携先での取り消し（Google だけ。失敗しても・10秒を超えても続ける）→ 行（トークンも、予定も CASCADE で消える）の順
    */
   app.delete('/api/integrations/:provider', async (request, reply) => {
     if (!request.user) throw unauthorized();
