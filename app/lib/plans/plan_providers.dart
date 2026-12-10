@@ -81,6 +81,13 @@ String hhmm(DateTime time) {
   return '${two(jst.hour)}:${two(jst.minute)}';
 }
 
+/// 日本時間の今日（`YYYY-MM-DD`。計画の対象日と比べる）。
+String jstDate(DateTime now) {
+  final jst = now.toUtc().add(const Duration(hours: 9));
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${jst.year}-${two(jst.month)}-${two(jst.day)}';
+}
+
 /// 409 の理由（`HOME_NOT_SET`・`TOKEN_MISMATCH` など）。409 でなければ null。
 String? conflictReason(ApiException failure) =>
     failure.kind == ApiErrorKind.conflict

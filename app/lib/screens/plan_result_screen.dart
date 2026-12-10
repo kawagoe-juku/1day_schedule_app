@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../api/generated/api.dart';
+import '../auth/session_controller.dart';
 import '../plans/plan_map_data.dart';
 import '../plans/plan_providers.dart';
 import '../plans/plan_store.dart';
@@ -237,6 +238,10 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
 
   Widget _buildPlan(Plan plan) {
     if (plan.status == PlanStatus.clarifying) {
+      // 対象日を過ぎた計画は、ホームでも続けられない
+      if (plan.targetDate.compareTo(jstDate(ref.read(clockProvider)())) < 0) {
+        return _buildUnavailable('この計画は確認の途中のまま、対象日を過ぎました。ホームで入力し直してください');
+      }
       return _buildUnavailable(
         'この計画は確認の途中です。ホームで続きの確認に答えてください',
         resumeId: plan.id,

@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import '../api/api_client.dart';
 import '../api/api_exception.dart';
 import '../api/generated/api.dart';
+import '../auth/session_controller.dart';
 import '../plans/plan_providers.dart';
 import '../plans/plan_store.dart';
 import '../routing/app_router.dart';
@@ -76,8 +77,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           timeout: HomeScreen.restoreTimeout,
         );
         if (!mounted) return;
+        // 対象日を過ぎた計画は、回答しても続けられない（PLAN_EXPIRED）ので、出さずに忘れる
+        final today = jstDate(ref.read(clockProvider)());
         if (plan.status == PlanStatus.clarifying &&
-            plan.clarification != null) {
+            plan.clarification != null &&
+            plan.targetDate.compareTo(today) >= 0) {
           // 「入力をやり直す」で、元の入力文から直せるようにする
           _input.text = plan.inputText;
           _clarifying = plan;

@@ -378,6 +378,21 @@ void main() {
     expect(await PlanStore.pendingPlanId(), 12);
   });
 
+  testWidgets('確認の途中のまま対象日を過ぎた計画は、続きへ案内しない', (tester) async {
+    await _pump(
+      tester,
+      plan: {
+        ...planJson(status: 'clarifying', clarification: clarificationJson()),
+        'targetDate': '2026-11-10',
+      },
+    );
+    expect(find.textContaining('対象日を過ぎました'), findsOneWidget);
+    await tester.tap(find.text('ホームへ'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('home-input')), findsOneWidget);
+    expect(await PlanStore.pendingPlanId(), isNull);
+  });
+
   testWidgets('再読み込みのあとも、ブラウザに残した買う品目を出し、修正のときに送る', (tester) async {
     final env = TestEnvironment()..addUser(signedIn: true);
     env.stored['plan.purchaseItems.12'] =

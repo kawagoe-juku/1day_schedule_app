@@ -13,13 +13,23 @@ abstract final class PlanStore {
   /// 買う品目を残しておく計画の数（新しい計画から）
   static const maxPurchaseItemPlans = 20;
 
+  /// いまブラウザに残っている内容を読み直してから返す。
+  ///
+  /// `SharedPreferences` はタブごとに値を覚えているので、読み直さないと、ほかのタブが後から
+  /// 残した値が見えない（ログアウトで消し残す・古い値を読む）。
+  static Future<SharedPreferences> _prefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    return prefs;
+  }
+
   /// 確認質問の途中の計画 ID（無ければ null）
   static Future<int?> pendingPlanId() async =>
-      (await SharedPreferences.getInstance()).getInt(_pendingKey);
+      (await _prefs()).getInt(_pendingKey);
 
   /// 確認質問の途中の計画 ID を覚える。null なら忘れる。
   static Future<void> setPendingPlanId(int? id) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs();
     await (id == null
         ? prefs.remove(_pendingKey)
         : prefs.setInt(_pendingKey, id));
@@ -27,9 +37,7 @@ abstract final class PlanStore {
 
   /// 計画の買う品目（残っていない・読めないなら null）
   static Future<List<PlanPurchaseItemsItem>?> purchaseItems(int planId) async {
-    final json = (await SharedPreferences.getInstance()).getString(
-      '$_itemsPrefix$planId',
-    );
+    final json = (await _prefs()).getString('$_itemsPrefix$planId');
     if (json == null) return null;
     try {
       return [
@@ -46,7 +54,7 @@ abstract final class PlanStore {
     int planId,
     List<PlanPurchaseItemsItem> items,
   ) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs();
     await prefs.setString('$_itemsPrefix$planId', jsonEncode(items));
     // 計画 ID は新しいほど大きい
     final ids = [
@@ -60,7 +68,7 @@ abstract final class PlanStore {
   }
 
   static Future<void> clear() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefs();
     for (final key in prefs.getKeys().toList()) {
       if (key == _pendingKey || key.startsWith(_itemsPrefix)) {
         await prefs.remove(key);

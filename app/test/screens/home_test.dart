@@ -487,6 +487,32 @@ void main() {
       expect(currentLocation(tester), '/plans/12');
     });
 
+    testWidgets('対象日が今日の計画は、続きの確認カードを出す', (tester) async {
+      await reopen(
+        tester,
+        (r) => planResponse(r, {
+          ..._clarifying(clarificationJson()),
+          'targetDate': '2026-11-11',
+        }),
+      );
+      expect(find.byKey(const Key('clarify-answer')), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('対象日を過ぎた計画は、確認カードを出さず、ID を忘れて通常入力を出す', (tester) async {
+      final env = await reopen(
+        tester,
+        (r) => planResponse(r, {
+          ..._clarifying(clarificationJson()),
+          'targetDate': '2026-11-10',
+        }),
+      );
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(find.byKey(const Key('clarify-answer')), findsNothing);
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(posts(env), isEmpty);
+    });
+
     testWidgets('再開したカードで「入力をやり直す」と、元の入力文に戻って ID を忘れる', (tester) async {
       await reopen(
         tester,

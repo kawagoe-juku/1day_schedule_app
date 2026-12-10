@@ -2,6 +2,7 @@ import 'package:ai_schedule_app/api/generated/api.dart';
 import 'package:ai_schedule_app/plans/plan_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -30,6 +31,27 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('plan.purchaseItems.5', '壊れた値');
     expect(await PlanStore.purchaseItems(5), isNull);
+  });
+
+  test('ほかのタブが後から残した値も、読める・clear で消える', () async {
+    // このタブが値を覚えたあとで、ほかのタブがブラウザに直接残した状態にする
+    await PlanStore.setPendingPlanId(3);
+    final store = SharedPreferencesStorePlatform.instance;
+    await store.setValue('Int', 'flutter.home.pendingPlanId', 7);
+    await store.setValue(
+      'String',
+      'flutter.plan.purchaseItems.7',
+      '[{"sourceId":"s1","items":["パン"]}]',
+    );
+
+    expect(await PlanStore.pendingPlanId(), 7);
+    expect((await PlanStore.purchaseItems(7))?.single.items, ['パン']);
+
+    await store.setValue('String', 'flutter.plan.purchaseItems.8', '[]');
+    await PlanStore.clear();
+    final left = await store.getAll();
+    expect(left.keys.where((key) => key.contains('plan')), isEmpty);
+    expect(left.containsKey('flutter.home.pendingPlanId'), isFalse);
   });
 
   test('clear は、計画の覚え書きだけを消す', () async {
