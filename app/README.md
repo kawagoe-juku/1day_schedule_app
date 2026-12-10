@@ -111,7 +111,7 @@ try {
 | キー | 内容 | 場所 |
 | --- | --- | --- |
 | `session.lastActiveAt` | 最後に操作した時刻（無操作24時間の判定） | `lib/auth/session_controller.dart` |
-| `home.pendingPlanId` | 確認質問の途中の計画 ID。ホームを開いたときに計画を取り直し、確認の途中なら続きのカードを出す。完成・失敗・「入力をやり直す」・期限切れ・404 で消す（通信できないだけなら残す） | `lib/plans/plan_store.dart` |
+| `home.pendingPlanId` | 確認質問の途中の計画 ID。ホームを開いたときに計画を取り直し、確認の途中なら続きのカードを出す。完成・失敗・「入力をやり直す」・期限切れ・404 で消す（通信できないときや、サーバの一時的な失敗のときは残す）。未ログインでの起動時とサインインの直後にも消す | `lib/plans/plan_store.dart` |
 | `plan.purchaseItems.<計画ID>` | 買う品目（サーバは保存しない）。新しい計画から 20 件まで | `lib/plans/plan_store.dart` |
 
 ## フォント
