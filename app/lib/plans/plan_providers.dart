@@ -12,13 +12,16 @@ import 'plan_store.dart';
 /// 計画の API（生成・回答・修正・項目の削除）を待つ時間の上限（要件：15秒）。サーバは13秒で打ち切る。
 const planRequestTimeout = Duration(seconds: 15);
 
-/// 計画の API を呼び、[planRequestTimeout] で打ち切る（通信も取り消す）。
+/// 計画の API を呼び、[timeout]（既定は [planRequestTimeout]）で打ち切る（通信も取り消す）。
 ///
 /// 通信ライブラリの待ち時間はブラウザでは接続と受信の合計で数えるので、ここで全体を計る。
-Future<Plan> runPlanRequest(Future<Plan> Function(CancelToken token) call) {
+Future<Plan> runPlanRequest(
+  Future<Plan> Function(CancelToken token) call, {
+  Duration timeout = planRequestTimeout,
+}) {
   final token = CancelToken();
   return call(token).timeout(
-    planRequestTimeout,
+    timeout,
     onTimeout: () {
       token.cancel();
       throw const ApiException(

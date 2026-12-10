@@ -22,6 +22,9 @@ class HomeScreen extends ConsumerStatefulWidget {
   static const title = 'ホーム';
   static const inputMaxLength = 500;
 
+  /// 確認の途中だった計画の取り直しを待つ時間の上限（超えたら通常入力を出す）
+  static const restoreTimeout = Duration(seconds: 5);
+
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
@@ -70,6 +73,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       try {
         final plan = await runPlanRequest(
           (token) => _plans.getPlan(planId: id, cancelToken: token),
+          timeout: HomeScreen.restoreTimeout,
         );
         if (!mounted) return;
         if (plan.status == PlanStatus.clarifying &&
@@ -81,9 +85,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           await PlanStore.setPendingPlanId(null);
         }
       } on Object catch (error) {
-        // 通信できないだけなら残し、次に開いたときにもう一度確かめる
-        const temporary = {ApiErrorKind.network, ApiErrorKind.timeout};
-        if (!temporary.contains(ApiException.from(error).kind)) {
+        // 計画が無い（404）ときだけ忘れる。ほかの失敗（通信・サーバの一時的な失敗）は残し、次に開いたときにもう一度確かめる
+        if (ApiException.from(error).kind == ApiErrorKind.notFound) {
           await PlanStore.setPendingPlanId(null);
         }
       }

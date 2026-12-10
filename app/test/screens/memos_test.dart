@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../api/fake_http_adapter.dart';
 import '../helpers.dart';
 
 const _path = '/api/memos';
@@ -300,6 +301,25 @@ void main() {
     expect(find.text('卵'), findsOneWidget);
     expect(find.text('電池'), findsOneWidget);
     expect(env.requestsTo(_path, method: 'GET'), hasLength(2));
+  });
+
+  testWidgets('保存のあとの取り直しも失敗したら、作った1件だけにせず、エラーと再試行を出す', (tester) async {
+    final env = await _pump(
+      tester,
+      memos: [_memo(5, '卵')],
+      prepare: (env) => env.recordFailure = _connectionError,
+    );
+    await _tap(tester, 'memo-new');
+    // 保存は成功し、そのあとの一覧の取得が失敗する
+    env.recordFailure = (_) {
+      env.recordFailure = _connectionError;
+      return FakeHttpAdapter.jsonResponse(201, _memo(9, '電池'));
+    };
+    await _write(tester, '電池');
+    expect(find.text('保存しました'), findsOneWidget);
+    expect(find.text('電池'), findsNothing);
+    expect(find.text(LoadErrorView.defaultMessage), findsOneWidget);
+    expect(find.text(LoadErrorView.retryLabel), findsOneWidget);
   });
 
   testWidgets('保存で通信できなければ、フォームの下にエラーと再試行を出す。入力は残る', (tester) async {

@@ -131,6 +131,8 @@ class SessionController extends Notifier<SessionState> {
         ),
       );
       if (!await _auth.isSignedIn()) {
+        // サインアウトを通らずにログイン情報が消えていたときも、前の利用者の覚え書きを残さない
+        await _forget();
         state = const SessionSignedOut();
       } else if (await _isIdleTooLong()) {
         await _expire();
@@ -179,6 +181,8 @@ class SessionController extends Notifier<SessionState> {
     final outcome = await _auth.signIn(email: email, password: password);
     if (outcome == SignInOutcome.signedIn) {
       state = const SessionLoading();
+      // サインアウトの消去より後に保存が終わった覚え書きも、次の利用者に渡さない
+      await _forget();
       await _enter();
     }
     return outcome;

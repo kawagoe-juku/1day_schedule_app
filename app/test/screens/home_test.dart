@@ -514,6 +514,58 @@ void main() {
       expect(await PlanStore.pendingPlanId(), isNull);
     });
 
+    testWidgets('サーバの一時的な失敗（502）では、通常入力を出し、ID は残す', (tester) async {
+      await reopen(
+        tester,
+        (r) =>
+            errorResponse(502, 'EXTERNAL_SERVICE_ERROR', '外部サービスの呼び出しに失敗しました'),
+      );
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('取り直しは 5 秒で打ち切り、通常入力を出す。ID は残す', (tester) async {
+      final start = tester.binding.clock.now();
+      await reopen(tester, (r) => Completer<ResponseBody>().future);
+      expect(find.byKey(const Key('home-input')), findsOneWidget);
+      // 計画の API の上限（15 秒）までは待たない
+      expect(
+        tester.binding.clock.now().difference(start),
+        lessThan(planRequestTimeout),
+      );
+      expect(await PlanStore.pendingPlanId(), 12);
+    });
+
+    testWidgets('未ログインで開いたとき・サインインの直後に、残っていた覚え書きを消す', (tester) async {
+      final env = TestEnvironment()..addUser();
+      env.stored['home.pendingPlanId'] = 12;
+      env.stored['plan.purchaseItems.12'] =
+          '[{"sourceId":"s1","items":["カレーの食材"]}]';
+      await pumpApp(tester, env: env);
+      expectScreen('ログイン');
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(await PlanStore.purchaseItems(12), isNull);
+
+      // サインアウトの消去より後に、保存が終わった場合
+      await PlanStore.savePurchaseItems(12, const []);
+      await enter(tester, 'auth-email', testEmail);
+      await enter(tester, 'auth-password', testPassword);
+      await tapKey(tester, 'auth-submit');
+      expectScreen('ホーム');
+      expect(await PlanStore.purchaseItems(12), isNull);
+    });
+
+    testWidgets('無操作のまま24時間たっていたら、覚え書きも消す', (tester) async {
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.stored['home.pendingPlanId'] = 12;
+      env.stored['plan.purchaseItems.12'] = '[]';
+      env.activity.value = env.now.subtract(sessionIdleTimeout);
+      await pumpApp(tester, env: env);
+      expectScreen('ログイン');
+      expect(await PlanStore.pendingPlanId(), isNull);
+      expect(await PlanStore.purchaseItems(12), isNull);
+    });
+
     testWidgets('通信できないときは、通常入力を出し、ID は残す', (tester) async {
       await reopen(
         tester,
