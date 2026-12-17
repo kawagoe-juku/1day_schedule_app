@@ -166,6 +166,16 @@ describe('判定', () => {
     expect(statusOf(judge(withRate(84), 'full', baseline), '内容（読み取り）')).toBe('fail');
   });
 
+  it('内容：境界ちょうど（基準 40%・候補 35%）は、小数の誤差があっても合格', () => {
+    // 0.4 - 0.05 は 0.35000000000000003 になり、そのまま比べると 35% が不合格になる
+    expect(0.4 - 0.05).toBeGreaterThan(0.35);
+    const at35 = [...many(7), ...many(13, { problems: [{ field: 'items', message: 'x' }] })];
+    const baseline = { interpret: 0.4, decide: 1 };
+    expect(statusOf(judge(at35, 'full', baseline), '内容（読み取り）')).toBe('pass');
+    const at30 = [...many(6), ...many(14, { problems: [{ field: 'items', message: 'x' }] })];
+    expect(statusOf(judge(at30, 'full', baseline), '内容（読み取り）')).toBe('fail');
+  });
+
   it('基準のモデルの結果が無ければ、内容は判定なし（ほかが合格なら総合は合格）', () => {
     const result = judge(good, 'full', null);
     expect(statusOf(result, '内容（読み取り）')).toBe('none');
@@ -221,6 +231,7 @@ describe('レポート', () => {
       model('cheap', 'candidate', 0.1),
       model('mid', 'candidate', 1),
     ],
+    plannedPerModel: 43,
     records: [...runsOf('base', 0.03), ...runsOf('cheap', 0.001), ...runsOf('mid', 0.01)],
     unavailable: [],
     aborted: false,
@@ -340,6 +351,96 @@ describe('レポート', () => {
     expect(markdown).toContain('- gone：http 404 ResourceNotFoundException');
     expect(markdown).toContain('費用の上限で中断した');
     expect(summary.models.map((m) => m.id)).toEqual(['base', 'cheap']);
+  });
+
+  it('流し終えていないモデルは、総合を「参考（途中まで）」にして、最安の候補にしない', () => {
+    const partial = runsOf('cheap', 0.001).slice(0, 40);
+    const { markdown, summary } = buildReport(
+      result({ records: [...runsOf('base', 0.03), ...partial, ...runsOf('mid', 0.01)] }),
+    );
+    const cheap = summary.models.find((m) => m.id === 'cheap')!;
+    expect(cheap).toMatchObject({ overall: 'reference', incomplete: true });
+    // 基準ごとの合否は、そのまま出す
+    expect(cheap.criteria.find((c) => c.name === '形')?.status).toBe('pass');
+    expect(markdown).toContain('| CHEAP | 参考（途中まで） |');
+    expect(summary.cheapest).toBe('mid');
+    expect(summary.models.filter((m) => m.id !== 'cheap').map((m) => m.incomplete)).toEqual([
+      false,
+      false,
+    ]);
+  });
+
+  it('中断した実行では、合格のモデルがあっても結論に最安を出さない（理由ごとの文を出す）', () => {
+    const base = {
+      models: [model('base', 'baseline', 3), model('cheap', 'candidate', 0.1)],
+      records: [...runsOf('base', 0.03), ...runsOf('cheap', 0.001)],
+      aborted: true,
+    };
+    const { markdown, summary } = buildReport(result({ ...base, stopped: 'budget' }));
+    expect(summary.models.map((m) => m.overall)).toEqual(['pass', 'pass']);
+    expect(summary.cheapest).toBeNull();
+    expect(summary.stopped).toBe('budget');
+    expect(markdown).toContain('- 中断のため判定なし');
+    expect(markdown).not.toContain('最も安いのは');
+    expect(markdown).not.toContain('- 合格なし');
+    expect(markdown).toContain('**費用の上限で中断した（以下は途中までの結果）**');
+    const lineOf = (stopped: string) => buildReport(result({ ...base, stopped })).markdown;
+    expect(lineOf('auth')).toContain(
+      'AWS へつながらない（認証切れの可能性）。`aws sso login` のあとでやり直す',
+    );
+    expect(lineOf('interrupted')).toContain('手動で中断した');
+    expect(lineOf('error: TypeError')).toContain('想定外のエラーで中断した（error: TypeError）');
+  });
+
+  it('費用の平均は、usage のある呼び出しだけで出す（失敗が混ざっても変わらない）', () => {
+    const failed = (kind: 'interpret' | 'decide', usd: number) =>
+      record({
+        kind,
+        outcome: usd === 0 ? 'http' : 'timeout',
+        usd,
+        graded: false,
+        inputTokens: undefined,
+        outputTokens: undefined,
+      });
+    const clean = [record({ usd: 0.01 }), record({ kind: 'decide', usd: 0.03 })];
+    const mixed = [...clean, failed('interpret', 0), failed('interpret', 0.5), failed('decide', 0)];
+    expect(costPerPlan(mixed)).toBeCloseTo(costPerPlan(clean), 12);
+    expect(costPerPlan(clean)).toBeCloseTo(0.04, 12);
+    expect(summarize(mixed).avgUsd).toBeCloseTo(0.02, 12);
+    // 合計には、時間切れの確保額も入れる
+    expect(summarize(mixed).usd).toBeCloseTo(0.54, 12);
+  });
+
+  it('基準のモデルが使えなかったときは、比べない（内容は判定なし、費用の比は「－」）', () => {
+    const firstFailure = record({
+      model: 'base',
+      outcome: 'http',
+      status: 404,
+      usd: 0,
+      graded: false,
+    });
+    const { markdown, summary } = buildReport(
+      result({
+        models: [model('base', 'baseline', 3), model('cheap', 'candidate', 0.1)],
+        records: [firstFailure, ...runsOf('cheap', 0.001)],
+        unavailable: [{ model: 'base', detail: 'http 404' }],
+      }),
+    );
+    const cheap = summary.models[0]!;
+    expect(cheap.id).toBe('cheap');
+    expect(cheap.criteria.filter((c) => c.name.startsWith('内容')).map((c) => c.status)).toEqual([
+      'none',
+      'none',
+    ]);
+    expect(markdown).toMatch(/\| CHEAP \|.*\| \$0\.0020 \| － \|/);
+  });
+
+  it('レポートに、件数違いと表記の揺れの数え方を注記する', () => {
+    const { markdown } = buildReport(result());
+    expect(markdown).toContain(
+      '用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える',
+    );
+    expect(markdown).toContain('場所は表記の違い（東京駅／JR東京駅）も数える');
   });
 
   it('動作確認では、結論を出さない', () => {

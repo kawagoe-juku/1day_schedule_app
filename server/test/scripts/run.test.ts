@@ -7,6 +7,7 @@ import { buildReport } from '../../scripts/verify/report.js';
 import {
   countCalls,
   DEFAULTS,
+  MAX_CONSECUTIVE_FAILURES,
   planTasks,
   readSettings,
   run,
@@ -285,7 +286,7 @@ describe('run', () => {
       options(send, { models: [model('base'), model('cheap', 0.1)], capUsd: 0.5, concurrency: 1 }),
     );
     expect(exitCode).toBe(2);
-    expect(result.aborted).toBe(true);
+    expect(result).toMatchObject({ aborted: true, stopped: 'budget', plannedPerModel: 18 });
     // 1回 約 0.1215 USD。4回で 0.486、5回目は確保できない
     expect(requests).toHaveLength(4);
     expect(result.records).toHaveLength(4);
@@ -308,6 +309,12 @@ describe('run', () => {
     expect(result.unavailable).toEqual([
       { model: 'gone', detail: 'bedrock.interpret failed: http 404 (ResourceNotFoundException)' },
     ]);
+    // 課金されない失敗は 0 USD
+    expect(result.records.find((r) => r.model === 'gone')).toMatchObject({ status: 404, usd: 0 });
+    expect(result.spentUsd).toBeCloseTo(
+      result.records.filter((r) => r.model === 'cheap').reduce((total, r) => total + r.usd, 0),
+      10,
+    );
     // エラーの文（入力を含み得る）は残さない
     expect(JSON.stringify(result)).not.toContain('入力の一部');
     const { markdown, summary } = buildReport(result);
@@ -370,6 +377,138 @@ describe('run', () => {
     expect(invalid).toMatchObject({ outcome: 'invalid_response', inputTokens: 500, graded: false });
     expect(invalid!.detail).toContain('unexpected shape');
     expect(invalid!.fingerprint).toBeUndefined();
+  });
+
+  it('通信の失敗は 0 USD、時間切れは確保した額で精算する', async () => {
+    const { send } = fakeSend((_input, index) =>
+      index === 2
+        ? new Error('socket hang up')
+        : index === 3
+          ? Object.assign(new Error('x'), { name: 'TimeoutError' })
+          : undefined,
+    );
+    const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
+    expect(result.records[2]).toMatchObject({ outcome: 'network', usd: 0 });
+    expect(result.records[3]!.outcome).toBe('timeout');
+    expect(result.records[3]!.usd).toBeGreaterThan(0.01);
+    expect(result.records).toHaveLength(18);
+  });
+
+  it('最初の呼び出しが通信の失敗（認証切れなど）なら、全体を止める', async () => {
+    const { send, requests } = fakeSend(() =>
+      Object.assign(new Error('x'), { name: 'CredentialsProviderError' }),
+    );
+    const { result, exitCode } = await run(options(send));
+    expect(requests).toHaveLength(1);
+    expect(exitCode).toBe(1);
+    expect(result).toMatchObject({ aborted: true, stopped: 'auth', unavailable: [] });
+    expect(result.records).toHaveLength(1);
+    expect(buildReport(result).markdown).toContain('AWS へつながらない（認証切れの可能性）');
+  });
+
+  it('同じ種類の呼び出しで失敗が 10 回続いたモデルは打ち切り、次のモデルへ進む', async () => {
+    // 読み取りは成功し、判断だけが毎回 400 になるモデル
+    const { send, requests } = fakeSend((input) =>
+      input.modelId === 'half' && toolOf(input) === 'submit_decisions'
+        ? awsError('ValidationException', 400)
+        : undefined,
+    );
+    const settings = {
+      mode: 'full' as const,
+      runs: { timing: 5, quality: 1, injection: 1 },
+      capUsd: 10,
+    };
+    const planned = planTasks(settings).length;
+    const { result, exitCode } = await run(
+      options(send, { ...settings, models: [model('half'), model('cheap', 0.1)], concurrency: 1 }),
+    );
+    expect(MAX_CONSECUTIVE_FAILURES).toBe(10);
+    const half = result.records.filter((r) => r.model === 'half');
+    expect(half.filter((r) => r.kind === 'decide')).toHaveLength(10);
+    expect(
+      half.filter((r) => r.kind === 'decide').every((r) => r.outcome === 'http' && r.usd === 0),
+    ).toBe(true);
+    // 読み取りの成功をはさんでも、判断の失敗は続いていると数える
+    expect(half.filter((r) => r.kind === 'interpret').every((r) => r.outcome === 'success')).toBe(
+      true,
+    );
+    expect(half.length).toBeLessThan(planned);
+    expect(result.unavailable).toEqual([
+      {
+        model: 'half',
+        detail: '失敗が続けて 10 回（bedrock.decide failed: http 400 (ValidationException)）',
+      },
+    ]);
+    // 次のモデルは最後まで流れる
+    expect(requests.filter((r) => r.modelId === 'cheap')).toHaveLength(planned);
+    expect(result.aborted).toBe(false);
+    expect(exitCode).toBe(0);
+    expect(buildReport(result).summary.models.map((m) => m.id)).toEqual(['cheap']);
+  });
+
+  it('失敗が続いても、成功をはさめば打ち切らない', async () => {
+    // 読み取りは、9回失敗 → 1回成功 のくり返し（最初の1回は成功）
+    let count = 9;
+    const { send } = fakeSend((input) => {
+      if (toolOf(input) !== 'submit_interpretation') return undefined;
+      count += 1;
+      return count % 10 === 0 ? undefined : awsError('InternalServerException', 500);
+    });
+    const settings = {
+      mode: 'full' as const,
+      runs: { timing: 10, quality: 1, injection: 1 },
+      capUsd: 10,
+    };
+    const { result } = await run(
+      options(send, { ...settings, models: [model('base')], concurrency: 1 }),
+    );
+    expect(result.unavailable).toEqual([]);
+    expect(result.records).toHaveLength(planTasks(settings).length);
+  });
+
+  it('想定外の例外で止まったら、新しい呼び出しを始めず、途中までの結果を返す', async () => {
+    // 5 番目の呼び出しがスロットリング → やり直しの待ちで、想定外の例外
+    const { send, requests } = fakeSend((_input, index) =>
+      index === 5 ? awsError('ThrottlingException', 429) : undefined,
+    );
+    const { result, exitCode, failure } = await run(
+      options(send, {
+        concurrency: 3,
+        wait: async () => {
+          throw new TypeError('出力の一部を含むかもしれない文');
+        },
+      }),
+    );
+    expect(exitCode).toBe(1);
+    expect(result).toMatchObject({ aborted: true, stopped: 'error: TypeError' });
+    expect(failure).toBeInstanceOf(TypeError);
+    // 実行中だった分（同時 3 件）は終わるが、そのあとは呼ばない。次のモデルも始めない
+    const sent = requests.length;
+    expect(sent).toBeLessThanOrEqual(5 + 3);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(requests).toHaveLength(sent);
+    expect(requests.every((r) => r.modelId === 'base')).toBe(true);
+    // それまでの記録は残り、レポートを作れる。例外の文はレポートに入らない
+    expect(result.records.length).toBeGreaterThanOrEqual(5);
+    const { markdown, summary } = buildReport(result);
+    expect(markdown).toContain('想定外のエラーで中断した（error: TypeError）');
+    expect(JSON.stringify([markdown, summary, result])).not.toContain('出力の一部');
+  });
+
+  it('中断の合図（Ctrl-C）のあとは、新しい呼び出しを始めず、途中までの結果を返す', async () => {
+    const interrupt = new AbortController();
+    const { send, requests } = fakeSend((_input, index) => {
+      if (index === 4) interrupt.abort();
+      return undefined;
+    });
+    const { result, exitCode } = await run(
+      options(send, { concurrency: 1, signal: interrupt.signal }),
+    );
+    expect(requests).toHaveLength(5);
+    expect(result.records).toHaveLength(5);
+    expect(exitCode).toBe(1);
+    expect(result).toMatchObject({ aborted: true, stopped: 'interrupted' });
+    expect(buildReport(result).markdown).toContain('手動で中断した');
   });
 
   it('インジェクション：利用者に届く出力と、生の出力（除去前）を別に調べる', async () => {

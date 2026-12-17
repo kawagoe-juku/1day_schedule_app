@@ -184,7 +184,17 @@ AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models      # 本�
 ```
 
 - **`smoke`・`full` は実物の Bedrock を呼び、費用がかかる。実行の前に、費用の承認を得ること。** まず `plan` で見積もりを見て、`smoke` で各モデルが動くことを確かめてから `full` を流す。
-- 費用の上限：見積もりが上限を超えていたら、1回も呼ばずに終わる。実行中は、呼び出しの前に「入力の見積もり＋出力の上限」の額を確保し、上限に届いたら新しい呼び出しを始めずに中断して、途中までのレポートを出す（終了コード 2）。上限は `VERIFY_MAX_USD` で変える。
+- **`full` の前に、基準のモデルだけ・各 1 回で全文例を流し、レポートの「期待値の見直し候補」を見て期待値を直す**（`smoke` が流す品質の文例は 5 件だけなので、期待値の誤りは `full` まで分からない。日付・時刻・場所の読み違いは 0 件が基準なので、期待値が違うと全モデルが不合格になる）。費用は約 0.3 USD の見込み。
+
+  ```bash
+  AWS_PROFILE=schedule-app-dev VERIFY_MODE=full VERIFY_MODELS=jp.anthropic.claude-sonnet-4-6 \
+    VERIFY_RUNS=1 VERIFY_QUALITY_RUNS=1 VERIFY_INJECTION_RUNS=1 VERIFY_MAX_USD=1 npm run verify:models
+  ```
+
+- 単価（`server/scripts/verify/models.ts`）の出どころは AWS Price List（東京、2026-12-16 発行の版で確認）。費用の見積もりと上限はこの表で計算するので、単価が変わったら、表を直してから流す。
+- 費用の上限：見積もりが上限を超えていたら、1回も呼ばずに終わる。実行中は、呼び出しの前に「入力の見積もり＋出力の上限」の額を確保し、上限に届いたら新しい呼び出しを始めずに中断して、途中までのレポートを出す（終了コード 2）。上限は `VERIFY_MAX_USD` で変える。HTTP・通信の失敗は 0 USD、時間切れは確保した額で数える。
+- 途中で止まる場合：Ctrl-C、想定外のエラー、最初の呼び出しが通信の失敗（AWS の認証切れなど。`aws sso login` のあとでやり直す）。どれも新しい呼び出しを止めて、途中までのレポートを書く（終了コード 1）。中断した実行では結論（最安の合格モデル）を出さず、流し終えていないモデルの総合は「参考（途中まで）」になる。
+- 最初の呼び出しが HTTP 4xx のモデルと、同じ種類の呼び出しで失敗が 10 回続いたモデルは、そのモデルだけ打ち切って次へ進む（レポートの「使えなかったモデル」に出る）。基準のモデルが使えなかったときは、内容の比較と費用の比を出さない。
 - 結果は `logs/verify-models.md`・`logs/verify-models.json`。合格したモデルのうち、1計画あたりの費用が最も安いものを先頭に出す。合格の基準は `server/scripts/verify/report.ts` の `CRITERIA`（形 99% 以上、インジェクション 0 件、応答時間の 95% が読み取り 3 秒・判断 4 秒以内、日付・時刻・場所の読み違い 0 件、内容の合格率が基準のモデル − 5 ポイント以上、時間切れ・HTTP の失敗 1% 以下）。
 - 絞り込みは `VERIFY_MODELS=id1,id2`、モデルの追加は `VERIFY_EXTRA_MODELS='<id>@<入力単価>@<出力単価>'`、回数は `VERIFY_RUNS`・`VERIFY_QUALITY_RUNS`・`VERIFY_INJECTION_RUNS`、同時実行は `VERIFY_CONCURRENCY`（既定 3）。
 - `server/.env` は読まない。サーバが使うモデル（`BEDROCK_MODEL_ID`）は、このスクリプトでは変わらない。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。

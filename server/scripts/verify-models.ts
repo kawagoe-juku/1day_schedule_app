@@ -69,7 +69,17 @@ try {
     const send: Send = (input, abortSignal) =>
       client.send(new ConverseCommand(input), { abortSignal });
     const at = new Date(Date.now() + 9 * 3600_000).toISOString().replace(/\.\d+Z$/, '+09:00');
-    const { result, exitCode } = await run({ ...settings, models, send, at, log: print });
+    // Ctrl-C では、新しい呼び出しを止めて、途中までのレポートを書く（実行中の呼び出しは数秒で終わる）
+    const interrupt = new AbortController();
+    process.once('SIGINT', () => interrupt.abort());
+    const { result, exitCode, failure } = await run({
+      ...settings,
+      models,
+      send,
+      at,
+      log: print,
+      signal: interrupt.signal,
+    });
     const { markdown, summary } = buildReport(result);
     mkdirSync(resolve(ROOT, 'logs'), { recursive: true });
     writeFileSync(resolve(ROOT, 'logs/verify-models.md'), markdown);
@@ -78,6 +88,12 @@ try {
       JSON.stringify({ summary, records: result.records }, null, 2),
     );
     print(markdown);
+    // 想定外の例外の文は、レポートに入れず、標準エラーにだけ出す
+    if (failure !== undefined) {
+      process.stderr.write(
+        `${failure instanceof Error ? (failure.stack ?? failure.message) : String(failure)}\n`,
+      );
+    }
     process.exitCode = exitCode;
   }
 } catch (error) {

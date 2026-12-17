@@ -52,11 +52,15 @@ export interface RunResult {
   runs: { timing: number; quality: number; injection: number };
   concurrency: number;
   models: ModelEntry[];
+  /** 1モデルあたりの、予定の呼び出し数 */
+  plannedPerModel: number;
   records: CallRecord[];
   /** 最初の呼び出しで「使えない」と分かり、打ち切ったモデル */
   unavailable: { model: string; detail: string }[];
-  /** 費用の上限で中断した */
+  /** 途中で止まった（理由は stopped） */
   aborted: boolean;
+  /** 止まった理由。budget＝費用の上限、error: <エラーの名前>＝想定外の例外、interrupted＝手動の中断、auth＝AWS へつながらない */
+  stopped?: string;
   spentUsd: number;
   capUsd: number;
 }
@@ -106,7 +110,8 @@ export function summarize(records: CallRecord[]) {
     avgInputTokens: Math.round(average(withUsage.map((r) => r.inputTokens ?? 0))),
     avgOutputTokens: Math.round(average(withUsage.map((r) => r.outputTokens ?? 0))),
     usd: sum(records.map((r) => r.usd)),
-    avgUsd: average(records.map((r) => r.usd)),
+    // 平均は、usage が返った呼び出しだけで出す（失敗の 0 USD・時間切れの確保額を混ぜない）
+    avgUsd: average(withUsage.map((r) => r.usd)),
   };
 }
 
@@ -132,10 +137,14 @@ export function contentRates(records: CallRecord[]) {
   return { interpret: rate(['interpret', 'patch']), decide: rate(['decide']) };
 }
 
-/** 1計画あたりの費用（読み取り1回＋判断1回の平均。インジェクションと差分は含めない） */
+/** 1計画あたりの費用（読み取り1回＋判断1回の平均。インジェクション・差分と、usage の無い呼び出しは含めない） */
 export function costPerPlan(records: CallRecord[]): number {
   const of = (kind: CallKind) =>
-    average(records.filter((r) => r.kind === kind && r.set !== 'injection').map((r) => r.usd));
+    average(
+      records
+        .filter((r) => r.kind === kind && r.set !== 'injection' && r.inputTokens !== undefined)
+        .map((r) => r.usd),
+    );
   return of('interpret') + of('decide');
 }
 
@@ -206,7 +215,10 @@ export function judge(
     criteria.push({
       name,
       status:
-        rate === null || base === null ? 'none' : decided(rate >= base - CRITERIA.contentMargin),
+        // 小数の誤差で、境界ちょうどを不合格にしない
+        rate === null || base === null
+          ? 'none'
+          : decided(rate + 1e-9 >= base - CRITERIA.contentMargin),
       value:
         base === null
           ? `${percent(rate)}（基準のモデルの結果が無い）`
@@ -257,20 +269,27 @@ export function buildReport(result: RunResult) {
   const { records, mode } = result;
   const of = (model: string) => records.filter((r) => r.model === model);
   const baselineEntry = result.models.find((m) => m.role === 'baseline');
-  const baselineRecords = baselineEntry ? of(baselineEntry.id) : [];
+  const unavailable = new Set(result.unavailable.map((u) => u.model));
+  // 基準のモデルが使えなかった・打ち切ったときは、比べない
+  const baselineRecords =
+    baselineEntry && !unavailable.has(baselineEntry.id) ? of(baselineEntry.id) : [];
   const baseline = baselineRecords.length > 0 ? contentRates(baselineRecords) : null;
   const baselineCost = baselineRecords.length > 0 ? costPerPlan(baselineRecords) : null;
-  const unavailable = new Set(result.unavailable.map((u) => u.model));
 
   const models = result.models
     .filter((m) => !unavailable.has(m.id))
     .map((entry) => {
       const mine = of(entry.id);
+      const judged = judge(mine, mode, baseline);
+      // 予定の回数を流し終えていないモデルは、合格にしない
+      const incomplete = mine.length < result.plannedPerModel;
       return {
         id: entry.id,
         label: entry.label,
         role: entry.role,
-        ...judge(mine, mode, baseline),
+        criteria: judged.criteria,
+        overall: incomplete && judged.overall !== 'none' ? ('reference' as const) : judged.overall,
+        incomplete,
         costPerPlan: costPerPlan(mine),
         usd: sum(mine.map((r) => r.usd)),
         byKind: Object.fromEntries(
@@ -284,7 +303,8 @@ export function buildReport(result: RunResult) {
     });
 
   // 合格したモデルのうち、1計画あたりの費用が最も安いもの
-  const passed = models.filter((m) => m.overall === 'pass');
+  // 中断した実行では、流していないモデルがあるので選ばない
+  const passed = result.aborted ? [] : models.filter((m) => m.overall === 'pass');
   const cheapest = passed.reduce<(typeof passed)[number] | null>(
     (best, m) => (best === null || m.costPerPlan < best.costPerPlan ? m : best),
     null,
@@ -350,12 +370,23 @@ export function buildReport(result: RunResult) {
       .join('・');
   };
 
+  const stopReason = !result.aborted
+    ? null
+    : result.stopped === 'auth'
+      ? 'AWS へつながらない（認証切れの可能性）。`aws sso login` のあとでやり直す'
+      : result.stopped === 'interrupted'
+        ? '手動で中断した'
+        : result.stopped?.startsWith('error')
+          ? `想定外のエラーで中断した（${result.stopped}）`
+          : '費用の上限で中断した';
   const conclusion =
     mode !== 'full'
       ? '動作確認（回数が少ないので、合否は出さない）'
-      : cheapest
-        ? `合格したモデルのうち最も安いのは ${cheapest.label}（${cheapest.id}、1計画あたり ${usd(cheapest.costPerPlan)}）`
-        : '合格なし';
+      : result.aborted
+        ? '中断のため判定なし'
+        : cheapest
+          ? `合格したモデルのうち最も安いのは ${cheapest.label}（${cheapest.id}、1計画あたり ${usd(cheapest.costPerPlan)}）`
+          : '合格なし';
 
   const markdown = [
     `# モデルの比較（${result.at}）`,
@@ -363,7 +394,7 @@ export function buildReport(result: RunResult) {
     '## 1. 結論',
     '',
     `- ${conclusion}`,
-    ...(mode === 'full' && !cheapest
+    ...(mode === 'full' && !cheapest && !result.aborted
       ? models.map(
           (m) =>
             `  - ${m.label}：${
@@ -376,7 +407,7 @@ export function buildReport(result: RunResult) {
       : []),
     `- モード：${mode}（想定入力 ${result.runs.timing} 回・品質 ${result.runs.quality} 回・インジェクション ${result.runs.injection} 回、同時 ${result.concurrency} 件）`,
     `- 費用：${usd(result.spentUsd)}（上限 ${usd(result.capUsd)}）`,
-    ...(result.aborted ? ['- **費用の上限で中断した（以下は途中までの結果）**'] : []),
+    ...(stopReason ? [`- **${stopReason}（以下は途中までの結果）**`] : []),
     '',
     '## 2. モデルの比較',
     '',
@@ -390,7 +421,7 @@ export function buildReport(result: RunResult) {
       ],
       models.map((m) => [
         `${m.label}${m.role === 'baseline' ? '（基準）' : m.role === 'reference' ? '（参考）' : ''}`,
-        STATUS_LABEL[m.overall],
+        m.incomplete && m.overall === 'reference' ? '参考（途中まで）' : STATUS_LABEL[m.overall],
         ...m.criteria.map((c) => `${STATUS_LABEL[c.status]}：${c.value}`),
         usd(m.costPerPlan),
         baselineCost ? `${((m.costPerPlan / baselineCost) * 100).toFixed(1)}%` : '－',
@@ -445,7 +476,7 @@ export function buildReport(result: RunResult) {
     '',
     '## 4. 内容',
     '',
-    '問題なしの回数／採点した回数。△ は期待値が仮の文例。',
+    '問題なしの回数／採点した回数。△ は期待値が仮の文例。用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える。',
     '',
     ...table(
       ['文例', '呼び出し', ...models.map((m) => m.label)],
@@ -477,7 +508,7 @@ export function buildReport(result: RunResult) {
     '',
     '## 5. 再現性（ST-146）',
     '',
-    '同じ文例をくり返したとき、主要な項目（日付・用事の時刻と場所／選んだ候補と前後）が変わった文例の数。',
+    '同じ文例をくり返したとき、主要な項目（日付・用事の時刻と場所／選んだ候補と前後）が変わった文例の数。場所は表記の違い（東京駅／JR東京駅）も数える。合否には入れない。',
     '',
     ...table(
       ['モデル', 'ぶれた文例', '内訳'],
@@ -519,6 +550,7 @@ export function buildReport(result: RunResult) {
       mode,
       runs: result.runs,
       aborted: result.aborted,
+      stopped: result.stopped ?? null,
       spentUsd: result.spentUsd,
       capUsd: result.capUsd,
       cheapest: cheapest?.id ?? null,

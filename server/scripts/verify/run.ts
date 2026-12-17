@@ -4,7 +4,9 @@
  * - モデルどうしは直列、同じモデルの中は同時に concurrency 件
  * - 呼び出しの前に費用を確保し、上限を超えるなら新しい呼び出しを始めずに中断する
  * - 見積もりが上限を超えていたら、1回も呼ばない
- * - 最初の呼び出しが「使えない」種類の失敗（HTTP 4xx）だったモデルは、そのモデルだけ打ち切る
+ * - 最初の呼び出しが「使えない」種類の失敗（HTTP 4xx）だったモデルと、失敗が続いたモデルは、そのモデルだけ打ち切る
+ * - 最初の呼び出しが通信の失敗（認証切れなど）なら全体を止める。想定外の例外・中断の合図でも、
+ *   新しい呼び出しを止めて、途中までの結果を返す
  */
 import type { ConverseCommandInput, ConverseCommandOutput } from '@aws-sdk/client-bedrock-runtime';
 import { ExternalApiError } from '../../src/adapters/http.js';
@@ -209,13 +211,18 @@ export interface RunOptions extends Settings {
   /** スロットリングのあとの待ち（テストでは待たない） */
   wait?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
+  /** 中断の合図（Ctrl-C など）。合図のあとは新しい呼び出しを始めず、途中までの結果を返す */
+  signal?: AbortSignal;
 }
 
 /** スロットリング（429）のときに、やり直す回数 */
 const MAX_RETRIES = 2;
+/** 同じ種類の呼び出しで、失敗（HTTP の 429 以外・通信の失敗）がこの回数続いたら、そのモデルを打ち切る */
+export const MAX_CONSECUTIVE_FAILURES = 10;
 
 /**
- * 実行する。終了コードは、0＝最後まで実行（合否はレポート）、2＝費用の上限で止まった（見積もりの超過を含む）。
+ * 実行する。終了コードは、0＝最後まで実行（合否はレポート）、2＝費用の上限で止まった（見積もりの超過を含む）、
+ * 1＝ほかの理由で止まった（想定外の例外・手動の中断・AWS へつながらない）。どの場合も、途中までの結果を返す。
  * plan モードと、見積もりが上限を超えたときは、send を1回も呼ばない。
  */
 export async function run(options: RunOptions) {
@@ -229,6 +236,7 @@ export async function run(options: RunOptions) {
     runs: options.runs,
     concurrency: options.concurrency,
     models,
+    plannedPerModel: planTasks(options).length,
     records: [],
     unavailable: [],
     aborted: false,
@@ -237,7 +245,8 @@ export async function run(options: RunOptions) {
   };
   const overEstimate = estimated.totalUsd > options.capUsd;
   if (mode === 'plan' || overEstimate) {
-    return { result, estimated, overEstimate, exitCode: mode !== 'plan' && overEstimate ? 2 : 0 };
+    const exitCode = mode !== 'plan' && overEstimate ? 2 : 0;
+    return { result, estimated, overEstimate, exitCode, failure: undefined };
   }
 
   const budget = createBudget(options.capUsd);
@@ -281,11 +290,14 @@ export async function run(options: RunOptions) {
       const usage = response?.usage;
       const inputTokens = usage?.inputTokens;
       const outputTokens = usage?.outputTokens;
-      // usage が返らなかった呼び出しは、確保した額をそのまま使ったものとして数える（少なく見積もらない）
+      // usage が返らなかった呼び出し：HTTP・通信の失敗は課金されないので 0。
+      // 時間切れなどは、確保した額をそのまま使ったものとして数える（少なく見積もらない）
       const usd =
         inputTokens !== undefined && outputTokens !== undefined
           ? costUsd(model.price, { inputTokens, outputTokens })
-          : reserved;
+          : outcome === 'http' || outcome === 'network'
+            ? 0
+            : reserved;
       budget.settle(reserved, usd);
 
       const success = outcome === 'success';
@@ -320,20 +332,55 @@ export async function run(options: RunOptions) {
     }
   };
 
+  /** 新しい呼び出しを止める。理由は、最初のものを残す */
+  const stop = (reason: string) => {
+    result.aborted = true;
+    result.stopped ??= reason;
+  };
+  /** 想定外の例外（文は、出力の文字列を含み得るのでレポートに入れず、呼び出し元へ返す） */
+  let failure: unknown;
+
   for (const model of models) {
     if (result.aborted) break;
     log(`${model.label}（${model.id}）`);
     const tasks = planTasks(options);
     let next = 0;
+    /** 続けて失敗した回数（HTTP の 429 以外・通信の失敗）。呼び出しの種類ごとに数える（判断だけ使えないモデルも見つける） */
+    const consecutiveFailures: CallCounts = { interpret: 0, decide: 0, patch: 0 };
+    let dropped = false;
     const take = async () => {
-      const record = await execute(model, tasks[next++]!);
-      if (record === null) result.aborted = true;
-      else result.records.push(record);
+      if (options.signal?.aborted) {
+        stop('interrupted');
+        return null;
+      }
+      const task = tasks[next++]!;
+      let record: CallRecord | null;
+      try {
+        record = await execute(model, task);
+      } catch (error) {
+        failure ??= error;
+        stop(`error: ${error instanceof Error ? error.name : 'unknown'}`);
+        return null;
+      }
+      if (record === null) {
+        stop('budget');
+        return null;
+      }
+      result.records.push(record);
+      const failed =
+        record.outcome === 'network' || (record.outcome === 'http' && record.status !== 429);
+      if (failed) consecutiveFailures[record.kind] += 1;
+      else if (record.outcome !== 'http') consecutiveFailures[record.kind] = 0;
       return record;
     };
 
     // 最初の1回で、このモデルが使えるかを確かめる（同じ失敗を何百回もくり返さない）
     const first = await take();
+    if (first?.outcome === 'network') {
+      // HTTP の応答が無い。認証情報が無い・切れているときも、ここに来る
+      stop('auth');
+      break;
+    }
     if (
       first?.outcome === 'http' &&
       first.status !== undefined &&
@@ -347,7 +394,18 @@ export async function run(options: RunOptions) {
     }
     await Promise.all(
       Array.from({ length: options.concurrency }, async () => {
-        while (next < tasks.length && !result.aborted) await take();
+        while (next < tasks.length && !result.aborted && !dropped) {
+          const record = await take();
+          if (
+            !dropped &&
+            Object.values(consecutiveFailures).some((n) => n >= MAX_CONSECUTIVE_FAILURES)
+          ) {
+            dropped = true;
+            const detail = `失敗が続けて ${MAX_CONSECUTIVE_FAILURES} 回（${record?.detail ?? '不明'}）`;
+            result.unavailable.push({ model: model.id, detail });
+            log(`  打ち切り：${detail}`);
+          }
+        }
       }),
     );
     const done = result.records.filter((r) => r.model === model.id).length;
@@ -355,5 +413,6 @@ export async function run(options: RunOptions) {
   }
 
   result.spentUsd = budget.spentUsd();
-  return { result, estimated, overEstimate, exitCode: result.aborted ? 2 : 0 };
+  const exitCode = !result.aborted ? 0 : result.stopped === 'budget' ? 2 : 1;
+  return { result, estimated, overEstimate, exitCode, failure };
 }
