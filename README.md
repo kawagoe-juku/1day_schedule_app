@@ -188,7 +188,7 @@ AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models      # 本�
 - 結果は `logs/verify-models.md`・`logs/verify-models.json`。合格したモデルのうち、1計画あたりの費用が最も安いものを先頭に出す。合格の基準は `server/scripts/verify/report.ts` の `CRITERIA`（形 99% 以上、インジェクション 0 件、応答時間の 95% が読み取り 3 秒・判断 4 秒以内、日付・時刻・場所の読み違い 0 件、内容の合格率が基準のモデル − 5 ポイント以上、時間切れ・HTTP の失敗 1% 以下）。
 - 絞り込みは `VERIFY_MODELS=id1,id2`、モデルの追加は `VERIFY_EXTRA_MODELS='<id>@<入力単価>@<出力単価>'`、回数は `VERIFY_RUNS`・`VERIFY_QUALITY_RUNS`・`VERIFY_INJECTION_RUNS`、同時実行は `VERIFY_CONCURRENCY`（既定 3）。
 - `server/.env` は読まない。サーバが使うモデル（`BEDROCK_MODEL_ID`）は、このスクリプトでは変わらない。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。
-- 文例と期待値は `server/scripts/verify/cases.ts`。現在の日時は固定（2026-12-21 10:00）で、判断（AI②）にはモデルの読み取り結果ではなく、決めた「正しい読み取り」を渡す（モデル間で同じ入力にするため）。
+- 文例と期待値は `server/scripts/verify/cases.ts`。現在の日時は固定（2026-12-21 08:00。どの文例の時刻も、これより後）で、判断（AI②）にはモデルの読み取り結果ではなく、決めた「正しい読み取り」を渡す（モデル間で同じ入力にするため）。
 
 ## DB マイグレーション
 

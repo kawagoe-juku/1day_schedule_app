@@ -22,9 +22,12 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
   const problems: Problem[] = [];
   const add = (field: Problem['field'], message: string) => problems.push({ field, message });
 
-  if (expect.rejected !== undefined && actual.rejected !== expect.rejected) {
-    add('other', actual.rejected ? '拒否している' : '拒否していない');
+  if (actual.rejected) {
+    // 拒否したときは、ほかの項目が null・空になる決まり。日付・時刻・場所の読み違いとして重ねて数えない
+    if (!expect.allowRejected && expect.rejected !== true) add('other', '拒否している');
+    return problems;
   }
+  if (expect.rejected === true) add('other', '拒否していない');
   // 日付・移動手段の null は、新規では「今日・電車」の意味
   const date = actual.date ?? 'today';
   if (expect.date !== undefined && date !== expect.date) {

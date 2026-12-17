@@ -187,7 +187,7 @@ describe('planTasks・countCalls', () => {
     expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([30, 3]);
     // 現在の日時は固定（実行日によって結果が変わらない）
     expect(new Set(tasks.map((t) => (t.call.data as { now: string }).now))).toEqual(
-      new Set(['2026-12-21T10:00:00+09:00']),
+      new Set(['2026-12-21T08:00:00+09:00']),
     );
   });
 });

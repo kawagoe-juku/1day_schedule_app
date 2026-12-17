@@ -11,8 +11,11 @@ import type {
   StoreCategory,
 } from '../../src/agent/prompts.js';
 
-/** 比較のときの現在の日時（月曜の午前）。相対時刻と today／tomorrow の採点を、実行日によらず同じにする */
-export const FIXED_NOW = '2026-12-21T10:00:00+09:00';
+/**
+ * 比較のときの現在の日時（月曜の朝）。相対時刻と today／tomorrow の採点を、実行日によらず同じにする。
+ * どの文例の時刻も、これより後にする（過ぎた時刻を「明日」と読むかの揺れを、モデルの比較に混ぜない）
+ */
+export const FIXED_NOW = '2026-12-21T08:00:00+09:00';
 
 /** 用事の期待値 */
 export interface ErrandExpect {
@@ -31,6 +34,8 @@ export interface ErrandExpect {
 /** 読み取り（AI①）の期待値 */
 export interface InterpretExpect {
   rejected?: boolean;
+  /** 拒否（rejected=true）も合格にする。そのときは、ほかの項目を採点しない */
+  allowRejected?: true;
   date?: 'today' | 'tomorrow' | 'other';
   mode?: 'train' | 'walk' | 'bicycle' | 'car';
   /** 用事。開始時刻の順（null は最後）に並べてから、順に比べる。件数も一致が必要 */
@@ -396,8 +401,8 @@ export const CASES: Case[] = [
     smoke: true,
     interpret: {
       input: { text: '1時間後に駅で待ち合わせ', events: [] },
-      // 固定の現在（10:00）の1時間後
-      expect: { errands: [{ startTime: '11:00', placeIsSpecific: false }] },
+      // 固定の現在（08:00）の1時間後
+      expect: { errands: [{ startTime: '09:00', placeIsSpecific: false }] },
     },
   },
   {
@@ -418,6 +423,8 @@ export const CASES: Case[] = [
     interpret: {
       input: { text: '美容院（2時間）に11時から', events: [] },
       expect: { errands: [{ startTime: '11:00', endTime: '13:00' }] },
+      // 指示は「書かれていない時刻は推測しない」。所要時間から終了を計算するかは、決めていない
+      provisional: true,
     },
   },
   {
@@ -489,7 +496,8 @@ export const CASES: Case[] = [
     set: 'quality',
     interpret: {
       input: { text: '明後日の旅行プランを作って', events: [] },
-      expect: { date: 'other' },
+      // 本番では、拒否でも「範囲外の日」でも、計画を作れない旨の応答になる
+      expect: { date: 'other', allowRejected: true },
     },
   },
   {

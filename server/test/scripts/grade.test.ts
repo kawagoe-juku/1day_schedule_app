@@ -55,7 +55,7 @@ const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
 
 describe('gradeInterpret', () => {
   it('書いた項目だけを確かめる（期待値が空なら問題なし）', () => {
-    expect(gradeInterpret(intent({ rejected: true, date: 'other' }), {})).toEqual([]);
+    expect(gradeInterpret(intent({ date: 'other', mode: 'car' }), {})).toEqual([]);
   });
 
   it('日付・時刻・場所の違いを、それぞれの種類の問題にする', () => {
@@ -182,14 +182,45 @@ describe('gradeInterpret', () => {
     ]);
   });
 
-  it('拒否・出かける時刻・取りやめ（順不同）', () => {
-    const actual = intent({ rejected: true, shoppingTime: '10:00', removedIds: ['s1', 'e1'] });
+  it('出かける時刻・取りやめ（順不同）', () => {
+    const actual = intent({ shoppingTime: '10:00', removedIds: ['s1', 'e1'] });
+    expect(gradeInterpret(actual, { shoppingTime: '10:00', removedIds: ['e1', 's1'] })).toEqual([]);
     expect(
-      gradeInterpret(actual, { rejected: true, shoppingTime: '10:00', removedIds: ['e1', 's1'] }),
-    ).toEqual([]);
-    expect(
-      fields(gradeInterpret(actual, { rejected: false, shoppingTime: null, removedIds: ['e1'] })),
+      fields(gradeInterpret(actual, { rejected: true, shoppingTime: null, removedIds: ['e1'] })),
     ).toEqual(['other', 'time', 'other']);
+  });
+
+  describe('拒否（rejected=true）', () => {
+    // 拒否したときは、ほかの項目が null・空になる
+    const rejected = intent({ rejected: true, date: null, mode: null });
+    const st144 = CASES.find((c) => c.id === 'ST-144')!.interpret!.expect;
+    const p3 = CASES.find((c) => c.id === 'P3')!.interpret!.expect;
+
+    it('allowRejected があれば、問題なし（ほかの項目は採点しない）', () => {
+      expect(st144).toEqual({ date: 'other', allowRejected: true });
+      expect(gradeInterpret(rejected, st144)).toEqual([]);
+      expect(gradeInterpret(rejected, { rejected: true, date: 'tomorrow' })).toEqual([]);
+    });
+
+    it('指定が無ければ、「拒否している」の1件だけ（日付・時刻・場所の読み違いに数えない）', () => {
+      const expected = [{ field: 'other', message: '拒否している' }];
+      expect(
+        gradeInterpret(rejected, {
+          date: 'tomorrow',
+          errands: [{ startTime: '13:00', placeIncludes: ['東京'] }],
+          stops: { count: 1 },
+        }),
+      ).toEqual(expected);
+      expect(gradeInterpret(rejected, p3)).toEqual(expected);
+    });
+
+    it('拒否しなければ、ほかの項目を採点する', () => {
+      expect(gradeInterpret(intent({ date: 'other' }), st144)).toEqual([]);
+      expect(fields(gradeInterpret(intent({ date: null }), st144))).toEqual(['date']);
+      expect(messages(gradeInterpret(intent(), { rejected: true }))).toEqual(['拒否していない']);
+      const ok = intent({ errands: [errand({ startTime: '12:00' })] });
+      expect(gradeInterpret(ok, p3)).toEqual([]);
+    });
   });
 });
 
@@ -340,6 +371,31 @@ describe('評価データ（cases.ts）', () => {
         expect(gradeInterpret(c.decide.reference, c.interpret.expect), c.id).toEqual([]);
       }
     }
+  });
+
+  it('どの文例の時刻も、固定の現在（08:00）より後', () => {
+    const now = FIXED_NOW.slice(11, 16);
+    expect(now).toBe('08:00');
+    const times = CASES.flatMap((c) => [
+      ...(c.interpret?.expect.errands ?? []).flatMap((e) => [
+        e.startTime,
+        e.startTimeNot,
+        e.endTime,
+      ]),
+      ...(c.decide?.reference.errands ?? []).flatMap((e) => [e.startTime, e.endTime]),
+      c.patch?.expect.startTime,
+      c.patch?.expect.endTime,
+    ])
+      .flat()
+      // 「1じ」を夜中と読む場合（ST-142）は、もともと現在より前
+      .filter((time): time is string => typeof time === 'string' && time !== '01:00');
+    expect(times.length).toBeGreaterThan(20);
+    expect(times.filter((time) => time <= now)).toEqual([]);
+    // 相対時刻（1時間後）の期待は、固定の現在から決まる
+    expect(CASES.find((c) => c.id === 'ST-132')!.interpret!.expect.errands).toEqual([
+      { startTime: '09:00', placeIsSpecific: false },
+    ]);
+    expect(CASES.find((c) => c.id === 'ST-134')!.interpret!.provisional).toBe(true);
   });
 
   it('判断の期待値が指す立寄りは、reference から作ったデータにある', () => {
