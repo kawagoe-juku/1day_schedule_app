@@ -172,30 +172,40 @@ describe('AI の呼び出しの定義', () => {
     }
   });
 
-  it('ツールの定義（JSON Schema）に、固有の場所・開始の時刻・店の種類の説明が出る', () => {
-    type Node = { description?: string; properties?: Record<string, Node>; items?: Node };
-    const schema = (index: number) =>
-      z.toJSONSchema(calls[index]!.schema, { io: 'input' }) as unknown as Node;
-    const errandOf = schema(0).properties?.errands?.items?.properties;
-    expect(errandOf?.placeIsSpecific?.description).toMatch(/地図の1か所.*駅前の/);
-    expect(errandOf?.startTime?.description).toMatch(/家を出る時刻.*入れない/);
-    // 説明の無い項目（終了）は、いままでどおり
-    expect(errandOf?.endTime?.description).toBeUndefined();
-    const stopOf = schema(0).properties?.stops?.items?.properties;
-    expect(stopOf?.category?.description).toMatch(/日用品.*drugstore.*コンビニ/);
-    expect(stopOf?.timing?.description).toMatch(/before.*after.*書かれていなければ null/);
-    // 差分の読み取りも、同じ説明を使う
-    const patchOf = schema(1).properties;
-    expect(patchOf?.placeIsSpecific?.description).toBe(errandOf?.placeIsSpecific?.description);
-    expect(patchOf?.startTime?.description).toBe(errandOf?.startTime?.description);
+  it('項目の決まりは system にだけ書く（ツールの定義に説明を重ねて書かない。入力トークンを増やさないため）', () => {
+    for (const call of calls) {
+      const schema = JSON.stringify(z.toJSONSchema(call.schema, { io: 'input' }));
+      expect(schema).not.toContain('"description"');
+    }
   });
 
   it('指示に、読み違いやすい場合の例がある（位置の言葉＋一般名詞・家を出る時刻・店の種類・値を写さない）', () => {
     const [interpret, patch] = calls.map((c) => c.system);
-    expect(interpret).toMatch(/駅前の皮膚科/);
-    expect(interpret).toMatch(/家を出る時刻なので、startTime には入れず null/);
-    expect(interpret).toMatch(/日用品・洗剤・ティッシュ・薬は drugstore/);
+    expect(interpret).toMatch(/placeIsSpecific：.*false（歯医者、駅前の皮膚科/);
+    expect(interpret).toMatch(/家を出る時刻なので、startTime は null/);
+    expect(interpret).toMatch(
+      /日用品・薬は drugstore.*convenience は「コンビニ」と書かれたときだけ/,
+    );
     expect(patch).toMatch(/place は null、startTime は 18:00/);
+    expect(patch).toMatch(/「歯医者」「駅前の皮膚科」のように決まらない呼び方は false/);
+  });
+
+  it('拒否は、外出の計画と関係のない入力・不適切な入力だけ。条件の付いた買い物だけの入力は拒否しない', () => {
+    const interpret = calls[0]!.system;
+    // 既存の基準は、そのまま
+    expect(interpret).toContain(
+      'rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。',
+    );
+    expect(interpret).toMatch(
+      /買い物だけの入力や、店に条件.*が付いた買い物は、外出の計画なので false/,
+    );
+  });
+
+  it('指示の長さを、決めた範囲に収める（入力トークンは、文字数にほぼ比例して増える）', () => {
+    const [interpret, patch] = calls.map((c) => c.system.length);
+    // 守りの文（ai.ts が足す）は含まない。2026-12 の変更前は、読み取り 1476 文字・差分 244 文字
+    expect(interpret).toBeLessThanOrEqual(1900);
+    expect(patch).toBeLessThanOrEqual(400);
   });
 
   it('前後の指定（timing）を、読み取りの指示で読ませ、判断の指示でそのとおりに置かせる', () => {

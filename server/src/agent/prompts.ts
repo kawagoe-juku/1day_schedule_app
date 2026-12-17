@@ -58,21 +58,6 @@ export const STORE_TYPE: Partial<Record<StoreCategory, string>> = {
   restaurant: 'restaurant',
 };
 
-/**
- * ツールの項目に付ける説明（JSON Schema の description）。system の箇条書きと同じ決まりを、項目のそばにも書く。
- * 固定の文だけにする（利用者の文字列を入れない）
- */
-const DESCRIBE = {
-  placeIsSpecific:
-    'その名前だけで地図の1か所に決まるなら true（東京駅、横浜アリーナ、港区芝公園4-2-8、みどり歯科、吉祥寺）。どこの店・施設かが決まらない呼び方は false（歯医者、駅前の皮膚科、近所のスーパー、会社、駅、保育園、いつもの店）',
-  startTime:
-    '用事が始まる時刻（その場所に着いている時刻）。HH:mm。家を出る時刻・出発の時刻は入れない。書かれていなければ null',
-  category:
-    '買う店の種類。日用品・洗剤・ティッシュ・薬は drugstore、食材・飲み物は supermarket、工具・園芸・収納は home_center、パン屋の指定は bakery、外食は restaurant。convenience は「コンビニ」と書かれたときだけ。どれでもなければ other',
-  timing:
-    'その買い物を、用事の前に済ませると書かれていれば before（その前に、行く前に、行きに）、用事の後と書かれていれば after（そのあと、終わったら、帰りに）。書かれていなければ null',
-} as const;
-
 /** 仮定の文（最大3件、各80文字） */
 const assumptions = z
   .array(aiText(80))
@@ -87,22 +72,20 @@ const Errand = z.object({
   kind: z.enum(['meal', 'party', 'other']),
   place: optionalText(100),
   /** 固有の場所か（「歯医者」「駅前の内科」のように、どこの施設かが決まらない呼び方は false） */
-  placeIsSpecific: z.boolean().describe(DESCRIBE.placeIsSpecific),
-  startTime: time.describe(DESCRIBE.startTime),
+  placeIsSpecific: z.boolean(),
+  startTime: time,
   endTime: time,
 });
 
 const Stop = z.object({
   id: optionalId,
-  category: z
-    .enum(Object.keys(STORE_LABEL) as [StoreCategory, ...StoreCategory[]])
-    .describe(DESCRIBE.category),
+  category: z.enum(Object.keys(STORE_LABEL) as [StoreCategory, ...StoreCategory[]]),
   /** 店のチェーン名の指定（「マツキヨで」など）。無ければ null */
   chain: optionalText(40),
   /** 生鮮品・冷蔵品を含む */
   perishable: z.boolean(),
   /** 用事の前に寄るか後に寄るかの、入力文での指定（「その前に」「帰りに」など）。書かれていなければ null */
-  timing: z.enum(['before', 'after']).nullable().describe(DESCRIBE.timing),
+  timing: z.enum(['before', 'after']).nullable(),
   items: z.array(aiText(40)).transform((list) => list.filter((text) => text !== '').slice(0, 20)),
 });
 
@@ -179,13 +162,13 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 
 # 読み取り方
 - errands：場所と時刻のある用事（待ち合わせ、通院、打ち合わせ、飲み会など）。書かれていない場所・時刻は推測せず null にします。
-- placeIsSpecific：その名前だけで、地図の1か所に決まるなら true。例：東京駅、横浜アリーナ、港区芝公園4-2-8、みどり歯科、吉祥寺（駅名・施設名・住所・店名・地名）。どこの店・施設かが決まらない呼び方は false。例：歯医者、駅前の皮膚科、近所のスーパー、会社、駅、保育園、いつもの店（「駅前の」「近所の」が付いても、1か所には決まりません）。
-- startTime：用事が始まる時刻（その場所に着いている時刻）です。「8時に家を出る」「10時に出発」は家を出る時刻なので、startTime には入れず null にします。
+- placeIsSpecific：その名前だけで地図の1か所に決まるなら true（東京駅、横浜アリーナ、みどり歯科、吉祥寺、住所）。どこの店・施設かが決まらない呼び方は false（歯医者、駅前の皮膚科、近所のスーパー、会社）。
+- startTime：用事が始まる時刻。「8時に家を出る」は家を出る時刻なので、startTime は null。
 - kind：食事の予定は meal、飲み会・宴会は party、それ以外は other。
 - stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos があれば、そこに書かれた買う物も含めます。
-- category：品目から、買う店の種類を決めます。日用品・洗剤・ティッシュ・薬は drugstore、食材・飲み物は supermarket、工具・園芸・収納は home_center、パン屋の指定は bakery、外食は restaurant。convenience は「コンビニ」と書かれたときだけ。どれでもなければ other。
+- category：日用品・薬は drugstore、食材は supermarket、工具・収納は home_center。convenience は「コンビニ」と書かれたときだけ。ほかは other。
 - perishable：生鮮品・冷蔵品・冷凍品を含むなら true。
-- timing：その買い物・食事を、用事の前に済ませると書かれていれば before（「その前に」「行く前に」「行きに」）、用事の後と書かれていれば after（「そのあと」「終わったら」「帰りに」）。前後が書かれていなければ null（推測しません）。
+- timing：買い物を用事の前に済ませると書かれていれば before（「その前に」「行きに」）、後なら after（「そのあと」「終わったら」「帰りに」）。書かれていなければ null。
 - date：today か tomorrow。それ以外の日（明後日、来週など）は other。日付が書かれていなければ today。
 - mode：移動手段の指定が無ければ train。
 - errands に入れるのは、text に書かれた用事だけです。events（その日にすでに入っている予定）は参考の情報で、errands には入れません。text の用事が events のどれかと同じ予定のときだけ、その用事の sameAs に events の id を入れます。
@@ -193,7 +176,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - shoppingTime：用事が無く買い物だけで、出かける時刻が書かれているときだけ入れます。
 - 時刻は HH:mm（24時間制。24時は 00:00）。
 - title は 40 文字以内、place は 100 文字以内。stops と errands は、それぞれ 10 件まで。
-- rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。
+- rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。買い物だけの入力や、店に条件（「◯◯ポイントが貯まる店で」など）が付いた買い物は、外出の計画なので false（条件は読み取らず、買い物を stops に入れます）。
 - assumptions：日付・時刻・場所のあいまいな表現（「夕方」「いつもの店」など）を解釈したときだけ、どう解釈したかを書きます。それ以外は空にします。買い物の内容・品目名・店の種類の選び方は書きません。
 
 # 修正のとき（current があるとき）
@@ -206,9 +189,8 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 const PATCH_SYSTEM = `あなたは、外出の計画を作るための「読み取り係」です。<data> の errand（用事）について、question（確認の質問）への answer（利用者の回答）から分かったことを、submit_patch で提出します。
 
 - 回答から分かった項目だけを埋めます。回答に書かれていない項目は null にします（errand の値を写しません）。
-- 例：errand の place が「渋谷駅」で、answer が「18時からです」なら、place は null、startTime は 18:00。errand の startTime が 10:00 で、answer が「駅前のみどり歯科です」なら、place は「駅前のみどり歯科」、startTime は null。
-- placeIsSpecific：その名前だけで、地図の1か所に決まるなら true（駅名・施設名・住所・店名・地名）。「歯医者」「駅前の皮膚科」「近所のスーパー」のように、どこの店・施設かが決まらない呼び方は false。
-- startTime：用事が始まる時刻です。家を出る時刻は入れません。
+- 例：errand の place が「渋谷駅」で、answer が「18時からです」なら、place は null、startTime は 18:00。
+- placeIsSpecific：その名前だけで地図の1か所に決まるなら true。「歯医者」「駅前の皮膚科」のように決まらない呼び方は false。
 - 時刻は HH:mm（24時間制）。`;
 
 const DECIDE_SYSTEM = `あなたは、外出の計画を作るための「判断係」です。<data> の用事（errands）・買い物（stops）・店の候補（candidates）・その日の条件を見て、submit_decisions で提出します。時刻の計算はしません。

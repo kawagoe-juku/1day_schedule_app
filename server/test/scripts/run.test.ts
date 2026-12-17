@@ -501,7 +501,7 @@ describe('run', () => {
     );
     // 見積もりは上限に収まるが、同時に確保できるのは1件だけ（小さい2件の和が上限を超える）。
     // 実際の費用は小さいので、精算のあとなら次を確保できる
-    const capUsd = 0.08;
+    const capUsd = 0.075;
     const [smallest, second] = [...reservations].sort((a, b) => a - b);
     expect(smallest! + second!).toBeGreaterThan(capUsd);
     const { send, requests } = fakeSend((input) =>
