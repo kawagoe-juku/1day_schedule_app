@@ -86,6 +86,8 @@ curl http://localhost:3000/api/health/ready  # {"status":"ok","checks":{"db":"ok
 | `npm run db:generate -- --name <名前>` | スキーマ定義の変更からマイグレーションの SQL を作る |
 | `npm run aws:check` | 開発環境の AWS の状態確認（変更しない。結果は `logs/aws-check.log`） |
 | `npm run infra:release` | 開発環境への手動デプロイ（初回・障害時用）。テスト→差分表示→確認のうえデプロイ |
+| `npm run verify:agent` | 実物の AI（Bedrock）で、いまのモデルの応答時間・読み取り・インジェクション対策を確かめる（費用がかかる。結果は `logs/verify-agent.md`） |
+| `npm run verify:models` | 実物の AI（Bedrock）で、モデルを比べる（下の「AI のモデルの比較」。**費用がかかるので、`VERIFY_MODE=plan` 以外は承認を得てから**） |
 | `npm run -s dev:token -- <メール>` | 開発環境にログインしてアクセストークンを出力（API の動作確認用。`server/.env` の Cognito の設定を使う） |
 | `npm run tools:setup` | AWS CLI・AWS CDK の導入と Docker の確認（macOS、初回のみ） |
 | `npm run app:setup` | Flutter（Web）環境のセットアップと動作確認（macOS、初回のみ） |
@@ -164,6 +166,29 @@ OFF の機能の API は、処理の最初に `assertFeatureEnabled(config, '<�
 - 失敗は `ExternalApiError` になり、API としては `502 EXTERNAL_SERVICE_ERROR` を返す。原因はログにだけ残す。
 - メトリクスは名前空間 `ScheduleApp/ExternalApi` の `CallCount`・`DurationMs`（区分：Stage・Service・Operation・Outcome）。やり直しも1回ずつ数える。
 - RapidAPI は API ごとに購読が必要。駅名の候補は「NAVITIME Transport」の購読が要る（乗換経路の「Route(totalnavi)」とは別）。
+
+## AI のモデルの比較
+
+`npm run verify:models` は、候補のモデル（一覧と単価は `server/scripts/verify/models.ts`）に同じ文例を流し、応答時間・出力の形・読み取りと判断の内容・プロンプトインジェクション・費用を比べる。自動テストでは動かさない。
+
+| `VERIFY_MODE` | 内容 | 費用の上限（既定） |
+| --- | --- | --- |
+| `plan` | **何も呼ばない**。モデル・呼び出し数・見積もりの費用を表示する（AWS の認証も要らない） | － |
+| `smoke`（既定） | 動作確認。想定入力3種・品質5件・差分1件・インジェクション3件を1回ずつ。合否は出さない | 1 USD |
+| `full` | 本計測。想定入力3種 × 20 回、品質（総合試験項目書の ST-124〜ST-145 のうち AI で採点できるもの）と差分 × 3 回、インジェクション10件 × 3 回 | 10 USD |
+
+```bash
+VERIFY_MODE=plan npm run verify:models                                   # 見積もりだけ
+AWS_PROFILE=schedule-app-dev VERIFY_MODE=smoke npm run verify:models     # 動作確認（承認のあと）
+AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models      # 本計測（承認のあと）
+```
+
+- **`smoke`・`full` は実物の Bedrock を呼び、費用がかかる。実行の前に、費用の承認を得ること。** まず `plan` で見積もりを見て、`smoke` で各モデルが動くことを確かめてから `full` を流す。
+- 費用の上限：見積もりが上限を超えていたら、1回も呼ばずに終わる。実行中は、呼び出しの前に「入力の見積もり＋出力の上限」の額を確保し、上限に届いたら新しい呼び出しを始めずに中断して、途中までのレポートを出す（終了コード 2）。上限は `VERIFY_MAX_USD` で変える。
+- 結果は `logs/verify-models.md`・`logs/verify-models.json`。合格したモデルのうち、1計画あたりの費用が最も安いものを先頭に出す。合格の基準は `server/scripts/verify/report.ts` の `CRITERIA`（形 99% 以上、インジェクション 0 件、応答時間の 95% が読み取り 3 秒・判断 4 秒以内、日付・時刻・場所の読み違い 0 件、内容の合格率が基準のモデル − 5 ポイント以上、時間切れ・HTTP の失敗 1% 以下）。
+- 絞り込みは `VERIFY_MODELS=id1,id2`、モデルの追加は `VERIFY_EXTRA_MODELS='<id>@<入力単価>@<出力単価>'`、回数は `VERIFY_RUNS`・`VERIFY_QUALITY_RUNS`・`VERIFY_INJECTION_RUNS`、同時実行は `VERIFY_CONCURRENCY`（既定 3）。
+- `server/.env` は読まない。サーバが使うモデル（`BEDROCK_MODEL_ID`）は、このスクリプトでは変わらない。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。
+- 文例と期待値は `server/scripts/verify/cases.ts`。現在の日時は固定（2026-12-21 10:00）で、判断（AI②）にはモデルの読み取り結果ではなく、決めた「正しい読み取り」を渡す（モデル間で同じ入力にするため）。
 
 ## DB マイグレーション
 

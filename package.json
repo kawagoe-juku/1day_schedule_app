@@ -38,6 +38,7 @@
     "aws:check": "bash scripts/aws-check.sh",
     "dev:token": "node scripts/dev-token.mjs",
     "verify:agent": "npm run verify:agent -w server",
+    "verify:models": "npm run verify:models -w server",
     "verify:routes": "npm run verify:routes -w server"
   },
   "devDependencies": {

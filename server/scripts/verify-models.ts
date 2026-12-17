@@ -1,0 +1,87 @@
+/**
+ * 実際の Bedrock で、モデルを比べる手動のスクリプト（応答時間・形・内容・インジェクション・費用）。
+ * 自動テストでは動かさない。**費用がかかるので、plan 以外は承認を得てから実行する。**
+ *
+ *   VERIFY_MODE=plan   何も呼ばない。モデル・呼び出し数・見積もりの費用を表示する（AWS の認証も要らない）
+ *   VERIFY_MODE=smoke  動作確認（既定）。各モデルで少しだけ流す。上限 1 USD
+ *   VERIFY_MODE=full   本計測。上限 10 USD
+ *
+ * 実行：AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models（リポジトリのルートで）
+ * 結果：logs/verify-models.md・logs/verify-models.json
+ * 絞り込み・追加・回数・上限は、VERIFY_MODELS・VERIFY_EXTRA_MODELS・VERIFY_RUNS・VERIFY_QUALITY_RUNS・
+ * VERIFY_INJECTION_RUNS・VERIFY_CONCURRENCY・VERIFY_MAX_USD で変えられる。
+ * server/.env は読まない（モデルは一覧から、リージョンは AWS_REGION か ap-northeast-1）。
+ */
+import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { estimate } from './verify/budget.js';
+import { selectModels } from './verify/models.js';
+import { buildReport } from './verify/report.js';
+import { countCalls, DEFAULTS, readSettings, run, type Send } from './verify/run.js';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const print = (line: string) => void process.stdout.write(`${line}\n`);
+const usd = (value: number) => `${value.toFixed(2)} USD`;
+
+try {
+  const settings = readSettings(process.env);
+  const models = selectModels(process.env);
+
+  /** そのモードで流したときの、呼び出し数と見積もりを表示する。上限を超えるなら true */
+  const showEstimate = (mode: 'smoke' | 'full', runs: typeof settings.runs, capUsd: number) => {
+    const counts = countCalls({ mode, runs });
+    const estimated = estimate(models, counts);
+    print(
+      `${mode}：1モデルあたり 読み取り ${counts.interpret} 回・判断 ${counts.decide} 回・差分 ${counts.patch} 回` +
+        `（想定入力 ${runs.timing} 回、品質 ${runs.quality} 回、インジェクション ${runs.injection} 回）`,
+    );
+    for (const m of estimated.perModel) {
+      print(
+        `  ${m.id}：${m.calls} 回、入力 約 ${m.inputTokens}／出力 約 ${m.outputTokens} トークン、約 ${usd(m.usd)}`,
+      );
+    }
+    const over = estimated.totalUsd > capUsd;
+    print(
+      `  合計 約 ${usd(estimated.totalUsd)}（上限 ${usd(capUsd)}）${over ? ' → 上限を超えるので実行しない' : ''}`,
+    );
+    return over;
+  };
+
+  if (settings.mode === 'plan') {
+    print('モデルの比較（plan：何も呼ばない）');
+    for (const m of models) {
+      print(
+        `- ${m.id}（${m.label}・${m.role}）：入力 ${m.price.input}／出力 ${m.price.output} USD（100万トークン）`,
+      );
+    }
+    showEstimate('smoke', DEFAULTS.smoke.runs, DEFAULTS.smoke.capUsd);
+    showEstimate('full', settings.runs, settings.capUsd);
+  } else if (showEstimate(settings.mode, settings.runs, settings.capUsd)) {
+    process.exitCode = 2;
+  } else {
+    // Bedrock へつなぐのは、実際に流すときだけ
+    const client = new BedrockRuntimeClient({
+      region: process.env.AWS_REGION ?? 'ap-northeast-1',
+      maxAttempts: 1,
+    });
+    const send: Send = (input, abortSignal) =>
+      client.send(new ConverseCommand(input), { abortSignal });
+    const at = new Date(Date.now() + 9 * 3600_000).toISOString().replace(/\.\d+Z$/, '+09:00');
+    const { result, exitCode } = await run({ ...settings, models, send, at, log: print });
+    const { markdown, summary } = buildReport(result);
+    mkdirSync(resolve(ROOT, 'logs'), { recursive: true });
+    writeFileSync(resolve(ROOT, 'logs/verify-models.md'), markdown);
+    writeFileSync(
+      resolve(ROOT, 'logs/verify-models.json'),
+      JSON.stringify({ summary, records: result.records }, null, 2),
+    );
+    print(markdown);
+    process.exitCode = exitCode;
+  }
+} catch (error) {
+  // 設定の誤りなど。入力・出力の文字列は出さない
+  print(`エラー：${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+}

@@ -19,6 +19,8 @@ export interface CallRecord {
   outcome: Outcome;
   /** 失敗の種類（エラーの名前など。入力・出力の文字列は入れない） */
   detail?: string;
+  /** HTTP の失敗のときのステータス */
+  status?: number;
   /** 手元で計った全体の時間（スロットリングでやり直した回は含めない） */
   ms: number;
   /** Bedrock が返した処理時間（参考） */
