@@ -13,7 +13,8 @@ TypeScript の CDK アプリ。ルートの npm workspaces に含まれる。ア
 - **外部 API キー**：Secrets Manager に次を登録してある（dev は環境名なし、stg・prod は `ai-schedule-app/<stage>/…`）。未登録だとサーバのタスクが起動できない。値の形式は JSON で、キー名は `lib/secrets.ts` のとおり。
   - `ai-schedule-app/google-maps-api-key`（キー `I_SCHEDULE_APP_FOR_SERVER`。サーバ用、IP 制限あり）
   - `ai-schedule-app/navitime-rapidapi-key`（キー `NAVITIME_RAPIDAPI_KEY`）
-  - `ai-schedule-app/google-maps-api-key_web`（画面用。画面の実装時に使う。`aws:check` で存在だけ確認する）
+  - `ai-schedule-app/google-maps-api-key_web`（キー `AI_SCHEDULE_APP_FOR_WEB`。画面の地図用。サーバが環境変数 `GOOGLE_MAPS_BROWSER_KEY` で受け取り、`GET /api/config` で画面へ渡す。公開前提のキーなので、Google 側で HTTP リファラー（各環境のドメイン）と API（Maps JavaScript API だけ）に制限する。制限の設定はこちらからは確かめられない）
+  - **stg・prod を初めてデプロイする前に、3つとも `ai-schedule-app/<stage>/…` で登録する**（画面用も含む。無いとタスクが起動できない）。画面用のキーが無効・制限に合わないだけなら、サーバは動き、画面は簡易地図になる。
 - **カレンダー連携の OAuth クライアント**：Secrets Manager に次を登録する（名前の規則は外部 API キーと同じ。手順は [`docs/setup/calendar-integration.md`](../docs/setup/calendar-integration.md)）。**ECS の `secrets` では注入しない**（注入すると未登録のときにサーバが起動できないため）。サーバは名前だけを環境変数で受け取り、使うときに読む。未登録の間は「連携する」だけが使えず（501）、登録後は再デプロイなしで使える。
   - `ai-schedule-app/google-oauth-client`（キー `GOOGLE_CLIENT_ID`・`GOOGLE_CLIENT_SECRET`）
   - `ai-schedule-app/microsoft-oauth-client`（キー `MS_CLIENT_ID`・`MS_CLIENT_SECRET`）

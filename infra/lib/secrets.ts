@@ -9,6 +9,8 @@
  */
 export const EXTERNAL_SECRETS = {
   googleMapsServer: { name: 'google-maps-api-key', key: 'I_SCHEDULE_APP_FOR_SERVER' },
+  // 画面の地図用（公開前提のキー。サーバが /api/config で画面へ渡す。HTTP リファラーで制限する）
+  googleMapsBrowser: { name: 'google-maps-api-key_web', key: 'AI_SCHEDULE_APP_FOR_WEB' },
   navitime: { name: 'navitime-rapidapi-key', key: 'NAVITIME_RAPIDAPI_KEY' },
 } as const;
 

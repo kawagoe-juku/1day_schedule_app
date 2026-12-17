@@ -181,6 +181,7 @@ export class AppStack extends Stack {
       secrets: {
         ...dbSecrets,
         GOOGLE_MAPS_SERVER_KEY: external('googleMapsServer'),
+        GOOGLE_MAPS_BROWSER_KEY: external('googleMapsBrowser'),
         NAVITIME_RAPIDAPI_KEY: external('navitime'),
       },
     });
