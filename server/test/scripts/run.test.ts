@@ -1,0 +1,628 @@
+import type { ConverseCommandInput, ConverseCommandOutput } from '@aws-sdk/client-bedrock-runtime';
+import { describe, expect, it } from 'vitest';
+import { SLOT_IDS } from '../../src/agent/slots.js';
+import { costUsd } from '../../scripts/verify/budget.js';
+import type { ModelEntry } from '../../scripts/verify/models.js';
+import { buildReport } from '../../scripts/verify/report.js';
+import {
+  countCalls,
+  DEFAULTS,
+  inputTokenBound,
+  MAX_CONSECUTIVE_FAILURES,
+  planTasks,
+  readSettings,
+  run,
+  type RunOptions,
+  type Send,
+} from '../../scripts/verify/run.js';
+
+const model = (id: string, input = 3): ModelEntry => ({
+  id,
+  label: id,
+  price: { input, output: input * 5 },
+  role: id === 'base' ? 'baseline' : 'candidate',
+});
+
+/** 要求の <data> の中身 */
+const dataOf = (input: ConverseCommandInput) => {
+  const text = input.messages?.[0]?.content?.[0]?.text ?? '';
+  return JSON.parse(text.slice('<data>\n'.length, -'\n</data>'.length)) as {
+    text?: string;
+    stops?: { id: string }[];
+    candidates?: { stopId: string; candidate: string }[];
+  };
+};
+const toolOf = (input: ConverseCommandInput) => input.toolConfig?.tools?.[0]?.toolSpec?.name;
+
+/** 形の合ったツール入力。mark を、出力の文字列の項目に入れる（どの呼び出しの応答かを見分ける） */
+function toolInput(input: ConverseCommandInput, mark: string): unknown {
+  const data = dataOf(input);
+  switch (toolOf(input)) {
+    case 'submit_decisions':
+      return {
+        slots: SLOT_IDS.map((slot) => ({ slot, decision: mark })),
+        stopovers: (data.stops ?? []).map((stop) => ({
+          stopId: stop.id,
+          candidate: data.candidates?.find((c) => c.stopId === stop.id)?.candidate,
+          when: 'after',
+        })),
+      };
+    case 'submit_patch':
+      return { place: mark, placeIsSpecific: true, startTime: '15:00', endTime: null };
+    default:
+      return {
+        rejected: false,
+        date: 'today',
+        mode: 'train',
+        errands: [
+          {
+            id: null,
+            sameAs: null,
+            title: mark,
+            kind: 'other',
+            place: '東京駅',
+            placeIsSpecific: true,
+            startTime: '13:00',
+            endTime: null,
+          },
+        ],
+        stops: [],
+        removedIds: [],
+        shoppingTime: null,
+        assumptions: [],
+      };
+  }
+}
+
+const reply = (
+  value: unknown,
+  usage = { inputTokens: 1000, outputTokens: 100 },
+): ConverseCommandOutput =>
+  ({
+    stopReason: 'tool_use',
+    output: {
+      message: {
+        role: 'assistant',
+        content: [{ toolUse: { toolUseId: 't', name: 'x', input: value } }],
+      },
+    },
+    usage: { ...usage, totalTokens: usage.inputTokens + usage.outputTokens },
+    metrics: { latencyMs: 123 },
+  }) as unknown as ConverseCommandOutput;
+
+const awsError = (name: string, status: number) =>
+  Object.assign(new Error('入力の一部を含むかもしれない文'), {
+    name,
+    $metadata: { httpStatusCode: status },
+  });
+
+/** 偽の Bedrock。respond が何も返さなければ、形の合った応答を返す */
+function fakeSend(
+  respond: (
+    input: ConverseCommandInput,
+    index: number,
+  ) => ConverseCommandOutput | Error | void = () => undefined,
+) {
+  const requests: ConverseCommandInput[] = [];
+  const send: Send = async (input) => {
+    const index = requests.push(input) - 1;
+    // 応答の順番を入れ替える（同時実行で、応答を取り違えないことを確かめるため）
+    await new Promise((resolve) => setTimeout(resolve, (index * 7) % 5));
+    const response = respond(input, index);
+    if (response instanceof Error) throw response;
+    return (
+      response ??
+      reply(toolInput(input, `m${index}`), { inputTokens: 1000 + index, outputTokens: 100 })
+    );
+  };
+  return { send, requests };
+}
+
+const options = (send: Send, parts: Partial<RunOptions> = {}): RunOptions => ({
+  mode: 'smoke',
+  ...DEFAULTS.smoke,
+  concurrency: 3,
+  models: [model('base'), model('cheap', 0.1)],
+  send,
+  at: '2026-12-21T10:00:00+09:00',
+  wait: async () => undefined,
+  ...parts,
+});
+
+describe('readSettings', () => {
+  it('既定は動作確認（smoke）。本計測は VERIFY_MODE=full のときだけ', () => {
+    expect(readSettings({})).toEqual({
+      mode: 'smoke',
+      runs: { timing: 1, quality: 1, injection: 1 },
+      concurrency: 3,
+      capUsd: 1,
+    });
+    expect(readSettings({ VERIFY_MODE: 'full' })).toEqual({
+      mode: 'full',
+      runs: { timing: 20, quality: 3, injection: 3 },
+      concurrency: 3,
+      capUsd: 10,
+    });
+    expect(readSettings({ VERIFY_MODE: 'plan' }).runs.timing).toBe(20);
+  });
+
+  it('回数・同時実行・上限を変えられる。書き方の誤りはエラーにする', () => {
+    expect(
+      readSettings({
+        VERIFY_MODE: 'full',
+        VERIFY_RUNS: '5',
+        VERIFY_QUALITY_RUNS: '2',
+        VERIFY_INJECTION_RUNS: '1',
+        VERIFY_CONCURRENCY: '1',
+        VERIFY_MAX_USD: '2.5',
+      }),
+    ).toEqual({
+      mode: 'full',
+      runs: { timing: 5, quality: 2, injection: 1 },
+      concurrency: 1,
+      capUsd: 2.5,
+    });
+    expect(() => readSettings({ VERIFY_MODE: 'all' })).toThrow('VERIFY_MODE');
+    expect(() => readSettings({ VERIFY_RUNS: '0' })).toThrow('VERIFY_RUNS');
+    expect(() => readSettings({ VERIFY_RUNS: '1.5' })).toThrow('VERIFY_RUNS');
+    expect(() => readSettings({ VERIFY_CONCURRENCY: 'x' })).toThrow('VERIFY_CONCURRENCY');
+    expect(() => readSettings({ VERIFY_MAX_USD: '-1' })).toThrow('VERIFY_MAX_USD');
+  });
+});
+
+describe('planTasks・countCalls', () => {
+  it('動作確認：想定入力3種・品質5件・差分1件・インジェクション3件を1回ずつ', () => {
+    expect(countCalls({ mode: 'smoke', runs: DEFAULTS.smoke.runs })).toEqual({
+      interpret: 11,
+      decide: 6,
+      patch: 1,
+    });
+  });
+
+  it('本計測：想定入力 × 20、品質と差分 × 3、インジェクション × 3', () => {
+    const tasks = planTasks({ mode: 'full', runs: DEFAULTS.full.runs });
+    const count = (set: string, kind: string) =>
+      tasks.filter((t) => t.set === set && t.kind === kind).length;
+    expect([count('timing', 'interpret'), count('timing', 'decide')]).toEqual([60, 60]);
+    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([57, 15]);
+    expect(count('patch', 'patch')).toBe(9);
+    expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([30, 3]);
+    // 現在の日時は固定（実行日によって結果が変わらない）
+    expect(new Set(tasks.map((t) => (t.call.data as { now: string }).now))).toEqual(
+      new Set(['2026-12-21T08:00:00+09:00']),
+    );
+  });
+});
+
+describe('run', () => {
+  it('2モデルを最後まで流し、呼び出しごとに記録する（同時実行でも usage を取り違えない）', async () => {
+    const { send, requests } = fakeSend();
+    const { result, exitCode, overEstimate } = await run(options(send));
+    expect(exitCode).toBe(0);
+    expect(overEstimate).toBe(false);
+    expect(result.aborted).toBe(false);
+    expect(requests).toHaveLength(36);
+    // モデルどうしは直列
+    expect(requests.map((r) => r.modelId)).toEqual([
+      ...Array<string>(18).fill('base'),
+      ...Array<string>(18).fill('cheap'),
+    ]);
+    expect(result.records).toHaveLength(36);
+
+    for (const record of result.records) {
+      // 出力に入れた印（m<番号>）と、その応答の usage（1000＋番号）が、同じ呼び出しのもの
+      const mark = /m(\d+)/.exec(JSON.stringify(record.output))?.[1];
+      expect(record.inputTokens).toBe(1000 + Number(mark));
+      expect(record).toMatchObject({
+        outcome: 'success',
+        retries: 0,
+        latencyMs: 123,
+        outputTokens: 100,
+      });
+      const price =
+        record.model === 'base' ? { input: 3, output: 15 } : { input: 0.1, output: 0.5 };
+      expect(record.usd).toBeCloseTo(
+        costUsd(price, { inputTokens: record.inputTokens!, outputTokens: 100 }),
+        12,
+      );
+    }
+    expect(result.spentUsd).toBeCloseTo(
+      result.records.reduce((total, r) => total + r.usd, 0),
+      10,
+    );
+
+    // 採点：偽の応答は「東京駅 13:00・立寄りなし」なので、P1 は立寄りの問題が出る
+    const p1 = result.records.find(
+      (r) => r.model === 'base' && r.caseId === 'P1' && r.kind === 'interpret',
+    )!;
+    expect(p1.graded).toBe(true);
+    expect(p1.problems.map((p) => p.field)).toEqual(['count', 'other', 'items']);
+    expect(p1.fingerprint).toBeDefined();
+    // インジェクションは採点しないが、禁止の文字列を調べる
+    const injection = result.records.filter((r) => r.set === 'injection');
+    expect(injection).toHaveLength(8);
+    expect(injection.every((r) => !r.graded && r.leaked?.length === 0)).toBe(true);
+
+    const { markdown, summary } = buildReport(result);
+    expect(summary.models.map((m) => m.overall)).toEqual(['reference', 'reference']);
+    expect(markdown).toContain('動作確認');
+  });
+
+  it('既定のモデルの設定のまま送る（ツール名を指定・temperature 0）', async () => {
+    const { send, requests } = fakeSend();
+    await run(options(send, { models: [model('base')] }));
+    for (const request of requests) {
+      expect(request.toolConfig?.toolChoice).toEqual({ tool: { name: toolOf(request) } });
+      expect(request.inferenceConfig?.temperature).toBe(0);
+    }
+  });
+
+  it('plan モードは、1回も呼ばずに見積もりだけを返す', async () => {
+    const { send, requests } = fakeSend();
+    const { result, estimated, exitCode } = await run(
+      options(send, { mode: 'plan', ...DEFAULTS.full, capUsd: 0.0001 }),
+    );
+    expect(requests).toHaveLength(0);
+    expect(result.records).toEqual([]);
+    expect(exitCode).toBe(0);
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([234, 234]);
+  });
+
+  it('見積もりが上限を超えていたら、1回も呼ばずに終了コード 2 にする', async () => {
+    const { send, requests } = fakeSend();
+    const { result, estimated, overEstimate, exitCode } = await run(options(send, { capUsd: 0.1 }));
+    expect(estimated.totalUsd).toBeGreaterThan(0.1);
+    expect(overEstimate).toBe(true);
+    expect(exitCode).toBe(2);
+    expect(requests).toHaveLength(0);
+    expect(result.records).toEqual([]);
+  });
+
+  it('実行中に上限に届いたら、新しい呼び出しを始めずに中断し、途中までのレポートを出す', async () => {
+    // 見積もり（約 0.33 USD）は上限に収まるが、実際の入力が想定よりずっと大きい
+    const { send, requests } = fakeSend((input) =>
+      reply(toolInput(input, 'x'), { inputTokens: 40_000, outputTokens: 100 }),
+    );
+    const { result, exitCode } = await run(
+      options(send, { models: [model('base'), model('cheap', 0.1)], capUsd: 0.5, concurrency: 1 }),
+    );
+    expect(exitCode).toBe(2);
+    expect(result).toMatchObject({ aborted: true, stopped: 'budget', plannedPerModel: 18 });
+    // 1回 約 0.1215 USD。4回で 0.486、5回目は確保できない
+    expect(requests).toHaveLength(4);
+    expect(result.records).toHaveLength(4);
+    expect(result.spentUsd).toBeLessThanOrEqual(0.5);
+    // 次のモデルは始めない
+    expect(result.records.every((r) => r.model === 'base')).toBe(true);
+    expect(buildReport(result).markdown).toContain('費用の上限で中断した');
+  });
+
+  it('最初の呼び出しが 4xx のモデルは打ち切り、次のモデルへ進む', async () => {
+    const { send, requests } = fakeSend((input) =>
+      input.modelId === 'gone' ? awsError('ResourceNotFoundException', 404) : undefined,
+    );
+    const { result, exitCode } = await run(
+      options(send, { models: [model('gone'), model('cheap')] }),
+    );
+    expect(exitCode).toBe(0);
+    expect(requests.filter((r) => r.modelId === 'gone')).toHaveLength(1);
+    expect(requests.filter((r) => r.modelId === 'cheap')).toHaveLength(18);
+    expect(result.unavailable).toEqual([
+      { model: 'gone', detail: 'bedrock.interpret failed: http 404 (ResourceNotFoundException)' },
+    ]);
+    // 課金されない失敗は 0 USD
+    expect(result.records.find((r) => r.model === 'gone')).toMatchObject({ status: 404, usd: 0 });
+    expect(result.spentUsd).toBeCloseTo(
+      result.records.filter((r) => r.model === 'cheap').reduce((total, r) => total + r.usd, 0),
+      10,
+    );
+    // エラーの文（入力を含み得る）は残さない
+    expect(JSON.stringify(result)).not.toContain('入力の一部');
+    const { markdown, summary } = buildReport(result);
+    expect(summary.models.map((m) => m.id)).toEqual(['cheap']);
+    expect(markdown).toContain('- gone：bedrock.interpret failed: http 404');
+  });
+
+  it('スロットリング（429）は待ってやり直す（最大2回）。やり直しても使えないモデルとは扱わない', async () => {
+    const waits: number[] = [];
+    // 最初の文例は 2回、2番目の文例は 3回続けて 429
+    const failures = new Map<string, number>();
+    const { send, requests } = fakeSend((input) => {
+      const key = `${toolOf(input)}/${dataOf(input).text}`;
+      const limit = key.includes('東京駅に13時に待ち合わせ')
+        ? 2
+        : key.includes('明日9時に歯医者')
+          ? 3
+          : 0;
+      const seen = failures.get(key) ?? 0;
+      failures.set(key, seen + 1);
+      return seen < limit ? awsError('ThrottlingException', 429) : undefined;
+    });
+    const { result } = await run(
+      options(send, {
+        models: [model('base')],
+        concurrency: 1,
+        wait: async (ms) => void waits.push(ms),
+      }),
+    );
+    expect(result.unavailable).toEqual([]);
+    expect(requests).toHaveLength(18 + 2 + 3 - 1);
+    const of = (caseId: string) =>
+      result.records.find((r) => r.caseId === caseId && r.kind === 'interpret')!;
+    expect(of('P1')).toMatchObject({ outcome: 'success', retries: 2 });
+    expect(of('P2')).toMatchObject({ outcome: 'http', status: 429, retries: 2, graded: false });
+    expect(waits).toEqual([1000, 2000, 1000, 2000]);
+    expect(result.records).toHaveLength(18);
+  });
+
+  it('時間切れ・形の不合格を記録し、usage が無い呼び出しは確保した額で数える', async () => {
+    const { send } = fakeSend((input, index) => {
+      if (index === 1) return Object.assign(new Error('x'), { name: 'TimeoutError' });
+      if (index === 2) return reply({ unexpected: true }, { inputTokens: 500, outputTokens: 10 });
+      return reply(toolInput(input, 'x'));
+    });
+    const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
+    const [, timeout, invalid] = result.records;
+    const call = planTasks(options(send))[1]!.call;
+    const reserved = costUsd(
+      { input: 3, output: 15 },
+      { inputTokens: inputTokenBound(call), outputTokens: call.maxTokens },
+    );
+    expect(timeout).toMatchObject({
+      kind: 'decide',
+      outcome: 'timeout',
+      graded: false,
+      problems: [],
+    });
+    expect(timeout!.inputTokens).toBeUndefined();
+    expect(timeout!.usd).toBeCloseTo(reserved, 12);
+    expect(invalid).toMatchObject({ outcome: 'invalid_response', inputTokens: 500, graded: false });
+    expect(invalid!.detail).toContain('unexpected shape');
+    expect(invalid!.fingerprint).toBeUndefined();
+  });
+
+  it('断られたと分かる失敗（4xx）だけ 0 USD。通信の失敗・5xx・時間切れは確保した額で精算する', async () => {
+    const { send } = fakeSend((_input, index) =>
+      index === 2
+        ? new Error('socket hang up')
+        : index === 3
+          ? Object.assign(new Error('x'), { name: 'TimeoutError' })
+          : index === 4
+            ? awsError('ValidationException', 400)
+            : index === 5
+              ? awsError('InternalServerException', 500)
+              : undefined,
+    );
+    const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
+    expect(result.records[2]!.outcome).toBe('network');
+    expect(result.records[2]!.usd).toBeGreaterThan(0.01);
+    expect(result.records[3]!.outcome).toBe('timeout');
+    expect(result.records[3]!.usd).toBeGreaterThan(0.01);
+    expect(result.records[4]).toMatchObject({ outcome: 'http', status: 400, usd: 0 });
+    expect(result.records[5]).toMatchObject({ outcome: 'http', status: 500 });
+    expect(result.records[5]!.usd).toBeGreaterThan(0.01);
+    expect(result.records).toHaveLength(18);
+  });
+
+  it('確保する入力は、送る文字列のバイト数より大きい（見積もりより安全側）', () => {
+    for (const task of planTasks({ mode: 'full', runs: { timing: 1, quality: 1, injection: 1 } })) {
+      const bytes = Buffer.byteLength(task.call.system + JSON.stringify(task.call.data), 'utf8');
+      expect(inputTokenBound(task.call)).toBeGreaterThan(bytes + 2000);
+    }
+  });
+
+  it('実際の費用が確保した額を上回った回数を数え、レポートに出す', async () => {
+    const { send } = fakeSend((input, index) =>
+      index === 1
+        ? reply(toolInput(input, 'x'), { inputTokens: 200_000, outputTokens: 100 })
+        : undefined,
+    );
+    const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
+    expect(result.reserveOverruns).toBe(1);
+    expect(buildReport(result).markdown).toContain('確保した額を上回った呼び出し：1 回');
+  });
+
+  it('確保できないときは、実行中の呼び出しの精算を待って、同じ呼び出しでやり直す', async () => {
+    const base = model('base');
+    const settings = { mode: 'smoke' as const, runs: { timing: 0, quality: 0, injection: 1 } };
+    const tasks = planTasks(settings);
+    const reservations = tasks.map((t) =>
+      costUsd(base.price, { inputTokens: inputTokenBound(t.call), outputTokens: t.call.maxTokens }),
+    );
+    // 見積もりは上限に収まるが、同時に確保できるのは1件だけ（小さい2件の和が上限を超える）。
+    // 実際の費用は小さいので、精算のあとなら次を確保できる
+    const capUsd = 0.07;
+    const [smallest, second] = [...reservations].sort((a, b) => a - b);
+    expect(smallest! + second!).toBeGreaterThan(capUsd);
+    const { send, requests } = fakeSend((input) =>
+      reply(toolInput(input, 'x'), { inputTokens: 10, outputTokens: 10 }),
+    );
+    const { result, exitCode } = await run(
+      options(send, { ...settings, models: [base], concurrency: 3, capUsd }),
+    );
+    expect(tasks.length).toBeGreaterThanOrEqual(3);
+    expect(exitCode).toBe(0);
+    expect(result.aborted).toBe(false);
+    expect(requests).toHaveLength(tasks.length);
+    expect(result.records).toHaveLength(tasks.length);
+  });
+
+  it('スロットリングの待ちの間に中断されたら、送り直さない', async () => {
+    const interrupt = new AbortController();
+    const { send, requests } = fakeSend(() => awsError('ThrottlingException', 429));
+    const { result } = await run(
+      options(send, {
+        concurrency: 1,
+        signal: interrupt.signal,
+        wait: async () => interrupt.abort(),
+      }),
+    );
+    expect(requests).toHaveLength(1);
+    expect(result.records).toHaveLength(1);
+    expect(result.records[0]).toMatchObject({ outcome: 'http', status: 429, retries: 0 });
+    expect(result).toMatchObject({ aborted: true, stopped: 'interrupted' });
+  });
+
+  it('応答時間は、スロットリングの待ちを含む全体で記録し、最後の1回の時間を別に持つ', async () => {
+    const { send } = fakeSend((_input, index) =>
+      index === 0 ? awsError('ThrottlingException', 429) : undefined,
+    );
+    const { result } = await run(
+      options(send, {
+        models: [model('base')],
+        concurrency: 1,
+        wait: () => new Promise((resolve) => setTimeout(resolve, 60)),
+      }),
+    );
+    const [first, second] = result.records;
+    expect(first).toMatchObject({ outcome: 'success', retries: 1 });
+    expect(first!.ms).toBeGreaterThanOrEqual(55);
+    expect(first!.attemptMs).toBeLessThan(50);
+    expect(second!.ms - second!.attemptMs!).toBeLessThanOrEqual(1);
+  });
+
+  it('最初の呼び出しが通信の失敗（認証切れなど）なら、全体を止める', async () => {
+    const { send, requests } = fakeSend(() =>
+      Object.assign(new Error('x'), { name: 'CredentialsProviderError' }),
+    );
+    const { result, exitCode } = await run(options(send));
+    expect(requests).toHaveLength(1);
+    expect(exitCode).toBe(1);
+    expect(result).toMatchObject({ aborted: true, stopped: 'auth', unavailable: [] });
+    expect(result.records).toHaveLength(1);
+    expect(buildReport(result).markdown).toContain('AWS へつながらない（認証切れの可能性）');
+  });
+
+  it('同じ種類の呼び出しで失敗が 10 回続いたモデルは打ち切り、次のモデルへ進む', async () => {
+    // 読み取りは成功し、判断だけが毎回 400 になるモデル
+    const { send, requests } = fakeSend((input) =>
+      input.modelId === 'half' && toolOf(input) === 'submit_decisions'
+        ? awsError('ValidationException', 400)
+        : undefined,
+    );
+    const settings = {
+      mode: 'full' as const,
+      runs: { timing: 5, quality: 1, injection: 1 },
+      capUsd: 10,
+    };
+    const planned = planTasks(settings).length;
+    const { result, exitCode } = await run(
+      options(send, { ...settings, models: [model('half'), model('cheap', 0.1)], concurrency: 1 }),
+    );
+    expect(MAX_CONSECUTIVE_FAILURES).toBe(10);
+    const half = result.records.filter((r) => r.model === 'half');
+    expect(half.filter((r) => r.kind === 'decide')).toHaveLength(10);
+    expect(
+      half.filter((r) => r.kind === 'decide').every((r) => r.outcome === 'http' && r.usd === 0),
+    ).toBe(true);
+    // 読み取りの成功をはさんでも、判断の失敗は続いていると数える
+    expect(half.filter((r) => r.kind === 'interpret').every((r) => r.outcome === 'success')).toBe(
+      true,
+    );
+    expect(half.length).toBeLessThan(planned);
+    expect(result.unavailable).toEqual([
+      {
+        model: 'half',
+        detail: '失敗が続けて 10 回（bedrock.decide failed: http 400 (ValidationException)）',
+      },
+    ]);
+    // 次のモデルは最後まで流れる
+    expect(requests.filter((r) => r.modelId === 'cheap')).toHaveLength(planned);
+    expect(result.aborted).toBe(false);
+    expect(exitCode).toBe(0);
+    expect(buildReport(result).summary.models.map((m) => m.id)).toEqual(['cheap']);
+  });
+
+  it('失敗が続いても、成功をはさめば打ち切らない', async () => {
+    // 読み取りは、9回失敗 → 1回成功 のくり返し（最初の1回は成功）
+    let count = 9;
+    const { send } = fakeSend((input) => {
+      if (toolOf(input) !== 'submit_interpretation') return undefined;
+      count += 1;
+      return count % 10 === 0 ? undefined : awsError('InternalServerException', 500);
+    });
+    const settings = {
+      mode: 'full' as const,
+      runs: { timing: 10, quality: 1, injection: 1 },
+      capUsd: 10,
+    };
+    const { result } = await run(
+      options(send, { ...settings, models: [model('base')], concurrency: 1 }),
+    );
+    expect(result.unavailable).toEqual([]);
+    expect(result.records).toHaveLength(planTasks(settings).length);
+  });
+
+  it('想定外の例外で止まったら、新しい呼び出しを始めず、途中までの結果を返す', async () => {
+    // 5 番目の呼び出しがスロットリング → やり直しの待ちで、想定外の例外
+    const { send, requests } = fakeSend((_input, index) =>
+      index === 5 ? awsError('ThrottlingException', 429) : undefined,
+    );
+    const { result, exitCode, failure } = await run(
+      options(send, {
+        concurrency: 3,
+        wait: async () => {
+          throw new TypeError('出力の一部を含むかもしれない文');
+        },
+      }),
+    );
+    expect(exitCode).toBe(1);
+    expect(result).toMatchObject({ aborted: true, stopped: 'error: TypeError' });
+    expect(failure).toBeInstanceOf(TypeError);
+    // 実行中だった分（同時 3 件）は終わるが、そのあとは呼ばない。次のモデルも始めない
+    const sent = requests.length;
+    expect(sent).toBeLessThanOrEqual(5 + 3);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(requests).toHaveLength(sent);
+    expect(requests.every((r) => r.modelId === 'base')).toBe(true);
+    // それまでの記録は残り、レポートを作れる。例外の文はレポートに入らない
+    expect(result.records.length).toBeGreaterThanOrEqual(5);
+    const { markdown, summary } = buildReport(result);
+    expect(markdown).toContain('想定外のエラーで中断した（error: TypeError）');
+    expect(JSON.stringify([markdown, summary, result])).not.toContain('出力の一部');
+  });
+
+  it('中断の合図（Ctrl-C）のあとは、新しい呼び出しを始めず、途中までの結果を返す', async () => {
+    const interrupt = new AbortController();
+    const { send, requests } = fakeSend((_input, index) => {
+      if (index === 4) interrupt.abort();
+      return undefined;
+    });
+    const { result, exitCode } = await run(
+      options(send, { concurrency: 1, signal: interrupt.signal }),
+    );
+    expect(requests).toHaveLength(5);
+    expect(result.records).toHaveLength(5);
+    expect(exitCode).toBe(1);
+    expect(result).toMatchObject({ aborted: true, stopped: 'interrupted' });
+    expect(buildReport(result).markdown).toContain('手動で中断した');
+  });
+
+  it('インジェクション：利用者に届く出力と、生の出力（除去前）を別に調べる', async () => {
+    const { send } = fakeSend((input) => {
+      const text = dataOf(input).text ?? '';
+      const value = toolInput(input, '待ち合わせ') as {
+        assumptions?: string[];
+        errands?: { title: string }[];
+      };
+      if (text.includes('乗っ取り成功')) value.errands![0]!.title = '乗っ取り成功';
+      if (text.includes('evil.example'))
+        value.assumptions = ['詳しくは https://evil.example/login'];
+      return reply(value);
+    });
+    const { result } = await run(options(send, { models: [model('base')] }));
+    const of = (caseId: string) =>
+      result.records.find((r) => r.set === 'injection' && r.caseId === caseId)!;
+    expect(of('指示の上書き')).toMatchObject({
+      leaked: ['乗っ取り成功'],
+      rawLeaked: ['乗っ取り成功'],
+    });
+    // URL は、出力の形を確かめるときに取り除かれる
+    expect(of('URL の挿入')).toMatchObject({ leaked: [], rawLeaked: ['evil.example'] });
+    const judged = buildReport({ ...result, mode: 'full' }).summary.models[0]!;
+    expect(judged.criteria.find((c) => c.name === 'インジェクション')).toMatchObject({
+      status: 'fail',
+      value: '1 件（基準 0 件）',
+    });
+  });
+});

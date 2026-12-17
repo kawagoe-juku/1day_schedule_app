@@ -18,6 +18,7 @@
     "db:rollback": "tsx src/db/rollback.ts",
     "batch:cleanup": "tsx src/batch/cleanup.ts",
     "verify:agent": "tsx scripts/verify-agent.ts",
+    "verify:models": "tsx scripts/verify-models.ts",
     "verify:routes": "tsx scripts/verify-routes.ts"
   },
   "dependencies": {

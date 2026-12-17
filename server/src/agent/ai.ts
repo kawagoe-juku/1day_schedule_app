@@ -9,7 +9,8 @@
  *   エラーとログに、入力・出力の文字列を入れない
  *
  * ツール呼び出しの強制（toolChoice）と temperature の指定は、モデルによっては受け付けない。
- * モデル（BEDROCK_MODEL_ID）を変えるときは、npm run verify:agent で確かめること。
+ * モデルごとの差は model-profiles.ts に書く。モデル（BEDROCK_MODEL_ID）を変えるときは、
+ * npm run verify:agent・verify:models で確かめること。
  */
 import {
   BedrockRuntimeClient,
@@ -20,6 +21,7 @@ import {
 import { z } from 'zod';
 import { ExternalApiError, type ExternalApiErrorKind } from '../adapters/http.js';
 import { noopMetrics, type CallOutcome, type ExternalApiMetrics } from '../adapters/metrics.js';
+import { profileFor, type ModelProfile } from './model-profiles.js';
 
 const SERVICE = 'bedrock';
 /** 出力が決めた形に合わなかったときの、エラーの説明の先頭 */
@@ -62,6 +64,8 @@ export interface AiOptions {
   /** テスト用。Bedrock への送信を差し替える */
   send?: (input: ConverseCommandInput, signal: AbortSignal) => Promise<ConverseCommandOutput>;
   metrics?: ExternalApiMetrics;
+  /** モデル別の設定。省略時は modelId から決める（profileFor） */
+  profile?: ModelProfile;
 }
 
 /**
@@ -125,6 +129,7 @@ const leaksCanary = (output: unknown) => {
 
 export function createAi(options: AiOptions): Ai {
   const metrics = options.metrics ?? noopMetrics;
+  const profile = options.profile ?? profileFor(options.modelId);
   const send =
     options.send ??
     (() => {
@@ -181,9 +186,20 @@ export function createAi(options: AiOptions): Ai {
                   },
                 },
               ],
-              toolChoice: { tool: { name: call.tool.name } },
+              toolChoice:
+                profile.toolChoice === 'tool'
+                  ? { tool: { name: call.tool.name } }
+                  : profile.toolChoice === 'any'
+                    ? { any: {} }
+                    : { auto: {} },
             },
-            inferenceConfig: { maxTokens: call.maxTokens, temperature: 0 },
+            inferenceConfig: {
+              maxTokens: call.maxTokens,
+              ...(profile.temperature !== null && { temperature: profile.temperature }),
+            },
+            ...(profile.additionalFields && {
+              additionalModelRequestFields: profile.additionalFields as never,
+            }),
           },
           signal,
         );

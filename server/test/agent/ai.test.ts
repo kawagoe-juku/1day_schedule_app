@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import type { ExternalApiCall } from '../../src/adapters/metrics.js';
 import { aiText, CANARY, cleanText, createAi, type AiCall } from '../../src/agent/ai.js';
+import { DEFAULT_PROFILE, profileFor, type ModelProfile } from '../../src/agent/model-profiles.js';
 
 const Output = z.object({ title: aiText(10), count: z.number() });
 
@@ -285,5 +286,77 @@ describe('aiText・cleanText', () => {
   it('上限を超えた分は切り詰める（不合格にしない）', () => {
     expect(aiText(5).parse('あいうえおかきくけこ')).toBe('あいうえお');
     expect(aiText(5).parse('あい')).toBe('あい');
+  });
+});
+
+describe('createAi（モデル別の設定）', () => {
+  const reply = {
+    stopReason: 'tool_use',
+    output: {
+      message: {
+        role: 'assistant',
+        content: [
+          { toolUse: { toolUseId: 't1', name: 'submit', input: { title: 'a', count: 1 } } },
+        ],
+      },
+    },
+  } as unknown as ConverseCommandOutput;
+  /** この設定で1回呼び、Bedrock へ送った内容を返す */
+  const requestWith = async (options: { modelId?: string; profile?: ModelProfile }) => {
+    const requests: ConverseCommandInput[] = [];
+    const ai = createAi({
+      modelId: options.modelId ?? 'test-model',
+      profile: options.profile,
+      send: async (input) => {
+        requests.push(input);
+        return reply;
+      },
+    });
+    await ai.callTool(call());
+    return requests[0]!;
+  };
+
+  it('既定のモデルでは、送る内容がこれまでと同じ（ツール名を指定・temperature 0・固有の指定なし）', async () => {
+    const request = await requestWith({ modelId: 'jp.anthropic.claude-sonnet-4-6' });
+    const schema = { ...z.toJSONSchema(Output, { io: 'input' }) } as Record<string, unknown>;
+    delete schema.$schema;
+    // キーの有無まで含めて、全体が一致すること
+    expect(request).toStrictEqual({
+      modelId: 'jp.anthropic.claude-sonnet-4-6',
+      system: [{ text: expect.stringMatching(/^用事を読み取ります。\n# 守ること\n/) as string }],
+      messages: [{ role: 'user', content: [{ text: '<data>\n{"text":"東京駅に13時"}\n</data>' }] }],
+      toolConfig: {
+        tools: [
+          { toolSpec: { name: 'submit', description: '提出する', inputSchema: { json: schema } } },
+        ],
+        toolChoice: { tool: { name: 'submit' } },
+      },
+      inferenceConfig: { maxTokens: 100, temperature: 0 },
+    });
+    expect(request).not.toHaveProperty('additionalModelRequestFields');
+  });
+
+  it('表に無いモデルは既定の設定になる', () => {
+    expect(profileFor('未知のモデル')).toBe(DEFAULT_PROFILE);
+    expect(profileFor('jp.anthropic.claude-sonnet-4-6')).toBe(DEFAULT_PROFILE);
+    expect(DEFAULT_PROFILE).toEqual({ toolChoice: 'tool', temperature: 0 });
+  });
+
+  it('temperature が null なら、temperature を送らない', async () => {
+    const request = await requestWith({ profile: { toolChoice: 'tool', temperature: null } });
+    expect(request.inferenceConfig).toStrictEqual({ maxTokens: 100 });
+  });
+
+  it('toolChoice の any・auto と、モデル固有の指定を、そのまま送る', async () => {
+    const any = await requestWith({ profile: { toolChoice: 'any', temperature: 0.2 } });
+    expect(any.toolConfig?.toolChoice).toStrictEqual({ any: {} });
+    expect(any.inferenceConfig).toStrictEqual({ maxTokens: 100, temperature: 0.2 });
+
+    const additionalFields = { thinking: { type: 'disabled' } };
+    const auto = await requestWith({
+      profile: { toolChoice: 'auto', temperature: 0, additionalFields },
+    });
+    expect(auto.toolConfig?.toolChoice).toStrictEqual({ auto: {} });
+    expect(auto.additionalModelRequestFields).toStrictEqual(additionalFields);
   });
 });
