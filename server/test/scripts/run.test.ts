@@ -215,7 +215,7 @@ describe('planTasks・countCalls', () => {
     const count = (set: string, kind: string) =>
       tasks.filter((t) => t.set === set && t.kind === kind).length;
     expect([count('timing', 'interpret'), count('timing', 'decide')]).toEqual([60, 60]);
-    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([57, 15]);
+    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([63, 18]);
     expect(count('patch', 'patch')).toBe(9);
     expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([33, 3]);
     // 現在の日時は固定（実行日によって結果が変わらない）
@@ -317,7 +317,7 @@ describe('run', () => {
     expect(requests).toHaveLength(0);
     expect(result.records).toEqual([]);
     expect(exitCode).toBe(0);
-    expect(estimated.perModel.map((m) => m.calls)).toEqual([237, 237]);
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([246, 246]);
   });
 
   it('絞り込んだ実行は、その文例だけを呼び、レポートは合否を出さない', async () => {

@@ -174,6 +174,13 @@ export function gradeDecide(actual: Decisions, data: DecideData, expect: DecideE
     const got = picked(stopId)[0]?.when;
     if (got !== when) add(`立寄り ${stopId} が ${when} でない（${got ?? '選択なし'}）`);
   }
+  for (const [stopId, anchor] of Object.entries(expect.anchor ?? {})) {
+    const choice = picked(stopId)[0];
+    const got = choice && candidates.get(`${choice.stopId}/${choice.candidate}`)?.anchor;
+    if (got !== anchor) {
+      add(`立寄り ${stopId} の場所が ${anchor} の近くでない（${got ?? '選択なし'}）`);
+    }
+  }
   const chosen = actual.stopovers.flatMap((s) => {
     const candidate = candidates.get(`${s.stopId}/${s.candidate}`);
     return candidate ? [candidate] : [];

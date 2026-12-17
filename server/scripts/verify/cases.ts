@@ -65,6 +65,8 @@ export interface DecideExpect {
   pickHasPoint?: boolean;
   /** 選んだ候補が最も近い */
   pickNearest?: boolean;
+  /** 立寄りの ID → 選んだ候補の場所（home、または用事の ID） */
+  anchor?: Record<string, string>;
 }
 
 /** 差分の読み取りの期待値 */
@@ -570,6 +572,59 @@ export const CASES: Case[] = (
           },
         },
         expect: { removedIds: ['e1', 's1'] },
+      },
+    },
+
+    // ---- 追加の文例（総合試験項目書には無い。期待値は仮で、合否に入れない） ----
+    {
+      id: 'EX-1',
+      name: '用事2件の間の立寄り（前後の指定）',
+      set: 'quality',
+      interpret: {
+        input: {
+          text: '10時に歯医者、そのあとドラッグストアで洗剤を買って、19時から新宿で飲み会',
+          events: [],
+        },
+        expect: {
+          errands: [
+            { startTime: '10:00', placeIsSpecific: false },
+            { startTime: '19:00', placeIncludes: ['新宿'], kind: 'party' },
+          ],
+          stops: { count: 1, categoryAnyOf: ['drugstore'], timing: 'after' },
+        },
+        // 新しい期待値で、基準のモデルの結果をまだ見ていない
+        provisional: true,
+      },
+      decide: {
+        reference: reference({
+          errands: [
+            errand('歯医者', { place: '歯医者', startTime: '10:00' }),
+            errand('飲み会', {
+              kind: 'party',
+              place: '新宿',
+              placeIsSpecific: true,
+              startTime: '19:00',
+            }),
+          ],
+          stops: [stop('drugstore', ['洗剤'], false, 'after')],
+        }),
+        // 「そのあと」は歯医者（e1）の後。判断には「どの用事の後か」が渡らないので、置く場所は AI の選び方で決まる
+        // （プログラムは前後の向きだけを確かめる）。両モデルとも外すなら、読み取りに「どの用事の前後か」を足す
+        expect: { when: { s1: 'after' }, anchor: { s1: 'e1' } },
+        provisional: true,
+      },
+    },
+    {
+      id: 'EX-2',
+      name: '地名＋一般名詞の場所',
+      set: 'quality',
+      interpret: {
+        input: { text: '10時に新宿の内科', events: [] },
+        // プログラムの表（normalize.ts の位置の言葉・一般名詞）に当たらない言い回し。モデルの判定そのものを見る
+        expect: {
+          errands: [{ startTime: '10:00', placeIncludes: ['内科'], placeIsSpecific: false }],
+        },
+        provisional: true,
       },
     },
 

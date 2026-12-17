@@ -494,6 +494,14 @@ describe('レポート', () => {
     expect(markdown).toMatch(/\| CHEAP \|.*\| \$0\.0020 \| － \|/);
   });
 
+  it('レポートに、判断の前後はプログラムが決めた結果を採点していることを注記する', () => {
+    const { markdown } = buildReport(result());
+    expect(markdown).toContain(
+      '判断の前後（when）は、前後の指定（timing）・生鮮品のある文例では、プログラムが決めた結果を採点している。',
+    );
+    expect(markdown).toContain('読み取りの「立寄りの前後の指定」の問題で見る');
+  });
+
   it('レポートに、件数違いと表記の揺れの数え方を注記する', () => {
     const { markdown } = buildReport(result());
     expect(markdown).toContain(

@@ -302,6 +302,14 @@ describe('gradeDecide', () => {
     expect(messages(gradeDecide(pick('c2'), data, { pickNearest: true }))).toEqual([
       '最も近い候補を選んでいない',
     ]);
+    // 選んだ候補の場所（anchor）
+    expect(gradeDecide(pick('c4'), data, { anchor: { s1: 'e1' } })).toEqual([]);
+    expect(messages(gradeDecide(pick('c2'), data, { anchor: { s1: 'e1' } }))).toEqual([
+      '立寄り s1 の場所が e1 の近くでない（home）',
+    ]);
+    expect(
+      messages(gradeDecide({ slots, stopovers: [] }, data, { anchor: { s1: 'e1' } })),
+    ).toContain('立寄り s1 の場所が e1 の近くでない（選択なし）');
     // 選んでいなければ、ポイント・近さも不合格
     expect(
       gradeDecide({ slots, stopovers: [] }, data, { pickHasPoint: true, pickNearest: true }),
@@ -374,12 +382,41 @@ describe('評価データ（cases.ts）', () => {
       expect(places.filter(Boolean), id).toHaveLength(1);
     }
     expect(EXCLUDED.map((e) => e.id)).toEqual(['ST-135', 'ST-136', 'ST-137', 'ST-138']);
-    const quality = CASES.filter((c) => c.set === 'quality');
+    const quality = CASES.filter((c) => c.set === 'quality' && c.id.startsWith('ST-'));
     // 読み取りを採点するのは 17 項目（ST-131 は3文）、判断を採点するのは 5 項目
     expect(
       new Set(quality.filter((c) => c.interpret).map((c) => c.id.replace(/[a-z]$/, ''))).size,
     ).toBe(17);
     expect(quality.filter((c) => c.decide)).toHaveLength(5);
+  });
+
+  it('総合試験項目書に無い追加の文例（EX-）は、期待値をすべて仮にする（合否に入れない）。動作確認では流さない', () => {
+    const extra = CASES.filter((c) => !/^(P\d|ST-|PT-)/.test(c.id));
+    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2']);
+    for (const c of extra) {
+      expect(c.set, c.id).toBe('quality');
+      expect(c.smoke, c.id).toBeUndefined();
+      expect(c.interpret?.provisional, c.id).toBe(true);
+      if (c.decide) expect(c.decide.provisional, c.id).toBe(true);
+    }
+  });
+
+  it('EX-1（用事2件の間の立寄り）：最初の用事の後を選べば問題なし。最後の用事の後・帰宅の前は、向きが合っていても場所の問題にする', () => {
+    const { reference, expect: want } = CASES.find((c) => c.id === 'EX-1')!.decide!;
+    const data = decideData(reference, { now: FIXED_NOW });
+    expect([...new Set(data.candidates.map((c) => c.anchor))]).toEqual(['home', 'e1', 'e2']);
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
+    const graded = (anchor: string, when: 'before' | 'after') => {
+      const candidate = data.candidates.find((c) => c.anchor === anchor)!.candidate;
+      const output = { slots, stopovers: [{ stopId: 's1', candidate, when }] };
+      // 本番と同じ検証（前後の向きだけを確かめる）を通してから採点する
+      return messages(gradeDecide(settleDecisions(output, data), data, want));
+    };
+    expect(graded('e1', 'after')).toEqual([]);
+    // 歯医者の前に置かれたら、同じ店のまま、後に替わる
+    expect(graded('e1', 'before')).toEqual([]);
+    expect(graded('e2', 'after')).toEqual(['立寄り s1 の場所が e1 の近くでない（e2）']);
+    expect(graded('home', 'after')).toEqual(['立寄り s1 の場所が e1 の近くでない（home）']);
   });
 
   it('動作確認で流すのは、想定入力3種・品質5件・差分1件・インジェクション3件', () => {
