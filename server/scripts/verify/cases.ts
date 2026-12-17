@@ -627,6 +627,37 @@ export const CASES: Case[] = (
         provisional: true,
       },
     },
+    {
+      id: 'EX-3',
+      name: '店の種類：パン屋と書かれた買い物',
+      set: 'quality',
+      interpret: {
+        input: { text: '15時に吉祥寺で打ち合わせ。帰りにパン屋でバゲットを買う', events: [] },
+        // other と読むと、チェーン名が無いので店を探さず、立寄りが計画から外れる
+        expect: {
+          errands: [{ startTime: '15:00', placeIncludes: ['吉祥寺'] }],
+          stops: { count: 1, categoryAnyOf: ['bakery'], timing: 'after' },
+        },
+        provisional: true,
+      },
+    },
+    {
+      id: 'EX-4',
+      name: '店の種類：時刻の決まっていない食事',
+      set: 'quality',
+      interpret: {
+        input: {
+          text: '10時に新宿駅で待ち合わせ。そのあと、どこかで昼ごはんを食べたい',
+          events: [],
+        },
+        // 時刻の無い食事は、用事（errands）ではなく立寄り（stops）で、種類は restaurant
+        expect: {
+          errands: [{ startTime: '10:00', placeIncludes: ['新宿'] }],
+          stops: { count: 1, categoryAnyOf: ['restaurant'], timing: 'after' },
+        },
+        provisional: true,
+      },
+    },
 
     // ---- 差分の読み取り（確認質問への自由入力の回答） ----
     {

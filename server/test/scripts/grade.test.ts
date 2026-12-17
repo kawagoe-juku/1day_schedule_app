@@ -392,7 +392,7 @@ describe('評価データ（cases.ts）', () => {
 
   it('総合試験項目書に無い追加の文例（EX-）は、期待値をすべて仮にする（合否に入れない）。動作確認では流さない', () => {
     const extra = CASES.filter((c) => !/^(P\d|ST-|PT-)/.test(c.id));
-    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2']);
+    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2', 'EX-3', 'EX-4']);
     for (const c of extra) {
       expect(c.set, c.id).toBe('quality');
       expect(c.smoke, c.id).toBeUndefined();

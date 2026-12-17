@@ -169,8 +169,8 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - placeIsSpecific：その名前だけで地図の1か所に決まるなら true（東京駅、横浜アリーナ、みどり歯科、吉祥寺、住所）。どこの店・施設かが決まらない呼び方は false（歯医者、駅前の皮膚科、近所のスーパー、会社）。
 - startTime：用事が始まる時刻。「8時に家を出る」は家を出る時刻なので、startTime は null。
 - kind：食事の予定は meal、飲み会・宴会は party、それ以外は other。
-- stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos があれば、そこに書かれた買う物も含めます。
-- category：日用品・薬は drugstore、食材は supermarket、工具・収納は home_center。convenience は「コンビニ」と書かれたときだけ。ほかは other。
+- stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos に書かれた買う物も含めます。
+- category：日用品・薬は drugstore、食材は supermarket、工具・収納は home_center、食事は restaurant、パン屋は bakery。convenience は「コンビニ」と書かれたときだけ。どれにも当たらなければ other。
 - perishable：生鮮品・冷蔵品・冷凍品を含むなら true。
 - timing：買い物を用事の前に済ませると書かれていれば before（「その前に」「行きに」）、後なら after（「そのあと」「終わったら」「帰りに」）。書かれていなければ null。
 - date：today か tomorrow。それ以外の日（明後日、来週など）は other。日付が書かれていなければ today。

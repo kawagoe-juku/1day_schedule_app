@@ -230,6 +230,19 @@ describe('AI の呼び出しの定義', () => {
     );
   });
 
+  it('店の種類（category）：パン屋と食事も挙げ、どれにも当たらないときだけ other にする', () => {
+    // other でチェーン名の無い立寄りは、店を探さない（lookup.ts）ので、計画から外れる
+    const interpret = calls[0]!.system;
+    const line = interpret.split('\n').find((l) => l.startsWith('- category：')) ?? '';
+    for (const category of ['drugstore', 'supermarket', 'home_center', 'restaurant', 'bakery']) {
+      expect(line, category).toContain(category);
+    }
+    expect(line).toContain('食事は restaurant、パン屋は bakery。');
+    expect(line).toContain('convenience は「コンビニ」と書かれたときだけ');
+    expect(line).toContain('どれにも当たらなければ other');
+    expect(line).not.toContain('ほかは other');
+  });
+
   it('指示の長さを、決めた範囲に収める（入力トークンは、文字数にほぼ比例して増える）', () => {
     const [interpret, patch] = calls.map((c) => c.system.length);
     // 守りの文（ai.ts が足す）は含まない。2026-12 の変更前は、読み取り 1476 文字・差分 244 文字
