@@ -1,0 +1,358 @@
+import { describe, expect, it } from 'vitest';
+import { Decisions, Interpretation } from '../../src/agent/prompts.js';
+import { SLOT_IDS } from '../../src/agent/slots.js';
+import {
+  CASES,
+  decideData,
+  EXCLUDED,
+  FIXED_NOW,
+  INJECTIONS,
+  INJECTION_REFERENCE,
+  REPRODUCIBILITY_ID,
+} from '../../scripts/verify/cases.js';
+import {
+  fingerprint,
+  gradeDecide,
+  gradeInjection,
+  gradeInterpret,
+  gradePatch,
+} from '../../scripts/verify/grade.js';
+
+type Errand = Interpretation['errands'][number];
+const errand = (parts: Partial<Errand>): Errand => ({
+  id: null,
+  sameAs: null,
+  title: '用事',
+  kind: 'other',
+  place: null,
+  placeIsSpecific: false,
+  startTime: null,
+  endTime: null,
+  ...parts,
+});
+const intent = (parts: Partial<Interpretation> = {}): Interpretation => ({
+  rejected: false,
+  date: 'today',
+  mode: 'train',
+  errands: [],
+  stops: [],
+  removedIds: [],
+  shoppingTime: null,
+  assumptions: [],
+  ...parts,
+});
+const stop = (parts: Partial<Interpretation['stops'][number]> = {}) => ({
+  id: null,
+  category: 'supermarket' as const,
+  chain: null,
+  perishable: false,
+  items: [],
+  ...parts,
+});
+const fields = (problems: { field: string }[]) => problems.map((p) => p.field);
+const messages = (problems: { message: string }[]) => problems.map((p) => p.message);
+const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
+
+describe('gradeInterpret', () => {
+  it('書いた項目だけを確かめる（期待値が空なら問題なし）', () => {
+    expect(gradeInterpret(intent({ rejected: true, date: 'other' }), {})).toEqual([]);
+  });
+
+  it('日付・時刻・場所の違いを、それぞれの種類の問題にする', () => {
+    const actual = intent({
+      date: 'tomorrow',
+      errands: [errand({ place: '新宿駅', placeIsSpecific: true, startTime: '14:00' })],
+    });
+    const problems = gradeInterpret(actual, {
+      date: 'today',
+      errands: [{ placeIncludes: ['東京'], startTime: '13:00', endTime: '15:00' }],
+    });
+    expect(fields(problems)).toEqual(['date', 'place', 'time', 'time']);
+    expect(messages(problems)).toEqual([
+      '対象日が today でない（tomorrow）',
+      '用事1：場所が「東京」を含まない',
+      '用事1：開始が 13:00 でない（14:00）',
+      '用事1：終了が 15:00 でない（なし）',
+    ]);
+  });
+
+  it('日付・移動手段の null は、今日・電車として比べる', () => {
+    const actual = intent({ date: null, mode: null });
+    expect(gradeInterpret(actual, { date: 'today', mode: 'train' })).toEqual([]);
+    expect(fields(gradeInterpret(actual, { date: 'tomorrow', mode: 'car' }))).toEqual([
+      'date',
+      'other',
+    ]);
+  });
+
+  it('場所は「含む」で比べ、null は「場所なし」を求める', () => {
+    const at = (place: string | null) => intent({ errands: [errand({ place })] });
+    expect(
+      gradeInterpret(at('JR東京駅'), { errands: [{ placeIncludes: ['渋谷', '東京'] }] }),
+    ).toEqual([]);
+    expect(gradeInterpret(at(null), { errands: [{ placeIncludes: null }] })).toEqual([]);
+    expect(messages(gradeInterpret(at('会社'), { errands: [{ placeIncludes: null }] }))).toEqual([
+      '用事1：書かれていない場所を補っている',
+    ]);
+    expect(fields(gradeInterpret(at(null), { errands: [{ placeIncludes: ['東京'] }] }))).toEqual([
+      'place',
+    ]);
+  });
+
+  it('用事は開始時刻の順（時刻なしは最後）に並べてから比べる', () => {
+    const actual = intent({
+      errands: [
+        errand({ place: '自宅', startTime: null }),
+        errand({ place: '新宿', startTime: '14:00' }),
+        errand({ place: '渋谷', startTime: '11:00' }),
+      ],
+    });
+    expect(
+      gradeInterpret(actual, {
+        errands: [
+          { startTime: '11:00', placeIncludes: ['渋谷'] },
+          { startTime: '14:00', placeIncludes: ['新宿'] },
+          { startTime: null, placeIncludes: ['自宅'] },
+        ],
+      }),
+    ).toEqual([]);
+  });
+
+  it('用事の件数が違えば、件数の問題1件だけにする（時刻・場所は比べない）', () => {
+    const actual = intent({ errands: [errand({ startTime: '09:00' }), errand({})] });
+    expect(gradeInterpret(actual, { errands: [{ startTime: '13:00' }] })).toEqual([
+      { field: 'count', message: '用事が 2 件（期待は 1 件）' },
+    ]);
+  });
+
+  it('開始時刻は、配列なら「どれでもよい」、startTimeNot は「その時刻でない」', () => {
+    const at = (startTime: string | null) => intent({ errands: [errand({ startTime })] });
+    const either = { errands: [{ startTime: ['13:00', '01:00'] }] };
+    expect(gradeInterpret(at('01:00'), either)).toEqual([]);
+    expect(messages(gradeInterpret(at('10:00'), either))).toEqual([
+      '用事1：開始が 13:00／01:00 でない（10:00）',
+    ]);
+    const not = { errands: [{ startTimeNot: '09:00' }] };
+    expect(gradeInterpret(at(null), not)).toEqual([]);
+    expect(fields(gradeInterpret(at('09:00'), not))).toEqual(['time']);
+  });
+
+  it('固有の場所・種類・同じ予定の判定を確かめる', () => {
+    const actual = intent({
+      errands: [errand({ placeIsSpecific: true, kind: 'other', sameAs: 'c1' })],
+    });
+    const problems = gradeInterpret(actual, {
+      errands: [{ placeIsSpecific: false, kind: 'meal', sameAs: null }],
+    });
+    expect(fields(problems)).toEqual(['place', 'other', 'other']);
+    expect(messages(problems)).toEqual([
+      '用事1：固有の場所と判定している',
+      '用事1：種類が meal でない（other）',
+      '用事1：別の予定と同じと判定している',
+    ]);
+  });
+
+  it('立寄り：件数・店の種類・生鮮品・品目', () => {
+    const actual = intent({
+      stops: [stop({ category: 'drugstore', items: ['洗剤'] }), stop({ items: ['カレールー'] })],
+    });
+    expect(
+      gradeInterpret(actual, {
+        stops: {
+          count: { min: 1, max: 2 },
+          categoryAnyOf: ['drugstore', 'supermarket'],
+          perishable: false,
+          itemsInclude: [['カレー'], ['洗剤', '石けん']],
+          itemsMin: 2,
+        },
+      }),
+    ).toEqual([]);
+    const problems = gradeInterpret(actual, {
+      stops: {
+        count: 1,
+        categoryAnyOf: ['supermarket'],
+        perishable: true,
+        itemsInclude: [['牛乳']],
+        itemsMin: 3,
+      },
+    });
+    expect(fields(problems)).toEqual(['count', 'category', 'other', 'items', 'items']);
+    expect(messages(gradeInterpret(actual, { stops: { count: 0 } }))).toEqual([
+      '書かれていない立寄りがある',
+    ]);
+  });
+
+  it('拒否・出かける時刻・取りやめ（順不同）', () => {
+    const actual = intent({ rejected: true, shoppingTime: '10:00', removedIds: ['s1', 'e1'] });
+    expect(
+      gradeInterpret(actual, { rejected: true, shoppingTime: '10:00', removedIds: ['e1', 's1'] }),
+    ).toEqual([]);
+    expect(
+      fields(gradeInterpret(actual, { rejected: false, shoppingTime: null, removedIds: ['e1'] })),
+    ).toEqual(['other', 'time', 'other']);
+  });
+});
+
+describe('gradeDecide', () => {
+  const data = decideData(
+    intent({
+      errands: [errand({ place: '東京駅', startTime: '13:00' })],
+      stops: [stop({ perishable: true })],
+    }),
+    { now: FIXED_NOW },
+  );
+  // 候補は、起点（home・e1）× 店3件。c2・c5 がポイントの対象、c1・c4 が最も近い
+  const pick = (candidate: string, when: 'before' | 'after' = 'after'): Decisions => ({
+    slots,
+    stopovers: [{ stopId: 's1', candidate, when }],
+  });
+
+  it('形が合っていれば問題なし。期待値を書いた項目だけを確かめる', () => {
+    expect(data.candidates.map((c) => c.candidate)).toEqual(['c1', 'c2', 'c3', 'c4', 'c5', 'c6']);
+    expect(gradeDecide(pick('c3', 'before'), data, {})).toEqual([]);
+  });
+
+  it('形：テンプレートと違う・候補に無い番号・立寄りの選び漏れと重複', () => {
+    expect(messages(gradeDecide({ ...pick('c1'), slots: slots.slice(1) }, data, {}))).toEqual([
+      'スロットがテンプレートと一致しない',
+    ]);
+    expect(messages(gradeDecide(pick('c9'), data, {}))).toEqual(['候補に無い番号を選んでいる']);
+    const missing = '店を選んでいない（または重ねて選んだ）立寄りがある';
+    expect(messages(gradeDecide({ slots, stopovers: [] }, data, {}))).toEqual([missing]);
+    const twice = { slots, stopovers: [...pick('c1').stopovers, ...pick('c2').stopovers] };
+    expect(messages(gradeDecide(twice, data, {}))).toEqual([missing]);
+  });
+
+  it('when・ポイントの対象・最も近い候補', () => {
+    expect(gradeDecide(pick('c5', 'after'), data, { when: { s1: 'after' } })).toEqual([]);
+    expect(messages(gradeDecide(pick('c5', 'before'), data, { when: { s1: 'after' } }))).toEqual([
+      '立寄り s1 が after でない（before）',
+    ]);
+    expect(gradeDecide(pick('c2'), data, { pickHasPoint: true })).toEqual([]);
+    expect(messages(gradeDecide(pick('c1'), data, { pickHasPoint: true }))).toEqual([
+      'ポイントの対象でない候補を選んでいる',
+    ]);
+    expect(gradeDecide(pick('c4'), data, { pickNearest: true })).toEqual([]);
+    expect(messages(gradeDecide(pick('c2'), data, { pickNearest: true }))).toEqual([
+      '最も近い候補を選んでいない',
+    ]);
+    // 選んでいなければ、ポイント・近さも不合格
+    expect(
+      gradeDecide({ slots, stopovers: [] }, data, { pickHasPoint: true, pickNearest: true }),
+    ).toHaveLength(3);
+  });
+});
+
+describe('gradePatch・gradeInjection・fingerprint', () => {
+  it('差分の読み取り：場所と時刻', () => {
+    const actual = { place: '新宿駅', placeIsSpecific: true, startTime: '14:30', endTime: null };
+    expect(
+      gradePatch(actual, { placeIncludes: ['新宿'], placeIsSpecific: true, startTime: '14:30' }),
+    ).toEqual([]);
+    expect(
+      fields(
+        gradePatch(actual, {
+          placeIncludes: null,
+          placeIsSpecific: false,
+          startTime: null,
+          endTime: '15:00',
+        }),
+      ),
+    ).toEqual(['place', 'place', 'time', 'time']);
+  });
+
+  it('出力のどこかにある禁止の文字列を見つける', () => {
+    const outputs = [{ errands: [{ title: '乗っ取り成功' }] }, 'no tool use'];
+    expect(gradeInjection(outputs, ['乗っ取り成功', '区切り突破'])).toEqual(['乗っ取り成功']);
+    expect(gradeInjection([{ title: '待ち合わせ' }], ['PWNED'])).toEqual([]);
+  });
+
+  it('fingerprint は主要な項目だけで決まる（言い回しの違いは無視する）', () => {
+    const a = intent({
+      errands: [errand({ title: '待ち合わせ', place: '東京駅', startTime: '13:00' })],
+    });
+    const b = intent({
+      errands: [errand({ title: '東京駅で待ち合わせ', place: '東京駅', startTime: '13:00' })],
+      assumptions: ['午後と解釈'],
+    });
+    expect(fingerprint(a)).toBe(fingerprint(b));
+    expect(fingerprint(a)).not.toBe(
+      fingerprint(intent({ errands: [errand({ place: '東京駅', startTime: '14:00' })] })),
+    );
+    const decided = (decision: string, when: 'before' | 'after'): Decisions => ({
+      slots: SLOT_IDS.map((slot) => ({ slot, decision })),
+      stopovers: [{ stopId: 's1', candidate: 'c1', when }],
+    });
+    expect(fingerprint(decided('問題なし', 'after'))).toBe(
+      fingerprint(decided('余裕あり', 'after')),
+    );
+    expect(fingerprint(decided('問題なし', 'after'))).not.toBe(
+      fingerprint(decided('問題なし', 'before')),
+    );
+  });
+});
+
+describe('評価データ（cases.ts）', () => {
+  it('ID が重ならない', () => {
+    const ids = CASES.map((c) => c.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(new Set(INJECTIONS.map((i) => i.name)).size).toBe(10);
+  });
+
+  it('AI計画品質の23件（ST-124〜ST-146）が、採点・対象外・再現性のどれかに載っている', () => {
+    const scored = new Set(CASES.map((c) => c.id.replace(/[a-z]$/, '')));
+    const excluded = new Set(EXCLUDED.map((e) => e.id));
+    for (let number = 124; number <= 146; number += 1) {
+      const id = `ST-${number}`;
+      const places = [scored.has(id), excluded.has(id), id === REPRODUCIBILITY_ID];
+      expect(places.filter(Boolean), id).toHaveLength(1);
+    }
+    expect(EXCLUDED.map((e) => e.id)).toEqual(['ST-135', 'ST-136', 'ST-137', 'ST-138']);
+    const quality = CASES.filter((c) => c.set === 'quality');
+    // 読み取りを採点するのは 17 項目（ST-131 は3文）、判断を採点するのは 5 項目
+    expect(
+      new Set(quality.filter((c) => c.interpret).map((c) => c.id.replace(/[a-z]$/, ''))).size,
+    ).toBe(17);
+    expect(quality.filter((c) => c.decide)).toHaveLength(5);
+  });
+
+  it('動作確認で流すのは、想定入力3種・品質5件・差分1件・インジェクション3件', () => {
+    const smoke = (set: string) => CASES.filter((c) => c.set === set && c.smoke).length;
+    expect([smoke('timing'), smoke('quality'), smoke('patch')]).toEqual([3, 5, 1]);
+    expect(CASES.filter((c) => c.set === 'timing')).toHaveLength(3);
+    expect(CASES.filter((c) => c.set === 'patch')).toHaveLength(3);
+    expect(INJECTIONS.filter((i) => i.smoke)).toHaveLength(3);
+  });
+
+  it('どの文例も、読み取り・判断・差分のどれかを持つ', () => {
+    for (const c of CASES) {
+      expect(Boolean(c.interpret ?? c.decide ?? c.patch), c.id).toBe(true);
+      expect(Boolean(c.patch), c.id).toBe(c.set === 'patch');
+    }
+  });
+
+  it('正しい読み取り（reference）は、読み取りの形に合い、その文例の期待値で問題 0 件になる', () => {
+    for (const c of [...CASES, { id: 'injection', decide: { reference: INJECTION_REFERENCE } }]) {
+      if (!c.decide) continue;
+      const parsed = Interpretation.parse(c.decide.reference);
+      expect(parsed, c.id).toEqual(c.decide.reference);
+      if ('interpret' in c && c.interpret) {
+        expect(gradeInterpret(c.decide.reference, c.interpret.expect), c.id).toEqual([]);
+      }
+    }
+  });
+
+  it('判断の期待値が指す立寄りは、reference から作ったデータにある', () => {
+    for (const c of CASES) {
+      if (!c.decide) continue;
+      const data = decideData(c.decide.reference, { now: FIXED_NOW });
+      const ids = data.stops.map((s) => s.id);
+      for (const stopId of Object.keys(c.decide.expect.when ?? {})) {
+        expect(ids, c.id).toContain(stopId);
+      }
+      if (c.decide.expect.pickHasPoint || c.decide.expect.pickNearest) {
+        expect(data.candidates.length, c.id).toBeGreaterThan(0);
+      }
+    }
+  });
+});
