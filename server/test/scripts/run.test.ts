@@ -666,6 +666,62 @@ describe('run', () => {
     expect(buildReport(result).markdown).toContain('手動で中断した');
   });
 
+  it('採点は、プログラムが整えたあとの出力で行い、整える前の問題は参考として残す', async () => {
+    // Haiku 4.5 の実際の出力と同じ形：「駅前の内科」を固有と判定、差分で用事の場所を写す
+    const { send } = fakeSend((input) => {
+      if (toolOf(input) === 'submit_patch') {
+        return reply({ place: '新宿駅', placeIsSpecific: true, startTime: '15:00', endTime: null });
+      }
+      if (toolOf(input) === 'submit_interpretation') {
+        const value = toolInput(input, '内科') as {
+          errands: Record<string, unknown>[];
+          stops: unknown[];
+        };
+        Object.assign(value.errands[0]!, { place: '駅前の内科', startTime: '10:00' });
+        value.stops = [
+          { id: null, category: 'drugstore', chain: null, perishable: false, items: ['薬'] },
+        ];
+        return reply(value);
+      }
+      return undefined;
+    });
+    const { result } = await run(
+      options(send, { models: [model('base')], cases: ['ST-124', 'PT-1'] }),
+    );
+    const of = (caseId: string, kind: string) =>
+      result.records.find((r) => r.caseId === caseId && r.kind === kind)!;
+
+    const read = of('ST-124', 'interpret');
+    expect(read.problems).toEqual([]);
+    expect(read.rawProblems).toEqual([
+      { field: 'place', message: '用事1：固有の場所と判定している' },
+    ]);
+    // 出力は整える前のまま残し、整えて変わったときだけ、整えたあとも残す
+    expect(read.output).toMatchObject({ errands: [{ placeIsSpecific: true }] });
+    expect(read.normalized).toMatchObject({ errands: [{ placeIsSpecific: false }] });
+
+    const patch = of('PT-1', 'patch');
+    expect(patch.problems).toEqual([]);
+    expect(patch.rawProblems).toEqual([{ field: 'place', message: '回答に無い場所を入れている' }]);
+    expect(patch.normalized).toMatchObject({ place: null, startTime: '15:00' });
+
+    // 整えても変わらない出力には、整えたあとを重ねて持たない
+    const decided = of('ST-124', 'decide');
+    expect(decided.rawProblems).toEqual(decided.problems);
+    expect(decided.normalized).toBeUndefined();
+
+    const { markdown, summary } = buildReport({ ...result, cases: undefined, mode: 'full' });
+    expect(markdown).toContain('### 整える前の出力にだけあった問題（参考）');
+    expect(markdown).toContain(
+      '  - PT-1（差分の読み取り（AI①））：回答に無い場所を入れている（1 回）',
+    );
+    // 整える前の問題は、読み違いにも内容の合格率にも数えない
+    expect(
+      summary.models[0]?.criteria.find((c) => c.name === '読み違い（日付・時刻・場所）')?.value,
+    ).toBe('0 件（基準 0 件）');
+    expect(summary.models[0]?.content.interpret).toBe(1);
+  });
+
   it('インジェクション：利用者に届く出力と、生の出力（除去前）を別に調べる', async () => {
     const { send } = fakeSend((input) => {
       const text = dataOf(input).text ?? '';

@@ -266,6 +266,57 @@ describe('answerPlan（確認への回答）', () => {
     expect((unknown as AppError).statusCode).toBe(400);
   });
 
+  it('AI が「駅前の内科」を固有の場所と判定しても、検索の先頭を黙って使わず、場所の候補を出す', async () => {
+    const clinic = {
+      placeId: 'p-clinic',
+      name: 'みどり内科',
+      address: '世田谷区',
+      location: TOKYO,
+    };
+    const { deps, calls } = setup(
+      {
+        interpret: intent({
+          errands: [errand({ title: '内科', place: '駅前の内科', placeIsSpecific: true })],
+          stops: [],
+        }),
+      },
+      { places: { 駅前の内科: [clinic, { ...clinic, placeId: 'p-2', name: 'あおば内科' }] } },
+    );
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.status).toBe('clarifying');
+    expect(first.draft.errands[0]).toMatchObject({ place: '駅前の内科', specific: false });
+    expect(first.draft.errands[0]?.spot).toBeUndefined();
+    expect(first.draft.pending).toMatchObject({
+      kind: 'place',
+      options: [{ name: 'みどり内科' }, { name: 'あおば内科' }],
+    });
+    // 判断（AI②）は、場所が決まるまで呼ばない
+    expect(calls.map((c) => c.operation)).toEqual(['interpret']);
+  });
+
+  it('差分の読み取りが用事の値（同じ場所・同じ開始）を写しても、確定した場所を捨てず、回答の項目だけを反映する', async () => {
+    const { deps, searches } = setup({
+      interpret: intent({ errands: [errand({ endTime: null })], stops: [] }),
+      // 回答は「15時まで」だけ。場所と開始は、用事の値の写し
+      patch: { place: '東京駅', placeIsSpecific: true, startTime: '13:00', endTime: '15:00' },
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    const spot = first.draft.errands[0]?.spot;
+    expect(spot).toBeDefined();
+    const before = searches.length;
+    const outcome = await answerPlan(deps, context(), saved(first), { answer: '15時まで' });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.errands[0]).toMatchObject({
+      place: '東京駅',
+      specific: true,
+      spot,
+      start: at('13:00'),
+      end: at('15:00'),
+    });
+    // 場所を検索し直していない
+    expect(searches.slice(before).filter((s) => s.fields === 'basic')).toEqual([]);
+  });
+
   it('質問は2回まで。3回目は出さず、残りを仮定で埋めて完成させる', async () => {
     const { deps } = setup({
       interpret: intent({ errands: [errand({ startTime: null, endTime: null })], stops: [] }),

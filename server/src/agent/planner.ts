@@ -63,6 +63,7 @@ import {
   type StoreCandidate,
   type TravelOptions,
 } from './lookup.js';
+import { normalizeInterpretation, normalizePatch } from './normalize.js';
 import { decideCall, interpretCall, patchCall } from './prompts.js';
 import { SLOTS, type SlotId, type SlotType } from './slots.js';
 import { jstDate, jstTime, toIso } from './time.js';
@@ -135,21 +136,24 @@ export async function startPlan(
 ): Promise<Outcome> {
   const now = deps.now();
   const today = jstDate(now);
-  const intent = await deps.ai.callTool(
-    interpretCall({
-      now: toIso(now),
-      text: inputText,
-      ...(ctx.memos.length > 0 && { memos: ctx.memos }),
-      events: ctx.events.map((e) => ({
-        id: e.ref,
-        date: e.date === today ? 'today' : 'tomorrow',
-        // 予定は第三者が書けるので、URL などを除いて渡す。オンライン会議の場所（会議の URL）は渡さない
-        title: clip(e.title, 100),
-        place: eventPlace(e.place),
-        start: e.start,
-        end: e.end,
-      })),
-    }),
+  // AI の出力は、使う前に整える（1か所に決まらない呼び方の場所を、固有の場所として扱わない）
+  const intent = normalizeInterpretation(
+    await deps.ai.callTool(
+      interpretCall({
+        now: toIso(now),
+        text: inputText,
+        ...(ctx.memos.length > 0 && { memos: ctx.memos }),
+        events: ctx.events.map((e) => ({
+          id: e.ref,
+          date: e.date === today ? 'today' : 'tomorrow',
+          // 予定は第三者が書けるので、URL などを除いて渡す。オンライン会議の場所（会議の URL）は渡さない
+          title: clip(e.title, 100),
+          place: eventPlace(e.place),
+          start: e.start,
+          end: e.end,
+        })),
+      }),
+    ),
   );
   if (intent.rejected) throw invalid('inputText', '外出の用事や買い物を入力してください');
   if (intent.date === 'other') throw invalid('inputText', '今日か明日の計画だけ作れます');
@@ -213,20 +217,21 @@ export async function answerPlan(
     summary = '場所の候補から選択';
   } else if (request.answer) {
     if (errand) {
+      const current = {
+        place: errand.place ?? null,
+        startTime: timeOf(errand.start),
+        endTime: timeOf(errand.end),
+      };
       const patch = await deps.ai.callTool(
         patchCall({
           now: toIso(deps.now()),
-          errand: {
-            title: errand.title,
-            place: errand.place ?? null,
-            startTime: timeOf(errand.start),
-            endTime: timeOf(errand.end),
-          },
+          errand: { title: errand.title, ...current },
           question: pending.question,
           answer: request.answer,
         }),
       );
-      applyPatch(draft, errand.id, patch);
+      // 用事のいまの値を写しただけの項目は、回答から分かったことではないので、反映の前に消す
+      applyPatch(draft, errand.id, normalizePatch(current, patch));
     }
     summary = `自由入力 ${[...request.answer].length}文字`;
   } else {
@@ -261,32 +266,34 @@ export async function revisePlan(
   const started = startedErrands(draft, now);
   const kept = (request.purchaseItems ?? []).filter((p) => stops.some((s) => s.id === p.sourceId));
   // 予定（カレンダー・ルーティン）は読み直さない
-  const intent = await deps.ai.callTool(
-    interpretCall({
-      now: toIso(now),
-      text: request.instruction,
-      events: [],
-      current: {
-        date,
-        mode: draft.mode,
-        errands: selectedErrands(draft).map((e) => ({
-          id: e.id,
-          title: e.title,
-          kind: e.kind,
-          place: e.place ?? null,
-          placeIsSpecific: e.specific,
-          startTime: timeOf(e.start),
-          endTime: timeOf(e.end),
-        })),
-        stops: stops.map(({ id, category, chain, perishable }) => ({
-          id,
-          category,
-          chain: chain ?? null,
-          perishable,
-        })),
-        purchaseItems: Object.fromEntries(kept.map((p) => [p.sourceId, p.items])),
-      },
-    }),
+  const intent = normalizeInterpretation(
+    await deps.ai.callTool(
+      interpretCall({
+        now: toIso(now),
+        text: request.instruction,
+        events: [],
+        current: {
+          date,
+          mode: draft.mode,
+          errands: selectedErrands(draft).map((e) => ({
+            id: e.id,
+            title: e.title,
+            kind: e.kind,
+            place: e.place ?? null,
+            placeIsSpecific: e.specific,
+            startTime: timeOf(e.start),
+            endTime: timeOf(e.end),
+          })),
+          stops: stops.map(({ id, category, chain, perishable }) => ({
+            id,
+            category,
+            chain: chain ?? null,
+            perishable,
+          })),
+          purchaseItems: Object.fromEntries(kept.map((p) => [p.sourceId, p.items])),
+        },
+      }),
+    ),
   );
   if (intent.rejected) throw invalid('instruction', '計画の修正の内容を入力してください');
   const revised = applyRevision(draft, intent);

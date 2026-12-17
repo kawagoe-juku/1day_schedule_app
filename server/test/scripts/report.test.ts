@@ -382,6 +382,36 @@ describe('レポート', () => {
     expect(summary.models.map((m) => m.id)).toEqual(['base', 'cheap']);
   });
 
+  it('整える前の出力にだけあった問題は、別の見出しに出し、見つかった問題には入れない', () => {
+    const fixed = { field: 'place' as const, message: '回答に無い場所を入れている' };
+    const left = { field: 'time' as const, message: '開始が 15:00 でない（なし）' };
+    const { markdown } = buildReport(
+      result({
+        models: [model('base', 'baseline', 3)],
+        records: runsOf('base', 0.03, [
+          record({ caseId: 'PT-1', set: 'patch', kind: 'patch', rawProblems: [fixed] }),
+          // 整えたあとにも残った問題は、「整える前だけ」には出さない
+          record({
+            caseId: 'PT-3',
+            set: 'patch',
+            kind: 'patch',
+            problems: [left],
+            rawProblems: [left, fixed],
+          }),
+        ]),
+      }),
+    );
+    const [found = '', rawOnly = ''] = markdown
+      .split('### 見つかった問題（多い順）')[1]!
+      .split('### 整える前の出力にだけあった問題（参考）');
+    expect(found).toContain('PT-3（差分の読み取り（AI①））：開始が 15:00 でない（なし）（1 回）');
+    expect(found).not.toContain('回答に無い場所');
+    const section = rawOnly.split('### 期待値の見直し候補')[0]!;
+    expect(section).toContain('PT-1（差分の読み取り（AI①））：回答に無い場所を入れている（1 回）');
+    expect(section).toContain('PT-3（差分の読み取り（AI①））：回答に無い場所を入れている（1 回）');
+    expect(section).not.toContain('開始が 15:00');
+  });
+
   it('流し終えていないモデルは、総合を「参考（途中まで）」にして、最安の候補にしない', () => {
     const partial = runsOf('cheap', 0.001).slice(0, 40);
     const { markdown, summary } = buildReport(

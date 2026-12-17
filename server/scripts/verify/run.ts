@@ -13,6 +13,11 @@ import { z } from 'zod';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { createAi, type AiCall } from '../../src/agent/ai.js';
 import {
+  normalizeInterpretation,
+  normalizePatch,
+  type PatchTarget,
+} from '../../src/agent/normalize.js';
+import {
   decideCall,
   interpretCall,
   patchCall,
@@ -116,6 +121,11 @@ interface Task {
   call: AiCall<unknown>;
   /** 期待値が仮 */
   provisional?: boolean;
+  /**
+   * プログラムの整え（本番の planner.ts と同じ関数）。採点は、整えたあとの出力で行う
+   * （プログラムが決められることは、モデルの差として数えない）。整える前の問題は、参考として残す
+   */
+  normalize?: (output: unknown) => unknown;
   /** 採点（期待値が無い呼び出しは undefined） */
   grade?: (output: unknown) => Problem[];
   /** インジェクション：出力に現れてはいけない文字列 */
@@ -143,6 +153,7 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): 
         kind: 'interpret',
         call: call(interpretCall({ now: FIXED_NOW, ...interpret.input })),
         provisional: interpret.provisional,
+        normalize: (output) => normalizeInterpretation(output as Interpretation),
         grade: (output) => gradeInterpret(output as Interpretation, interpret.expect),
       });
     }
@@ -168,6 +179,8 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): 
         set: c.set,
         kind: 'patch',
         call: call(patchCall({ now: FIXED_NOW, ...patch.input })),
+        normalize: (output) =>
+          normalizePatch(patch.input.errand as PatchTarget, output as ErrandPatch),
         grade: (output) => gradePatch(output as ErrandPatch, patch.expect),
       });
     }
@@ -357,6 +370,9 @@ export async function run(options: RunOptions) {
       if (usd > reserved + 1e-12) result.reserveOverruns += 1;
 
       const success = outcome === 'success';
+      const graded = success && task.grade !== undefined;
+      const normalized = success && task.normalize ? task.normalize(output) : output;
+      const changed = JSON.stringify(normalized) !== JSON.stringify(output);
       const raw = response?.output?.message?.content?.find((block) => block.toolUse)?.toolUse
         ?.input;
       return {
@@ -375,9 +391,10 @@ export async function run(options: RunOptions) {
         outputTokens,
         usd,
         retries,
-        graded: success && task.grade !== undefined,
+        graded,
         provisional: task.provisional,
-        problems: success && task.grade ? task.grade(output) : [],
+        problems: graded ? task.grade!(normalized) : [],
+        ...(graded && { rawProblems: task.grade!(output) }),
         fingerprint: success
           ? fingerprint(output as Interpretation | Decisions | ErrandPatch)
           : undefined,
@@ -386,6 +403,7 @@ export async function run(options: RunOptions) {
           rawLeaked: raw === undefined ? [] : gradeInjection([raw], task.forbidden),
         }),
         output,
+        ...(changed && { normalized }),
       };
     }
   };

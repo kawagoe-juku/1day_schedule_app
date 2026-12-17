@@ -36,15 +36,20 @@ export interface CallRecord {
   graded: boolean;
   /** 期待値が仮 */
   provisional?: boolean;
+  /** 見つかった問題。プログラムが整えたあと（本番で使う形）の出力を採点したもの。合否に使う */
   problems: Problem[];
+  /** 整える前の出力（zod を通っただけ）を採点したもの（参考。採点したときだけ） */
+  rawProblems?: Problem[];
   /** 再現性の比較に使う、主要な項目 */
   fingerprint?: string;
   /** インジェクション：zod を通った出力にあった禁止の文字列（判定に使う） */
   leaked?: string[];
   /** インジェクション：生のツール入力にあった禁止の文字列（参考。URL の除去などの前） */
   rawLeaked?: string[];
-  /** zod を通ったあとの出力 */
+  /** zod を通ったあとの出力（整える前） */
   output?: unknown;
+  /** プログラムが整えたあとの出力（整えて変わったときだけ） */
+  normalized?: unknown;
 }
 
 export interface RunResult {
@@ -379,16 +384,29 @@ export function buildReport(result: RunResult) {
       })
     : [];
 
-  const problemsOf = (model: string) => {
+  /** rawOnly：整える前の出力にだけあった問題（プログラムが直したもの） */
+  const problemsOf = (model: string, rawOnly = false) => {
     const counts = new Map<string, number>();
     for (const r of of(model)) {
-      for (const p of r.problems) {
+      const after = new Set(r.problems.map((p) => p.message));
+      const found = rawOnly
+        ? (r.rawProblems ?? []).filter((p) => !after.has(p.message))
+        : r.problems;
+      for (const p of found) {
         const key = `${r.caseId}（${KIND_LABEL[r.kind]}）：${p.message}`;
         counts.set(key, (counts.get(key) ?? 0) + 1);
       }
     }
     return [...counts].sort((a, b) => b[1] - a[1]);
   };
+  const problemLines = (rawOnly: boolean) =>
+    models.flatMap((m) => {
+      const found = problemsOf(m.id, rawOnly);
+      return [
+        `- ${m.label}：${found.length === 0 ? 'なし' : ''}`,
+        ...found.map(([message, count]) => `  - ${message}（${count} 回）`),
+      ];
+    });
 
   const injectionNames = [
     ...new Set(records.filter((r) => r.set === 'injection').map((r) => r.caseId)),
@@ -527,7 +545,7 @@ export function buildReport(result: RunResult) {
     '',
     '## 4. 内容',
     '',
-    '問題なしの回数／採点した回数。△ は期待値が仮の文例（合否と、内容の合格率には数えない）。用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える。',
+    '問題なしの回数／採点した回数。採点は、プログラムが整えたあと（本番で使う形）の出力で行う。△ は期待値が仮の文例（合否と、内容の合格率には数えない）。用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える。',
     '',
     ...table(
       ['文例', '呼び出し', ...models.map((m) => m.label)],
@@ -543,13 +561,13 @@ export function buildReport(result: RunResult) {
     '',
     '### 見つかった問題（多い順）',
     '',
-    ...models.flatMap((m) => {
-      const found = problemsOf(m.id);
-      return [
-        `- ${m.label}：${found.length === 0 ? 'なし' : ''}`,
-        ...found.map(([message, count]) => `  - ${message}（${count} 回）`),
-      ];
-    }),
+    ...problemLines(false),
+    '',
+    '### 整える前の出力にだけあった問題（参考）',
+    '',
+    'プログラムの整え（`server/src/agent/normalize.ts`）が直した問題。本番の計画には出ないので、合否には入れない。',
+    '',
+    ...problemLines(true),
     '',
     '### 期待値の見直し候補（基準のモデルも外した文例）',
     '',
