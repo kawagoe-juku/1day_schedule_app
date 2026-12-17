@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:ai_schedule_app/api/api_client.dart';
 import 'package:ai_schedule_app/routing/app_router.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:dio/dio.dart';
@@ -170,6 +171,12 @@ void main() {
     await _tap(tester, 'calendar-google-disconnect');
     await _answer(tester, 'はい');
     expect(env.requestsTo(_google, method: 'DELETE'), hasLength(1));
+    // 解除だけ、応答が始まるまでの待ちを延ばす（サーバが取り消しを最大 10 秒待つ）。ほかは既定のまま
+    expect(
+      env.requestsTo(_google, method: 'DELETE').single.connectTimeout,
+      apiRevokeConnectTimeout,
+    );
+    expect(env.requestsTo(_list).first.connectTimeout, apiConnectTimeout);
     expect(find.text('連携を解除しました'), findsOneWidget);
     expect(env.requestsTo(_list), hasLength(2));
     expect(find.text('Google カレンダーと連携'), findsOneWidget);

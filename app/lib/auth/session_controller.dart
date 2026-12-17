@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -16,6 +18,20 @@ import 'mock_auth_service.dart';
 /// 次の起動時または次の API 呼び出しの前にログアウトする。
 const sessionIdleTimeout = Duration(hours: 24);
 
+/// 起動時・ログイン直後のプロファイルの取得が一時的な理由（サーバのエラー・時間切れ・通信不能・
+/// サーバから認証基盤への接続失敗）で
+/// 失敗したとき、自動でやり直すまでの待ち時間（順に使う。尽きたら [SessionUnavailable]）。
+///
+/// 止まっていた DB の再開（開発環境では 1 分ほど）を待てるよう、取得 6 回・合計 90 秒程度まで粘る
+/// （ブラウザでは、応答が始まらない取得は 10 秒で打ち切られる。10 秒 × 6 回 ＋ 待ち 36 秒）。
+const profileRetryDelays = [
+  Duration(seconds: 3),
+  Duration(seconds: 5),
+  Duration(seconds: 8),
+  Duration(seconds: 10),
+  Duration(seconds: 10),
+];
+
 /// ログインの状態。
 sealed class SessionState {
   const SessionState();
@@ -23,7 +39,10 @@ sealed class SessionState {
 
 /// 起動直後やログイン直後で、状態を確かめている
 class SessionLoading extends SessionState {
-  const SessionLoading();
+  const SessionLoading({this.retrying = false});
+
+  /// プロファイルの取得に失敗し、自動でやり直している（「準備中」と伝える）
+  final bool retrying;
 }
 
 /// 状態を確かめられなかった（通信できないなど）。[SessionController.retry] でやり直す
@@ -106,8 +125,24 @@ class SessionController extends Notifier<SessionState> {
   ActivityStore get _activity => ref.read(activityStoreProvider);
   DateTime _now() => ref.read(clockProvider)();
 
+  /// プロファイルの取得のやり直しを待つタイマーと、その待ちを終わらせる口
+  Timer? _retryTimer;
+  Completer<void>? _retryWait;
+
+  /// 取得の世代。ログアウトなどで進め、古い取得・やり直しが後から状態を書き換えないようにする
+  int _generation = 0;
+
+  /// 進行中の取得・やり直しを無効にする。
+  void _cancelEnter() {
+    _generation++;
+    _retryTimer?.cancel();
+    if (_retryWait?.isCompleted == false) _retryWait!.complete();
+    _retryTimer = _retryWait = null;
+  }
+
   @override
   SessionState build() {
+    ref.onDispose(_cancelEnter);
     // 起動時に、ブラウザに残っているログイン情報を確かめる
     Future.microtask(_restore);
     return const SessionLoading();
@@ -145,24 +180,60 @@ class SessionController extends Notifier<SessionState> {
   }
 
   /// ログイン済みの利用者のプロファイルを確かめ、ログイン中の状態にする。
+  ///
+  /// プロファイルの取得が一時的な理由で失敗したら、[profileRetryDelays] の間隔で自動でやり直す。
   Future<void> _enter() async {
-    try {
-      await _activity.write(_now());
-      // 先にトークンを確かめる。期限切れなら、API を呼ぶ前にログアウトにする。
-      // 一時的に更新できないだけなら AuthFailure になり、下でやり直せる状態にする
-      if (await _auth.getAccessToken() == null) {
-        await _expire();
+    _cancelEnter();
+    final generation = _generation;
+    for (var attempt = 0; ; attempt++) {
+      try {
+        // やり直しを待つ間に休止して、無操作の上限を超えていたら、時刻を書き直さずに打ち切る
+        // （起動時は確認済み、サインイン直後は時刻が無いので、初回は必ず通る）
+        if (await _isIdleTooLong()) {
+          if (generation == _generation) await _expire();
+          return;
+        }
+        if (generation != _generation) return;
+        await _activity.write(_now());
+        // 先にトークンを確かめる。期限切れなら、API を呼ぶ前にログアウトにする。
+        // 一時的に更新できないだけなら AuthFailure になり、下でやり直せる状態にする
+        if (await _auth.getAccessToken() == null) {
+          if (generation == _generation) await _expire();
+          return;
+        }
+        final profile = await ref.read(apiProvider).profile.getProfile();
+        if (generation != _generation) return;
+        state = SessionSignedIn(
+          onboardingCompleted: profile.onboardingCompleted,
+        );
         return;
-      }
-      final profile = await ref.read(apiProvider).profile.getProfile();
-      state = SessionSignedIn(onboardingCompleted: profile.onboardingCompleted);
-    } on Object catch (error) {
-      if (error is! AuthFailure &&
-          ApiException.from(error).kind == ApiErrorKind.unauthorized) {
-        // ログイン情報が無効になっている（全端末ログアウト・退会など）
-        await _expire();
-      } else {
-        state = const SessionUnavailable();
+      } on Object catch (error) {
+        // 待っている間にログアウトした・画面が破棄された
+        if (generation != _generation) return;
+        final kind = error is AuthFailure
+            ? null
+            : ApiException.from(error).kind;
+        if (kind == ApiErrorKind.unauthorized) {
+          // ログイン情報が無効になっている（全端末ログアウト・退会など）
+          await _expire();
+          return;
+        }
+        const temporary = {
+          ApiErrorKind.server,
+          ApiErrorKind.timeout,
+          ApiErrorKind.network,
+          // メールアドレスを読む認証基盤（Cognito）に、サーバがつながらなかった（502）
+          ApiErrorKind.externalService,
+        };
+        if (!temporary.contains(kind) || attempt >= profileRetryDelays.length) {
+          state = const SessionUnavailable();
+          return;
+        }
+        state = const SessionLoading(retrying: true);
+        final wait = _retryWait = Completer<void>();
+        _retryTimer = Timer(profileRetryDelays[attempt], wait.complete);
+        await wait.future;
+        if (generation != _generation) return;
       }
     }
   }
@@ -199,6 +270,7 @@ class SessionController extends Notifier<SessionState> {
       if (failure.kind == AuthFailureKind.signOutFailed) rethrow;
       // それ以外（サーバ側の取り消しの失敗など）は、端末のログイン情報が消えているので先へ進む
     }
+    _cancelEnter();
     await _forget();
     state = const SessionSignedOut();
   }
@@ -207,6 +279,8 @@ class SessionController extends Notifier<SessionState> {
   ///
   /// ログイン情報はもう使えないので、端末から消せなくても、ログイン画面へ戻す。
   Future<void> _expire() async {
+    // サインアウトを待つ間に、やり直しの取得が出ないよう、先に止める
+    _cancelEnter();
     try {
       await _auth.signOut();
     } on AuthFailure {

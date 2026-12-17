@@ -340,6 +340,9 @@ Future<TestEnvironment> pumpApp(
 
   /// 起動時に開く場所（ブラウザでその URL を開いた・再読み込みした、という状況）
   String initialLocation = '/',
+
+  /// false なら、起動の処理が落ち着くのを待たずに返す（途中の表示を確かめるとき）
+  bool settle = true,
 }) async {
   final environment = env ?? (TestEnvironment()..addUser(signedIn: true));
   // ブラウザに残す値（確認の途中の計画・買う品目）。テストごとに [TestEnvironment.stored] から始める
@@ -370,7 +373,7 @@ Future<TestEnvironment> pumpApp(
       child: const App(),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
   return environment;
 }
 

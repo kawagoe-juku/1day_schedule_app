@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -385,7 +386,9 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
                 ? null
                 : () => _leave(
                     '本当に退会しますか？この操作は取り消せません',
-                    (account) => account.deleteAccount(),
+                    (account) => account.deleteAccount(
+                      options: Options(connectTimeout: apiRevokeConnectTimeout),
+                    ),
                     done: '退会しました',
                     // データが一部だけ消えていることがあるので、やり直しを促す
                     failed: '退会を完了できませんでした。もう一度お試しください',

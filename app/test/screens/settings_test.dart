@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:ai_schedule_app/api/api_client.dart';
 import 'package:ai_schedule_app/api/generated/api.dart';
 import 'package:ai_schedule_app/widgets/load_error_view.dart';
 import 'package:dio/dio.dart';
@@ -292,6 +293,15 @@ void main() {
     await _tap(tester, 'settings-delete-account');
     await _answer(tester, 'はい');
     expect(env.requestsTo('/api/account', method: 'DELETE'), hasLength(1));
+    // 退会だけ、応答が始まるまでの待ちを延ばす（サーバが取り消しを最大 10 秒待つ）。ほかは既定のまま
+    expect(
+      env.requestsTo('/api/account', method: 'DELETE').single.connectTimeout,
+      apiRevokeConnectTimeout,
+    );
+    expect(
+      env.requestsTo('/api/profile').first.connectTimeout,
+      apiConnectTimeout,
+    );
     expectScreen('ログイン');
     expect(find.text('退会しました'), findsOneWidget);
     expect(env.auth.signedInEmail, isNull);
