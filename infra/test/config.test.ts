@@ -46,6 +46,12 @@ describe('環境設定', () => {
     expect(externalSecretName('prod', 'googleMapsServer')).toBe(
       'ai-schedule-app/prod/google-maps-api-key',
     );
+    expect(externalSecretName('dev', 'googleMapsBrowser')).toBe(
+      'ai-schedule-app/google-maps-api-key_web',
+    );
+    expect(externalSecretName('stg', 'googleMapsBrowser')).toBe(
+      'ai-schedule-app/stg/google-maps-api-key_web',
+    );
   });
 
   it('ログ保持日数は 30・90 日のみ対応', () => {

@@ -87,6 +87,7 @@ describe('AppStack', () => {
       'DB_HOST',
       'DB_PASSWORD',
       'DB_USER',
+      'GOOGLE_MAPS_BROWSER_KEY',
       'GOOGLE_MAPS_SERVER_KEY',
       'NAVITIME_RAPIDAPI_KEY',
     ]);
@@ -232,14 +233,15 @@ describe('AppStack', () => {
     }
   });
 
-  it('実行ロールは注入するシークレット（DB・外部 API キー2つ）だけを読める', () => {
+  it('実行ロールは注入するシークレット（DB・外部 API キー3つ）だけを読める', () => {
     const own = new Set(taskRoleStatements(dev));
     const resources = policies(dev)
       .flatMap((p) => p.Properties.PolicyDocument.Statement)
       .filter((s) => !own.has(s))
       .filter((s) => JSON.stringify(s.Action).includes('secretsmanager:'))
       .flatMap((s) => s.Resource);
-    expect(resources).toHaveLength(3);
+    expect(resources).toHaveLength(4);
+    expect(JSON.stringify(resources)).toContain('google-maps-api-key_web');
     expect(JSON.stringify(resources)).not.toContain('"*"');
   });
 

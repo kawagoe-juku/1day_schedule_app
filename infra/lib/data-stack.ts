@@ -98,7 +98,11 @@ export class DataStack extends Stack {
 
     const ref = (secret: ExternalSecret) =>
       Secret.fromSecretNameV2(this, `External-${secret}`, externalSecretName(stage, secret));
-    this.externalSecrets = { googleMapsServer: ref('googleMapsServer'), navitime: ref('navitime') };
+    this.externalSecrets = {
+      googleMapsServer: ref('googleMapsServer'),
+      googleMapsBrowser: ref('googleMapsBrowser'),
+      navitime: ref('navitime'),
+    };
 
     // ALB のアクセスログなどを置く（要件定義書 4.2.3：バージョニングなし、90日で削除）。
     // ALB のアクセスログは SSE-S3 の暗号化にだけ対応する（共通設定と同じ）

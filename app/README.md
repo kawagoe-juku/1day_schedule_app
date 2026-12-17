@@ -101,7 +101,7 @@ try {
 
 - 線とピンは、計画から `buildPlanMapData`（`lib/plans/plan_map_data.dart`）で作る。線は移動手段ごとに色分け（電車＝青、徒歩＝緑、自転車＝橙、車＝赤）。電車は駅を結ぶ直線で、乗換駅と、降りる駅の出口にピンを置く。
 - 表示は `PlanMap`（`lib/widgets/plan_map.dart`）。ブラウザ用の Google Maps のキーがあれば google_maps_flutter（Web は google_maps_flutter_web）、無ければ・読み込めなければ、地図タイルを使わない簡易地図にする（線・ピン・凡例は同じ）。
-- キーは `GET /api/config` の `googleMapsBrowserKey` で受け取る（サーバの環境変数 `GOOGLE_MAPS_BROWSER_KEY`）。手元とテストは、キーなし＝簡易地図で動く（Google への通信なし）。
+- キーは `GET /api/config` の `googleMapsBrowserKey` で受け取る（サーバの環境変数 `GOOGLE_MAPS_BROWSER_KEY`。AWS 上では Secrets Manager の `google-maps-api-key_web` から渡す。`infra/README.md`）。キーの認証に失敗したとき（無効・リファラーの不一致・API が未有効）と、10 秒で読み込めないときも簡易地図にする。手元とテストは、キーなし＝簡易地図で動く（Google への通信なし）。
 - タイムラインの見出しの右で、地図／均等／一覧を切り替える（既定は均等）。「地図」は地図を画面の高さの約 65% に広げ（広い幅では地図2：右1）、「一覧」は地図を出さない。選んだ表示は、画面を開いている間だけ覚える。
 
 ## ブラウザに残すもの
