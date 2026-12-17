@@ -23,7 +23,7 @@ describe('Interpretation（読み取りの出力）', () => {
     expect(Interpretation.parse(interpretation)).toEqual(interpretation);
   });
 
-  it('立寄りの前後の指定（timing）は、before・after・null だけを受け入れる（項目は必須）', () => {
+  it('立寄りの前後の指定（timing）：before・after はそのまま。欠け・空文字・知らない値は null で受ける（読み取りを失敗させない）', () => {
     const withTiming = (timing: unknown) => ({
       ...interpretation,
       stops: [{ ...SUPERMARKET, timing }],
@@ -31,9 +31,38 @@ describe('Interpretation（読み取りの出力）', () => {
     for (const timing of ['before', 'after', null]) {
       expect(Interpretation.parse(withTiming(timing)).stops[0]?.timing).toBe(timing);
     }
-    for (const timing of ['later', '', 'その前に', undefined]) {
-      expect(Interpretation.safeParse(withTiming(timing)).success, String(timing)).toBe(false);
+    for (const timing of ['later', '', 'none', 'その前に', 1, undefined]) {
+      const parsed = Interpretation.safeParse(withTiming(timing));
+      expect(parsed.success, String(timing)).toBe(true);
+      expect(parsed.data?.stops[0]?.timing, String(timing)).toBeNull();
     }
+    // キーそのものが無い出力
+    const withoutKey = Object.fromEntries(
+      Object.entries(SUPERMARKET).filter(([key]) => key !== 'timing'),
+    );
+    const parsed = Interpretation.parse({ ...interpretation, stops: [withoutKey] });
+    expect(parsed.stops[0]).toMatchObject({ category: 'supermarket', timing: null });
+    // ほかの項目の形の不一致は、いままでどおり受け入れない
+    expect(
+      Interpretation.safeParse({ ...interpretation, stops: [{ ...withoutKey, category: 'x' }] })
+        .success,
+    ).toBe(false);
+  });
+
+  it('ツールの定義（JSON Schema）では、timing は必須のままで、選べる値（before・after・null）が出る', () => {
+    type Node = {
+      required?: string[];
+      properties?: Record<string, Node>;
+      items?: Node;
+      anyOf?: { enum?: string[]; type?: string }[];
+    };
+    const schema = z.toJSONSchema(Interpretation, { io: 'input' }) as unknown as Node;
+    const stop = schema.properties?.stops?.items;
+    expect(stop?.required).toContain('timing');
+    expect(stop?.properties?.timing?.anyOf).toEqual([
+      { type: 'string', enum: ['before', 'after'] },
+      { type: 'null' },
+    ]);
   });
 
   it('上限を超えた件数・文字数は、切り詰めて受け入れる', () => {

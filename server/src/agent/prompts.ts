@@ -84,8 +84,12 @@ const Stop = z.object({
   chain: optionalText(40),
   /** 生鮮品・冷蔵品を含む */
   perishable: z.boolean(),
-  /** 用事の前に寄るか後に寄るかの、入力文での指定（「その前に」「帰りに」など）。書かれていなければ null */
-  timing: z.enum(['before', 'after']).nullable(),
+  /**
+   * 用事の前に寄るか後に寄るかの、入力文での指定（「その前に」「帰りに」など）。書かれていなければ null。
+   * 補助の情報なので、欠け・空文字・知らない値は null として受ける（読み取りにはやり直しが無く、
+   * ここで形の不一致にすると、計画の作成ごと失敗する）。ツールの定義では、必須の項目のまま
+   */
+  timing: z.enum(['before', 'after']).nullable().catch(null),
   items: z.array(aiText(40)).transform((list) => list.filter((text) => text !== '').slice(0, 20)),
 });
 
