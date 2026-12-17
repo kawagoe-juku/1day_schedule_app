@@ -579,6 +579,31 @@ describe('整合性チェック', () => {
     expect(before.warnings).toEqual([]);
   });
 
+  it('用事のあとに予定（カレンダー）があっても、「帰りに」の立寄りは、AI が選んだ用事の後のまま（最後の予定の後に回さない）', async () => {
+    const { deps } = setup({
+      interpret: intent({ stops: [{ ...SUPERMARKET, perishable: false, timing: 'after' }] }),
+      // 入力の用事（e1：13時の待ち合わせ）の近くの店を、その用事の後に選ぶ
+      decide: (data) => {
+        const near = data.candidates.find((c) => c.anchor === 'e1')!;
+        return {
+          ...decide(data),
+          stopovers: [{ stopId: 's3', candidate: near.candidate, when: 'after' }],
+        };
+      },
+    });
+    const ctx = context({ events: [event('c2', '18:00', '19:00')] });
+    const first = await startPlan(deps, ctx, INPUT);
+    expect(first.draft.pending?.kind).toBe('selection');
+    const outcome = await answerPlan(deps, ctx, saved(first), { selectedIds: ['e1', 'e2', 's3'] });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.stops[0]).toMatchObject({ timing: 'after', anchor: 'e1', when: 'after' });
+    expect(outcome.warnings).toEqual([]);
+    const order = outcome.composed?.items
+      .filter((i) => i.itemType !== 'move')
+      .map((i) => (i.itemType === 'stopover' ? '立寄り' : i.title));
+    expect(order).toEqual(['自宅を出発', '待ち合わせ', '立寄り', '予定c2', '帰宅']);
+  });
+
   it('指定の前後で寄れる店が無ければ、AI の選択のままにして、注意を出す', async () => {
     const morning = [{ open: at('08:00'), close: at('13:30') }];
     const { deps } = setup(

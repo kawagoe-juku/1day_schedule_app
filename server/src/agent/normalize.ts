@@ -111,8 +111,10 @@ export interface SettledStopover<C extends StopoverOption> {
  * 判断（AI②）が選んだ立寄りの候補と前後を、プログラムの決まりで確かめて決める。
  * - 候補に無い番号・選ばれなかった立寄りは、最初の候補にする。その候補で寄れない前後は、寄れるほうにする
  * - 生鮮品は、帰宅に近いところ（最後の用事の後、または帰宅の前）に替える
- * - 入力文に前後の指定（timing）があれば、その前後で寄れる候補にする：before は「最初の用事の前（または出発してすぐ）」、
- *   after は「最後の用事の後（または帰宅の前）」。AI が選んだ候補で寄れればそれ、だめなら同じ立寄りの別の候補
+ * - 入力文に前後の指定（timing）があれば、前後の「向き」だけを確かめる。AI の前後が指定と同じなら、候補も前後も替えない
+ *   （どの用事の前後かは、読み取りが持っていないので、AI の選択に任せる。用事が2件以上でも、最初・最後の用事には寄せない）。
+ *   向きが逆なら、同じ候補で前後だけ替える。その候補で寄れなければ、同じ立寄りの別の候補に替える：
+ *   AI が選んだ候補と同じ場所（anchor）→ 最初の用事の前（before）・最後の用事の後（after）→ 指定の前後で寄れるもの、の順
  * - 生鮮品の決まりは、前後の指定より優先する（どちらを優先するかは未決。docs/pending-decisions.md）
  * - 決まりを守れる候補が無ければ、AI の選択のままにして unmet を返す
  * 指定が無い（timing が null）生鮮品でない立寄りは、AI の選択をそのまま使う。
@@ -138,23 +140,35 @@ export function settleStopover<C extends StopoverOption>(args: {
   /** 用事の前に寄れる候補（最初の用事の前、または出発してすぐ） */
   const early = (c: C) =>
     (c.anchor === 'home' || c.anchor === firstId) && c.when.includes('before');
-  /** 決まった前後で寄れる候補に替える。無ければ、そのまま（false を返す） */
-  const moveTo = (wanted: 'before' | 'after') => {
-    const fits = wanted === 'after' ? late : early;
-    if (fits(picked!) && when === wanted) return true;
-    const other = fits(picked!) ? picked : candidates.find(fits);
-    if (!other) return false;
-    picked = other;
-    when = wanted;
-    return true;
-  };
 
   let unmet: SettledStopover<C>['unmet'];
-  // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
   if (stop.perishable && lastId !== undefined) {
-    if (!moveTo('after')) unmet = 'perishable';
-  } else if (stop.timing) {
-    if (!moveTo(stop.timing)) unmet = 'timing';
+    // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
+    if (!(late(picked) && when === 'after')) {
+      const later = late(picked) ? picked : candidates.find(late);
+      if (later) {
+        picked = later;
+        when = 'after';
+      } else {
+        unmet = 'perishable';
+      }
+    }
+  } else if (stop.timing && when !== stop.timing) {
+    // 前後の指定と逆に置かれた：同じ候補で前後を替える。だめなら、同じ場所 → 最初・最後の用事の側 → 寄れるもの
+    const wanted = stop.timing;
+    const anchor = picked.anchor;
+    const can = (c: C) => c.when.includes(wanted);
+    const other = can(picked)
+      ? picked
+      : (candidates.find((c) => c.anchor === anchor && can(c)) ??
+        candidates.find(wanted === 'after' ? late : early) ??
+        candidates.find(can));
+    if (other) {
+      picked = other;
+      when = wanted;
+    } else {
+      unmet = 'timing';
+    }
   }
   return { picked, when, ...(unmet && { unmet }) };
 }

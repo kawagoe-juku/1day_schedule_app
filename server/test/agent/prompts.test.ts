@@ -213,8 +213,11 @@ describe('AI の呼び出しの定義', () => {
     expect(interpret).toMatch(/timing：.*before（「その前に」.*after（「そのあと」.*「帰りに」/);
     expect(interpret).toMatch(/件名・場所・時刻・店の種類・timing/);
     expect(decide).toMatch(
-      /timing が before の買い物は最初の用事の前に、after の買い物は最後の用事の後/,
+      /timing が before の買い物は when を before に、after の買い物は when を after に/,
     );
+    // どの用事の前後かは、決めつけない（用事が2件以上のとき、最初・最後の用事に寄せない）
+    expect(decide).toMatch(/どの用事の前後かは、用事の並びと時間の余裕から選びます/);
+    expect(decide).not.toMatch(/最初の用事の前に、after の買い物は最後の用事の後/);
   });
 
   it('判断の指示は、テンプレートの全スロットを順番どおりに挙げる', () => {

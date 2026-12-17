@@ -479,6 +479,53 @@ describe('評価データ（cases.ts）', () => {
     expect(checked).toEqual(['ST-124', 'ST-127']);
   });
 
+  it('判断の候補を置く場所は、本番と同じ：自宅・最初の用事・最後の用事（開始の順）。用事が1件以下なら、いままでと同じ番号', () => {
+    const anchorsOf = (errands: ReturnType<typeof errand>[]) => {
+      const data = decideData(intent({ errands, stops: [stop()] }), { now: FIXED_NOW });
+      return data.candidates.map((c) => `${c.candidate}/${c.anchor}`);
+    };
+    expect(anchorsOf([])).toEqual(['c1/home', 'c2/home', 'c3/home']);
+    expect(anchorsOf([errand({ startTime: '13:00' })])).toEqual([
+      'c1/home',
+      'c2/home',
+      'c3/home',
+      'c4/e1',
+      'c5/e1',
+      'c6/e1',
+    ]);
+    // 並びではなく、開始の順で最初（e2）と最後（e3）。間の用事（e1）の近くには置かない
+    const three = anchorsOf([
+      errand({ startTime: '13:00' }),
+      errand({ startTime: '10:00' }),
+      errand({ startTime: '19:00' }),
+    ]);
+    expect(three.map((c) => c.split('/')[1])).toEqual([
+      ...['home', 'home', 'home'],
+      ...['e2', 'e2', 'e2'],
+      ...['e3', 'e3', 'e3'],
+    ]);
+  });
+
+  it('settleDecisions は、最初・最後の用事を開始の順で取る（生鮮品は、開始が最後の用事の後へ）', () => {
+    // 並びは 19時 → 10時。開始が最後の用事は e1
+    const data = decideData(
+      intent({
+        errands: [errand({ startTime: '19:00' }), errand({ startTime: '10:00' })],
+        stops: [stop({ perishable: true })],
+      }),
+      { now: FIXED_NOW },
+    );
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: 'x' }));
+    const last = data.candidates.find((c) => c.anchor === 'e1')!;
+    const first = data.candidates.find((c) => c.anchor === 'e2')!;
+    const settle = (candidate: string, when: 'before' | 'after') =>
+      settleDecisions({ slots, stopovers: [{ stopId: 's1', candidate, when }] }, data).stopovers[0];
+    // 最後の用事（e1）の後は、そのまま
+    expect(settle(last.candidate, 'after')).toMatchObject({ candidate: last.candidate });
+    // 最初の用事（e2）の後は、帰宅の近くではないので、後に寄れる候補（自宅の近く）に替わる
+    expect(settle(first.candidate, 'after')).toMatchObject({ candidate: 'c1', when: 'after' });
+  });
+
   it('判断の期待値が指す立寄りは、reference から作ったデータにある', () => {
     for (const c of CASES) {
       if (!c.decide) continue;

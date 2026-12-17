@@ -30,6 +30,7 @@ import { costUsd, createBudget, estimate, type CallCounts, type CallKind } from 
 import {
   CASES,
   decideData,
+  errandEnds,
   FIXED_NOW,
   INJECTIONS,
   INJECTION_REFERENCE,
@@ -147,6 +148,8 @@ interface Task {
  * （本番は最初の候補に替えるが、ここでは隠さない）。選ばれなかった立寄りも、足さない
  */
 export function settleDecisions(decisions: Decisions, data: DecideData): Decisions {
+  // 本番と同じく、最初・最後の用事は開始の順で取る
+  const { first, last } = errandEnds(data.errands);
   return {
     ...decisions,
     stopovers: decisions.stopovers.map((choice) => {
@@ -157,8 +160,8 @@ export function settleDecisions(decisions: Decisions, data: DecideData): Decisio
         stop,
         choice,
         candidates,
-        firstId: data.errands[0]?.id,
-        lastId: data.errands.at(-1)?.id,
+        firstId: first?.id,
+        lastId: last?.id,
       });
       return settled
         ? { stopId: choice.stopId, candidate: settled.picked.candidate, when: settled.when }

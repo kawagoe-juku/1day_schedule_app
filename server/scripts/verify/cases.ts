@@ -142,6 +142,14 @@ const stop = (
   items,
 });
 
+/** 開始の順（時刻なしは最後）で、最初と最後の用事 */
+export function errandEnds<T extends { startTime: string | null }>(errands: readonly T[]) {
+  const sorted = [...errands].sort((a, b) =>
+    (a.startTime ?? '99:99').localeCompare(b.startTime ?? '99:99'),
+  );
+  return { first: sorted[0], last: sorted.at(-1) };
+}
+
 /** 判断（AI②）に渡すデータを、読み取りの結果と固定の候補（店3件 × 起点）から作る */
 export function decideData(
   intent: Interpretation,
@@ -156,7 +164,13 @@ export function decideData(
     // 入力文に書かれた前後の指定（本番の planner.ts と同じく、判断に渡す）
     timing: s.timing,
   }));
-  const anchors = ['home', ...(errands[0] ? [errands[0].id] : [])];
+  // 候補を置く場所は、本番（planner.ts）と同じ：自宅・最初の用事・最後の用事（開始の順）
+  const { first, last } = errandEnds(errands);
+  const anchors = [
+    'home',
+    ...(first ? [first.id] : []),
+    ...(last && last !== first ? [last.id] : []),
+  ];
   let number = 0;
   const candidates = stops.flatMap((s) =>
     anchors.flatMap((anchor) =>

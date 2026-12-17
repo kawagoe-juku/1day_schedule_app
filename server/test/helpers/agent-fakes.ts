@@ -63,7 +63,7 @@ export const event = (
 });
 
 export interface DecideData {
-  candidates: { stopId: string; candidate: string; when: string[] }[];
+  candidates: { stopId: string; candidate: string; anchor?: string; when: string[] }[];
 }
 /** 判断（AI②）の既定の答え：全スロットを評価し、立寄りごとに最初の候補を選ぶ（後に寄れるなら後） */
 export const decide = (data: DecideData) => ({

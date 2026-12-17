@@ -247,22 +247,41 @@ describe('settleStopover（立寄りの候補と前後を決める）', () => {
     ]);
   });
 
-  it('timing=after：選んだ候補では後に寄れない（最初の用事の近く・営業時間）なら、後に寄れる別の候補に替える', () => {
-    // 最初の用事（e1）の後は、最後の用事（e2）の前なので、「用事の後」にならない
+  it('用事が2件以上でも、AI の前後が指定と同じ向きなら、候補を替えない（最初・最後の用事に寄せない）', () => {
+    // 「10時に歯医者、そのあとドラッグストア、19時から飲み会」：最初の用事（e1）の後は、文のとおり
     expect(placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'after' }))).toEqual([
-      'c1',
+      'c2',
       'after',
       undefined,
     ]);
-    const list = [option('c1', 'home', ['before']), option('c2', 'e1'), option('c3', 'e2')];
-    expect(placed(settle({ timing: 'after' }, { candidate: 'c1', when: 'before' }, list))).toEqual([
+    // 「19時から飲み会、その前にドラッグストア」：最後の用事（e2）の前も、文のとおり
+    expect(placed(settle({ timing: 'before' }, { candidate: 'c3', when: 'before' }))).toEqual([
+      'c3',
+      'before',
+      undefined,
+    ]);
+    // 最後の用事の後に寄れる店が無くても（閉店）、向きが合っていれば、そのまま。守れなかった扱いにしない
+    const closed = [
+      option('c1', 'home', ['before']),
+      option('c2', 'e1'),
+      option('c3', 'e2', ['before']),
+    ];
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'after' }, closed))).toEqual(
+      ['c2', 'after', undefined],
+    );
+  });
+
+  it('向きが逆なら、同じ候補で前後だけ替える（同じ店、同じ用事の反対側）', () => {
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c3', when: 'before' }))).toEqual([
       'c3',
       'after',
       undefined,
     ]);
-  });
-
-  it('timing=before：最初の用事の前（または出発してすぐ）にする。最後の用事の前は、用事の前に数えない', () => {
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'before' }))).toEqual([
+      'c2',
+      'after',
+      undefined,
+    ]);
     expect(placed(settle({ timing: 'before' }, { candidate: 'c2', when: 'after' }))).toEqual([
       'c2',
       'before',
@@ -273,11 +292,40 @@ describe('settleStopover（立寄りの候補と前後を決める）', () => {
       'before',
       undefined,
     ]);
-    expect(placed(settle({ timing: 'before' }, { candidate: 'c3', when: 'before' }))).toEqual([
-      'c1',
-      'before',
+  });
+
+  it('同じ候補で寄れなければ、別の候補に替える：同じ場所 → 最初・最後の用事の側 → 寄れるもの', () => {
+    // 同じ場所（e1 の近く）に、後に寄れる別の店がある
+    const sameAnchor = [
+      option('c1', 'home'),
+      option('c2', 'e1', ['before']),
+      option('c3', 'e1'),
+      option('c4', 'e2'),
+    ];
+    expect(
+      placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'before' }, sameAnchor)),
+    ).toEqual(['c3', 'after', undefined]);
+    // 同じ場所には無い：after は、帰宅の前・最後の用事の後を先に探す
+    const list = [option('c1', 'home', ['before']), option('c2', 'e1'), option('c3', 'e2')];
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c1', when: 'before' }, list))).toEqual([
+      'c3',
+      'after',
       undefined,
     ]);
+    // before は、出発してすぐ・最初の用事の前を先に探す
+    const early = [option('c1', 'home', ['after']), option('c2', 'e2'), option('c3', 'e1')];
+    expect(placed(settle({ timing: 'before' }, { candidate: 'c1', when: 'after' }, early))).toEqual(
+      ['c3', 'before', undefined],
+    );
+    // どちらの側にも無ければ、指定の前後で寄れるもの
+    const middle = [
+      option('c1', 'home', ['after']),
+      option('c2', 'e2'),
+      option('c3', 'e1', ['after']),
+    ];
+    expect(
+      placed(settle({ timing: 'before' }, { candidate: 'c1', when: 'after' }, middle)),
+    ).toEqual(['c2', 'before', undefined]);
   });
 
   it('指定の前後で寄れる候補が無ければ、AI の選択のままにして、守れなかったことを返す', () => {
