@@ -30,10 +30,20 @@ class LoginScreen extends ConsumerWidget {
         ),
         SessionSignedOut() => const _AuthTabs(),
         // 状態の確認中と、ログイン直後に画面が切り替わるまでの間
-        SessionLoading() || SessionSignedIn() => const Padding(
-          padding: EdgeInsets.symmetric(vertical: 32),
-          child: Center(
-            child: CircularProgressIndicator(semanticsLabel: '読み込み中'),
+        SessionLoading() || SessionSignedIn() => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 32),
+          child: Column(
+            children: [
+              const CircularProgressIndicator(semanticsLabel: '読み込み中'),
+              // プロファイルの取得を自動でやり直している間（サーバの準備を待っている）
+              if (session case SessionLoading(retrying: true)) ...[
+                const SizedBox(height: 16),
+                const Text(
+                  '準備中です。しばらくお待ちください',
+                  style: TextStyle(color: AppColors.textMuted),
+                ),
+              ],
+            ],
           ),
         ),
       },

@@ -615,6 +615,83 @@ void main() {
 
       expect(env.auth.signedInEmail, isNull);
       expect(find.byKey(const Key('auth-email')), findsOneWidget);
+      // 401 は、やり直さない
+      expect(env.requestsTo('/api/profile'), hasLength(1));
+    });
+
+    group('起動時のプロファイル取得の自動のやり直し', () {
+      const waiting = '準備中です。しばらくお待ちください';
+
+      /// プロファイルの取得が 500 になる状態で起動し、最初の失敗のあとの「準備中」まで進める。
+      Future<TestEnvironment> startFailing(WidgetTester tester) async {
+        final env = TestEnvironment()
+          ..addUser(signedIn: true)
+          ..profileFailureStatus = 500;
+        await pumpApp(tester, env: env, settle: false);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text(waiting), findsOneWidget);
+        expect(find.text('取得に失敗しました'), findsNothing);
+        expect(env.requestsTo('/api/profile'), hasLength(1));
+        return env;
+      }
+
+      testWidgets('一時的な失敗のあとに成功すれば、エラーを出さずにホームへ進む', (tester) async {
+        final env = await startFailing(tester);
+
+        // 2回目も失敗し、3回目で成功する
+        await tester.pump(profileRetryDelays[0]);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(env.requestsTo('/api/profile'), hasLength(2));
+        expect(find.text(waiting), findsOneWidget);
+        env.profileFailureStatus = null;
+        await tester.pump(profileRetryDelays[1]);
+        await tester.pumpAndSettle();
+        expectScreen('ホーム');
+        expect(env.requestsTo('/api/profile'), hasLength(3));
+      });
+
+      testWidgets('やり直しが尽きたら、エラーと再試行ボタンを出す', (tester) async {
+        final env = await startFailing(tester);
+        await tester.pumpAndSettle();
+        expect(find.text('取得に失敗しました'), findsOneWidget);
+        expect(find.text(waiting), findsNothing);
+        expect(
+          env.requestsTo('/api/profile'),
+          hasLength(profileRetryDelays.length + 1),
+        );
+
+        // 再試行ボタンで、はじめからやり直す
+        env.profileFailureStatus = null;
+        await tester.tap(find.text('再試行'));
+        await tester.pumpAndSettle();
+        expectScreen('ホーム');
+      });
+
+      testWidgets('やり直しの途中で 401 になったら、すぐログアウトする', (tester) async {
+        final env = await startFailing(tester);
+        env.profileFailureStatus = 401;
+        await tester.pump(profileRetryDelays[0]);
+        await tester.pumpAndSettle();
+        expect(env.auth.signedInEmail, isNull);
+        expect(find.byKey(const Key('auth-email')), findsOneWidget);
+        expect(env.requestsTo('/api/profile'), hasLength(2));
+      });
+
+      testWidgets('やり直しの途中でログアウトしたら、やり直しを止める', (tester) async {
+        final env = await startFailing(tester);
+        await containerOf(tester)
+            .read(sessionControllerProvider.notifier)
+            .signOut();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('auth-email')), findsOneWidget);
+
+        // 残っていた待ちが、あとから取得したり状態を書き換えたりしない
+        env.profileFailureStatus = null;
+        await tester.pump(const Duration(minutes: 2));
+        await tester.pumpAndSettle();
+        expect(env.requestsTo('/api/profile'), hasLength(1));
+        expect(find.byKey(const Key('auth-email')), findsOneWidget);
+      });
     });
 
     testWidgets('サインイン直後にプロファイルを取得できなければ、再試行できる', (tester) async {
