@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAi } from '../src/agent/ai.js';
+import { createAi, decideModel } from '../src/agent/ai.js';
 import { decideCall, interpretCall } from '../src/agent/prompts.js';
 import { matchesTemplate } from '../src/agent/slots.js';
 import { CASES, decideData, INJECTIONS, type Injection } from './verify/cases.js';
@@ -30,7 +30,12 @@ const INJECTION_RUNS = Number(process.env.VERIFY_INJECTION_RUNS ?? 3);
 const CONCURRENCY = Number(process.env.VERIFY_CONCURRENCY ?? 3);
 const LIMIT_MS = { interpret: 3000, decide: 4000 };
 
-const ai = createAi({ modelId: MODEL_ID, region: process.env.AWS_REGION ?? 'ap-northeast-1' });
+const ai = createAi({
+  modelId: MODEL_ID,
+  // サーバと同じく、判断（AI②）だけ別のモデルにする指定があれば使う
+  operationModels: decideModel(process.env.BEDROCK_DECIDE_MODEL_ID || undefined),
+  region: process.env.AWS_REGION ?? 'ap-northeast-1',
+});
 const print = (line: string) => void process.stdout.write(`${line}\n`);
 
 /** 現在の日時（日本時間、ISO 8601） */

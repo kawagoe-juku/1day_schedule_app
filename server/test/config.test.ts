@@ -61,6 +61,16 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ DB_MIGRATE_ON_START: '1', ...db })).toThrow('環境変数が不正です');
   });
 
+  it('判断（AI②）のモデル（BEDROCK_DECIDE_MODEL_ID）は省略できる。空文字は受け付けない', () => {
+    expect(loadConfig({}).BEDROCK_DECIDE_MODEL_ID).toBeUndefined();
+    expect(
+      loadConfig({ BEDROCK_MODEL_ID: 'model-a', BEDROCK_DECIDE_MODEL_ID: 'model-b' }),
+    ).toMatchObject({ BEDROCK_MODEL_ID: 'model-a', BEDROCK_DECIDE_MODEL_ID: 'model-b' });
+    // 判断のモデルだけを設定しても、起動はできる（BEDROCK_MODEL_ID が無ければ、計画生成は使えないまま）
+    expect(loadConfig({ BEDROCK_DECIDE_MODEL_ID: 'model-b' }).BEDROCK_MODEL_ID).toBeUndefined();
+    expect(() => loadConfig({ BEDROCK_DECIDE_MODEL_ID: '' })).toThrow('環境変数が不正です');
+  });
+
   it('不正な値は起動時にエラーになる', () => {
     expect(() => loadConfig({ PORT: 'abc' })).toThrow('環境変数が不正です');
   });

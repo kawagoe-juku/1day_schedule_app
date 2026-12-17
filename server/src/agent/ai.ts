@@ -11,6 +11,10 @@
  * ツール呼び出しの強制（toolChoice）と temperature の指定は、モデルによっては受け付けない。
  * モデルごとの差は model-profiles.ts に書く。モデル（BEDROCK_MODEL_ID）を変えるときは、
  * npm run verify:agent・verify:models で確かめること。
+ *
+ * モデルは、呼び出しの種類（operation）ごとに指定できる（operationModels。判断だけ別のモデルにする、など）。
+ * 指定の無い種類は modelId を使う。送信・守りの文・目印の検出・出力の形の確認は、どのモデルでも同じ1つの経路を通る。
+ * 種類ごとのモデル（BEDROCK_DECIDE_MODEL_ID）を変えるときも、verify:models（VERIFY_SPLIT）で確かめること。
  */
 import {
   BedrockRuntimeClient,
@@ -64,9 +68,18 @@ export interface AiOptions {
   /** テスト用。Bedrock への送信を差し替える */
   send?: (input: ConverseCommandInput, signal: AbortSignal) => Promise<ConverseCommandOutput>;
   metrics?: ExternalApiMetrics;
-  /** モデル別の設定。省略時は modelId から決める（profileFor） */
+  /**
+   * 呼び出しの種類（AiCall.operation）ごとのモデル。ここに無い種類は modelId を使う。
+   * 例：{ decide: '<モデル ID>' } で、判断（AI②）だけ別のモデルにする
+   */
+  operationModels?: Partial<Record<string, string>>;
+  /** モデル別の設定。省略時は、その呼び出しで使うモデルから決める（profileFor） */
   profile?: ModelProfile;
 }
+
+/** 判断（AI②）だけ別のモデルにする指定（BEDROCK_DECIDE_MODEL_ID）。未設定なら、指定なし */
+export const decideModel = (modelId: string | undefined): AiOptions['operationModels'] =>
+  modelId ? { decide: modelId } : undefined;
 
 /**
  * 文から取り除くもの：URL、スキームの無いドメイン名（example.com/login、bit.ly/abc）、tel: などの連絡先、電話番号。
@@ -129,7 +142,6 @@ const leaksCanary = (output: unknown) => {
 
 export function createAi(options: AiOptions): Ai {
   const metrics = options.metrics ?? noopMetrics;
-  const profile = options.profile ?? profileFor(options.modelId);
   const send =
     options.send ??
     (() => {
@@ -141,6 +153,9 @@ export function createAi(options: AiOptions): Ai {
   return {
     async callTool<T>(call: AiCall<T>): Promise<T> {
       const startedAt = performance.now();
+      // この呼び出しで使うモデルと、そのモデルの設定
+      const modelId = options.operationModels?.[call.operation] ?? options.modelId;
+      const profile = options.profile ?? profileFor(modelId);
       let output: ConverseCommandOutput | undefined;
       const record = (outcome: CallOutcome) =>
         metrics.record({
@@ -149,6 +164,7 @@ export function createAi(options: AiOptions): Ai {
           outcome,
           durationMs: performance.now() - startedAt,
           userId: call.userId,
+          modelId,
           inputTokens: output?.usage?.inputTokens,
           outputTokens: output?.usage?.outputTokens,
         });
@@ -173,7 +189,7 @@ export function createAi(options: AiOptions): Ai {
       try {
         output = await send(
           {
-            modelId: options.modelId,
+            modelId,
             system: [{ text: call.system + GUARD }],
             messages: [{ role: 'user', content: [{ text: `<data>\n${data}\n</data>` }] }],
             toolConfig: {

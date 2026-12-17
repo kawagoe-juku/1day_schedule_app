@@ -51,6 +51,11 @@ const ConfigSchema = z.object({
    * 変えるときは npm run verify:agent で確かめること（モデルによって、受け付ける指定が違う）
    */
   BEDROCK_MODEL_ID: z.string().min(1).optional(),
+  /**
+   * 判断（AI②。立寄りの店と前後の選択・スロットの評価）だけに使う Bedrock のモデル。
+   * 未設定なら、判断も BEDROCK_MODEL_ID を使う。読み取り・修正・差分の読み取りは、いつも BEDROCK_MODEL_ID
+   */
+  BEDROCK_DECIDE_MODEL_ID: z.string().min(1).optional(),
   /** Bedrock を呼ぶリージョン（ECS では実行環境が設定する） */
   AWS_REGION: z.string().default('ap-northeast-1'),
   APP_VERSION: z.string().default('0.1.0'),
