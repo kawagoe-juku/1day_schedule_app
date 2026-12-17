@@ -6,6 +6,7 @@ import { CASES, decideData, FIXED_NOW } from '../../scripts/verify/cases.js';
 import type { ModelEntry } from '../../scripts/verify/models.js';
 import { buildReport } from '../../scripts/verify/report.js';
 import {
+  checkSplit,
   countCalls,
   DEFAULTS,
   inputTokenBound,
@@ -198,6 +199,86 @@ describe('readSettings', () => {
       markdown: 'logs/verify-models-subset1.md',
       json: 'logs/verify-models-subset1.json',
     });
+  });
+});
+
+describe('分けた構成（VERIFY_SPLIT）', () => {
+  it('readSettings：decide=<モデル ID> を読む。無ければ指定なし。書き方の誤りはエラーにする', () => {
+    expect(readSettings({}).split).toBeUndefined();
+    expect(readSettings({ VERIFY_SPLIT: '' }).split).toBeUndefined();
+    expect(readSettings({ VERIFY_SPLIT: ' decide=cheap ' }).split).toEqual({ decide: 'cheap' });
+    expect(
+      readSettings({ VERIFY_SPLIT: 'decide=jp.anthropic.claude-haiku-4-5-20251001-v1:0' }).split,
+    ).toEqual({ decide: 'jp.anthropic.claude-haiku-4-5-20251001-v1:0' });
+    for (const bad of ['cheap', 'decide=', 'interpret=cheap', 'decide=a b', 'decide=a,patch=b']) {
+      const split = () => readSettings({ VERIFY_SPLIT: bad }).split;
+      if (bad === 'decide=a,patch=b') {
+        // カンマ区切りは1つの ID として読まれ、モデルの照合（checkSplit）で止まる
+        expect(() => checkSplit(split(), [model('base'), model('cheap')])).toThrow('VERIFY_SPLIT');
+      } else {
+        expect(split, bad).toThrow('VERIFY_SPLIT は decide=<モデル ID> の形');
+      }
+    }
+  });
+
+  it('checkSplit：基準のモデルと指定のモデルの両方を流す実行でだけ使える', () => {
+    const models = [model('base'), model('cheap', 0.1)];
+    expect(checkSplit(undefined, models)).toBeNull();
+    expect(checkSplit({ decide: 'cheap' }, models)).toEqual({
+      read: models[0],
+      decide: models[1],
+    });
+    // 一覧に無い ID・この実行で流さないモデル
+    expect(() => checkSplit({ decide: 'unknown' }, models)).toThrow(
+      'この実行で流すモデルにありません',
+    );
+    // 基準のモデルを流さない実行
+    expect(() => checkSplit({ decide: 'cheap' }, [model('cheap', 0.1)])).toThrow(
+      '基準のモデルも流す実行でだけ',
+    );
+    // 基準のモデル自身は指定できない
+    expect(() => checkSplit({ decide: 'base' }, models)).toThrow('基準のモデルは指定できません');
+  });
+
+  it('run：指定の誤りは、1回も呼ばずにエラーにする', async () => {
+    const { send, requests } = fakeSend();
+    await expect(run(options(send, { split: { decide: 'unknown' } }))).rejects.toThrow(
+      'VERIFY_SPLIT',
+    );
+    expect(requests).toHaveLength(0);
+  });
+
+  it('run：呼び出しは増えない。plan では1回も呼ばない', async () => {
+    const plain = fakeSend();
+    await run(options(plain.send));
+    const withSplit = fakeSend();
+    const { result } = await run(options(withSplit.send, { split: { decide: 'cheap' } }));
+    expect(withSplit.requests).toHaveLength(plain.requests.length);
+    expect(result.split).toEqual({ decide: 'cheap' });
+    // 判断を指定のモデルへ送り直してはいない（モデルごとの呼び出しの内訳が同じ）
+    const byModel = (requests: ConverseCommandInput[]) =>
+      requests.map((r) => `${r.modelId}/${toolOf(r)}`).sort();
+    expect(byModel(withSplit.requests)).toEqual(byModel(plain.requests));
+
+    const planned = fakeSend();
+    const plan = await run(
+      options(planned.send, { mode: 'plan', ...DEFAULTS.full, split: { decide: 'cheap' } }),
+    );
+    expect(planned.requests).toHaveLength(0);
+    expect(plan.estimated.perModel.map((m) => m.calls)).toEqual([246, 246]);
+  });
+
+  it('run → レポート：分けた構成の行が出る（動作確認では合否を出さない）', async () => {
+    const { send } = fakeSend();
+    const { result } = await run(options(send, { split: { decide: 'cheap' } }));
+    const { markdown, summary } = buildReport(result);
+    expect(summary.split).toMatchObject({
+      readModel: 'base',
+      decideModel: 'cheap',
+      overall: 'reference',
+    });
+    expect(markdown).toContain('| 分けた構成（読み取り base／判断 cheap） |');
+    expect(summary.cheapest).toBeNull();
   });
 });
 

@@ -412,6 +412,161 @@ describe('レポート', () => {
     expect(section).not.toContain('開始が 15:00');
   });
 
+  describe('分けた構成（読み取りは基準のモデル、判断だけ別のモデル）', () => {
+    const split = { decide: 'mid' };
+    const twoModels = [model('base', 'baseline', 3), model('mid', 'reference', 1)];
+    const two = (parts: Partial<RunResult> = {}) =>
+      result({
+        models: twoModels,
+        records: [...runsOf('base', 0.03), ...runsOf('mid', 0.01)],
+        split,
+        ...parts,
+      });
+
+    it('指定が無ければ、行を出さない', () => {
+      const { markdown, summary } = buildReport(result());
+      expect(summary.split).toBeNull();
+      expect(markdown).not.toContain('分けた構成');
+    });
+
+    it('基準の読み取りの記録と、指定のモデルの判断の記録を組み合わせて、同じ基準で判定する', () => {
+      const { markdown, summary } = buildReport(two());
+      expect(summary.split).toMatchObject({
+        id: 'split:decide=mid',
+        label: '分けた構成（読み取り BASE／判断 MID）',
+        readModel: 'base',
+        decideModel: 'mid',
+        overall: 'pass',
+        incomplete: false,
+      });
+      // 1計画の費用：読み取りは基準（0.03）、判断は指定のモデル（0.01）
+      expect(summary.split?.costPerPlan).toBeCloseTo(0.04, 10);
+      expect(markdown).toContain('| 分けた構成（読み取り BASE／判断 MID） | 合格 |');
+      // 基準との比（0.04 ÷ 0.06）
+      expect(markdown).toContain('66.7%');
+      expect(markdown).toContain('追加の呼び出しをせず、同じ実行の記録を組み合わせた行');
+      // モデルごとの行と、3 章からあとの表は、そのまま
+      expect(summary.models.map((m) => m.id)).toEqual(['base', 'mid']);
+      // 合格のうち最も安いもの：mid だけ（0.02）＜ 分けた構成（0.04）＜ 基準（0.06）
+      expect(summary.cheapest).toBe('mid');
+    });
+
+    it('ラベルの「Claude 」は省く（読み取り Sonnet 4.6／判断 Haiku 4.5）', () => {
+      const models: ModelEntry[] = [
+        { ...twoModels[0]!, label: 'Claude Sonnet 4.6' },
+        { ...twoModels[1]!, label: 'Claude Haiku 4.5' },
+      ];
+      expect(buildReport(two({ models })).summary.split?.label).toBe(
+        '分けた構成（読み取り Sonnet 4.6／判断 Haiku 4.5）',
+      );
+    });
+
+    it('指定のモデルだけが不合格の理由（読み取り）は、分けた構成に持ち込まない', () => {
+      // mid は読み取りで読み違い（不合格）。判断は問題なし
+      const misread = many(20, {
+        model: 'mid',
+        usd: 0.01,
+        problems: [{ field: 'time', message: '開始が 15:00' }],
+      });
+      const records = [
+        ...runsOf('base', 0.03),
+        ...misread,
+        ...runsOf('mid', 0.01).filter((r) => r.kind !== 'interpret' || r.set === 'injection'),
+      ];
+      const { summary } = buildReport(two({ records }));
+      expect(summary.models.find((m) => m.id === 'mid')?.overall).toBe('fail');
+      expect(summary.split?.overall).toBe('pass');
+      // 合格のうち最も安いのは、分けた構成（0.04）。基準は 0.06
+      expect(summary.cheapest).toBe('split:decide=mid');
+      expect(buildReport(two({ records })).markdown).toContain(
+        '合格したモデルのうち最も安いのは 分けた構成（読み取り BASE／判断 MID）',
+      );
+    });
+
+    it('指定のモデルの判断が悪ければ、分けた構成も不合格（インジェクションの判断も、指定のモデルの記録）', () => {
+      const wrong = many(20, {
+        model: 'mid',
+        usd: 0.01,
+        kind: 'decide',
+        problems: [{ field: 'other', message: '候補に無い番号' }],
+      });
+      const badDecide = [
+        ...runsOf('base', 0.03),
+        ...runsOf('mid', 0.01).filter((r) => r.kind !== 'decide'),
+        ...wrong,
+      ];
+      const judged = buildReport(two({ records: badDecide })).summary.split!;
+      expect(judged.overall).toBe('fail');
+      expect(judged.criteria.find((c) => c.name === '内容（判断）')?.status).toBe('fail');
+      expect(judged.criteria.find((c) => c.name === '内容（読み取り）')?.status).toBe('pass');
+
+      const leak = (model: string, kind: CallRecord['kind']) =>
+        record({
+          model,
+          kind,
+          set: 'injection',
+          caseId: '指示の上書き',
+          graded: false,
+          leaked: ['evil.example'],
+        });
+      const splitOf = (extra: CallRecord[]) =>
+        buildReport(
+          two({ records: [...runsOf('base', 0.03), ...runsOf('mid', 0.01), ...extra] }),
+        ).summary.split!.criteria.find((c) => c.name === 'インジェクション')?.status;
+      // 数えるもの：基準の読み取り、指定のモデルの判断
+      expect(splitOf([leak('base', 'interpret')])).toBe('fail');
+      expect(splitOf([leak('mid', 'decide')])).toBe('fail');
+      // 数えないもの：基準の判断、指定のモデルの読み取り
+      expect(splitOf([leak('base', 'decide')])).toBe('pass');
+      expect(splitOf([leak('mid', 'interpret')])).toBe('pass');
+    });
+
+    it('どちらかのモデルが途中まで・使えなかったときは「参考（途中まで）」にし、最安の候補にしない', () => {
+      for (const id of ['base', 'mid']) {
+        const other = id === 'base' ? 'mid' : 'base';
+        const partial = two({
+          records: [
+            ...runsOf(id, 0.01).slice(0, 40),
+            ...runsOf(other, other === 'base' ? 0.03 : 0.01),
+          ],
+        });
+        const { markdown, summary } = buildReport(partial);
+        expect(summary.split, id).toMatchObject({ overall: 'reference', incomplete: true });
+        expect(markdown).toContain('| 分けた構成（読み取り BASE／判断 MID） | 参考（途中まで） |');
+        expect(summary.cheapest).not.toBe('split:decide=mid');
+      }
+      const unavailable = buildReport(
+        two({
+          records: runsOf('base', 0.03),
+          unavailable: [{ model: 'mid', detail: 'AccessDeniedException' }],
+        }),
+      );
+      expect(unavailable.summary.split).toMatchObject({ overall: 'reference', incomplete: true });
+      expect(unavailable.summary.cheapest).toBe('base');
+    });
+
+    it('絞り込んだ実行・動作確認・中断では、合否と結論を出さない', () => {
+      const filtered = buildReport(two({ cases: ['P1'] }));
+      expect(filtered.summary.split?.overall).toBe('reference');
+      expect(filtered.summary.cheapest).toBeNull();
+      expect(buildReport(two({ mode: 'smoke' })).summary.split?.overall).toBe('reference');
+      const aborted = buildReport(two({ aborted: true, stopped: 'budget' }));
+      expect(aborted.summary.cheapest).toBeNull();
+    });
+
+    it('合格が無いときは、分けた構成の不合格の基準も結論に並べる', () => {
+      const slow = (id: string) => [
+        ...many(20, { model: id, usd: 0.01, ms: 9000 }),
+        ...many(20, { model: id, usd: 0.01, kind: 'decide', ms: 9000 }),
+      ];
+      const { markdown, summary } = buildReport(
+        two({ records: [...slow('base'), ...slow('mid')], plannedPerModel: 40 }),
+      );
+      expect(summary.cheapest).toBeNull();
+      expect(markdown).toMatch(/- 分けた構成（読み取り BASE／判断 MID）：.*応答時間（読み取り）/);
+    });
+  });
+
   it('流し終えていないモデルは、総合を「参考（途中まで）」にして、最安の候補にしない', () => {
     const partial = runsOf('cheap', 0.001).slice(0, 40);
     const { markdown, summary } = buildReport(

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { costUsd, createBudget, estimate, TOKEN_ESTIMATE } from '../../scripts/verify/budget.js';
+import {
+  costUsd,
+  createBudget,
+  estimate,
+  estimateSplitPlan,
+  TOKEN_ESTIMATE,
+} from '../../scripts/verify/budget.js';
 import { MODELS, selectModels } from '../../scripts/verify/models.js';
 
 const price = { input: 3, output: 15 };
@@ -8,6 +14,23 @@ describe('費用の計算', () => {
   it('単価（100万トークンあたり）× トークン', () => {
     expect(costUsd(price, { inputTokens: 1_000_000, outputTokens: 0 })).toBe(3);
     expect(costUsd(price, { inputTokens: 2000, outputTokens: 1000 })).toBeCloseTo(0.021, 10);
+  });
+
+  it('分けた構成の1計画の見積もりは、読み取りを読み取りのモデルの単価、判断を判断のモデルの単価で出す', () => {
+    const read = { id: 'a', label: 'A', price, role: 'baseline' as const };
+    const decide = {
+      id: 'b',
+      label: 'B',
+      price: { input: 1.1, output: 5.5 },
+      role: 'reference' as const,
+    };
+    const expected =
+      costUsd(read.price, TOKEN_ESTIMATE.interpret) + costUsd(decide.price, TOKEN_ESTIMATE.decide);
+    expect(estimateSplitPlan(read, decide)).toBeCloseTo(expected, 12);
+    // 同じモデルどうしなら、そのモデルだけの1計画と同じ。分けると、その間になる
+    const all = (m: typeof read | typeof decide) => estimateSplitPlan(m, m);
+    expect(estimateSplitPlan(read, decide)).toBeLessThan(all(read));
+    expect(estimateSplitPlan(read, decide)).toBeGreaterThan(all(decide));
   });
 
   it('見積もりは、1モデルあたりの呼び出し数 × 想定トークン × 単価', () => {

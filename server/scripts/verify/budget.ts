@@ -40,6 +40,13 @@ export function estimate(models: ModelEntry[], counts: CallCounts) {
   return { perModel, totalUsd: perModel.reduce((sum, model) => sum + model.usd, 0) };
 }
 
+/**
+ * 分けた構成（読み取りと判断でモデルが違う）の、1計画あたりの見積もり（読み取り1回＋判断1回）。
+ * 読み取りは read の単価、判断は decide の単価で出す
+ */
+export const estimateSplitPlan = (read: ModelEntry, decide: ModelEntry) =>
+  costUsd(read.price, TOKEN_ESTIMATE.interpret) + costUsd(decide.price, TOKEN_ESTIMATE.decide);
+
 export interface Budget {
   /** 1回分の額を確保する。上限を超えるなら null（呼び出しを始めない） */
   reserve(price: Price, estimatedInputTokens: number, maxTokens: number): number | null;

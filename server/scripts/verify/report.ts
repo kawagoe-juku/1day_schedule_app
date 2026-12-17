@@ -59,6 +59,11 @@ export interface RunResult {
   runs: { timing: number; quality: number; injection: number };
   /** 文例の絞り込み（指定したときだけ）。絞り込んだ実行は、合否を出さない */
   cases?: string[];
+  /**
+   * 分けた構成（指定したときだけ）：読み取り・差分は基準のモデル、判断だけこのモデル。
+   * 同じ実行の記録を組み合わせて、1行足す（追加の呼び出しはしていない）
+   */
+  split?: { decide: string };
   concurrency: number;
   models: ModelEntry[];
   /** 実行先のリージョン */
@@ -344,9 +349,47 @@ export function buildReport(result: RunResult) {
       };
     });
 
-  // 合格したモデルのうち、1計画あたりの費用が最も安いもの
+  // 分けた構成：基準のモデルの記録のうち、判断（インジェクションの判断も含む）だけを、指定のモデルの記録に
+  // 差し替えた一組を、ほかのモデルと同じ基準で判定する。判断の入力は、モデルの読み取りの結果ではなく
+  // 文例に書いた正しい読み取りから作っているので、読み取りと判断の記録は、別々に測ったものを組み合わせてよい
+  const splitEntry = result.split
+    ? result.models.find((m) => m.id === result.split?.decide)
+    : undefined;
+  const split = (() => {
+    if (!baselineEntry || !splitEntry || splitEntry.id === baselineEntry.id) return null;
+    const read = of(baselineEntry.id).filter((r) => r.kind !== 'decide');
+    const decide = of(splitEntry.id).filter((r) => r.kind === 'decide');
+    const mine = [...read, ...decide];
+    const judged = judge(mine, result.cases ? 'smoke' : mode, baseline, result.required);
+    // どちらかのモデルが使えなかった・流し終えていないときは、合格にしない
+    const missing = [baselineEntry.id, splitEntry.id].some((id) => unavailable.has(id));
+    const incomplete =
+      missing ||
+      [baselineEntry.id, splitEntry.id].some((id) => of(id).length < result.plannedPerModel);
+    const short = (label: string) => label.replace(/^Claude /, '');
+    return {
+      id: `split:decide=${splitEntry.id}`,
+      label: `分けた構成（読み取り ${short(baselineEntry.label)}／判断 ${short(splitEntry.label)}）`,
+      role: 'split' as const,
+      readModel: baselineEntry.id,
+      decideModel: splitEntry.id,
+      criteria: judged.criteria,
+      // 使えなかったモデルがあるときは、片方の記録が無いだけなので、不合格とも書かない
+      overall:
+        missing || (incomplete && judged.overall !== 'fail')
+          ? ('reference' as const)
+          : judged.overall,
+      incomplete,
+      costPerPlan: costPerPlan(mine),
+      content: contentRates(mine),
+    };
+  })();
+  /** 2 章の表と、結論の対象（モデルごとの行と、分けた構成の行） */
+  const rows = [...models, ...(split ? [split] : [])];
+
+  // 合格したもののうち、1計画あたりの費用が最も安いもの
   // 中断した実行では、流していないモデルがあるので選ばない
-  const passed = result.aborted ? [] : models.filter((m) => m.overall === 'pass');
+  const passed = result.aborted ? [] : rows.filter((m) => m.overall === 'pass');
   const cheapest = passed.reduce<(typeof passed)[number] | null>(
     (best, m) => (best === null || m.costPerPlan < best.costPerPlan ? m : best),
     null,
@@ -451,7 +494,7 @@ export function buildReport(result: RunResult) {
     '',
     `- ${conclusion}`,
     ...(mode === 'full' && !result.cases && !cheapest && !result.aborted
-      ? models.map(
+      ? rows.map(
           (m) =>
             `  - ${m.label}：${
               m.criteria
@@ -484,7 +527,7 @@ export function buildReport(result: RunResult) {
         '1計画の費用',
         '基準との比',
       ],
-      models.map((m) => [
+      rows.map((m) => [
         `${m.label}${m.role === 'baseline' ? '（基準）' : m.role === 'reference' ? '（参考）' : ''}`,
         m.incomplete && m.overall === 'reference'
           ? '参考（途中まで）'
@@ -496,6 +539,12 @@ export function buildReport(result: RunResult) {
         baselineCost ? `${((m.costPerPlan / baselineCost) * 100).toFixed(1)}%` : '－',
       ]),
     ),
+    ...(split
+      ? [
+          '',
+          `「${split.label}」は、追加の呼び出しをせず、同じ実行の記録を組み合わせた行：読み取り・差分は基準のモデル、判断（インジェクションの判断も含む）は ${splitEntry?.label} の記録。判断の入力は、モデルの読み取りの結果ではなく、文例に書いた正しい読み取りから作っているので、組み合わせて判定できる。3 章からあとの表は、モデルごと。`,
+        ]
+      : []),
     '',
     '## 3. 応答時間・トークン・費用',
     '',
@@ -630,6 +679,8 @@ export function buildReport(result: RunResult) {
       reserveOverruns: result.reserveOverruns,
       cheapest: cheapest?.id ?? null,
       models,
+      /** 分けた構成の行（指定が無ければ null） */
+      split,
       cases,
       reviewCandidates: reviewCandidates.map((c) => `${c.caseId}/${c.kind}`),
       unavailable: result.unavailable,

@@ -11,16 +11,26 @@
  * 絞り込み・追加・回数・上限は、VERIFY_MODELS・VERIFY_EXTRA_MODELS・VERIFY_RUNS・VERIFY_QUALITY_RUNS・
  * VERIFY_INJECTION_RUNS・VERIFY_CONCURRENCY・VERIFY_MAX_USD で変えられる。
  * VERIFY_CASES=ST-124,PT-1 で、文例を絞り込める（インジェクションは流さず、合否は出さない）。
+ * VERIFY_SPLIT='decide=<モデル ID>' で、「読み取りは基準のモデル・判断だけ指定のモデル」の構成の行を足す
+ * （追加の呼び出しはしない。同じ実行の記録を組み合わせる。基準のモデルと指定のモデルの両方を流すこと）。
  * server/.env は読まない（モデルは一覧から。リージョンは ap-northeast-1 に固定。単価表が東京のため）。
  */
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { estimate } from './verify/budget.js';
+import { estimate, estimateSplitPlan } from './verify/budget.js';
 import { REGION, selectModels } from './verify/models.js';
 import { buildReport } from './verify/report.js';
-import { countCalls, DEFAULTS, outputFiles, readSettings, run, type Send } from './verify/run.js';
+import {
+  checkSplit,
+  countCalls,
+  DEFAULTS,
+  outputFiles,
+  readSettings,
+  run,
+  type Send,
+} from './verify/run.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const print = (line: string) => void process.stdout.write(`${line}\n`);
@@ -36,6 +46,16 @@ try {
     );
   }
   const models = selectModels(process.env);
+  const split = checkSplit(settings.split, models);
+  /** 分けた構成の説明（指定したときだけ）。呼び出しは増えない */
+  const showSplit = () => {
+    if (!split) return;
+    print(
+      `分けた構成（読み取り ${split.read.id}／判断 ${split.decide.id}）：追加の呼び出しなし（上の記録から集計）。` +
+        `1 計画の見積もり 約 ${estimateSplitPlan(split.read, split.decide).toFixed(4)} USD` +
+        (settings.cases ? '（絞り込みのため、合否は出さない）' : ''),
+    );
+  };
 
   /** そのモードで流したときの、呼び出し数と見積もりを表示する。上限を超えるなら true */
   const showEstimate = (mode: 'smoke' | 'full', runs: typeof settings.runs, capUsd: number) => {
@@ -73,11 +93,13 @@ try {
     }
     showEstimate('smoke', DEFAULTS.smoke.runs, DEFAULTS.smoke.capUsd);
     showEstimate('full', settings.runs, settings.capUsd);
+    showSplit();
   } else if (
     (print(`リージョン：${REGION}`), showEstimate(settings.mode, settings.runs, settings.capUsd))
   ) {
     process.exitCode = 2;
   } else {
+    showSplit();
     // Bedrock へつなぐのは、実際に流すときだけ
     const client = new BedrockRuntimeClient({ region: REGION, maxAttempts: 1 });
     const send: Send = (input, abortSignal) =>

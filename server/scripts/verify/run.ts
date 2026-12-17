@@ -63,6 +63,11 @@ export interface Settings {
   cases?: string[];
   /** 結果のファイル名に付ける名前（logs/verify-models-<名前>.md・.json）。無ければ logs/verify-models.md・.json */
   out?: string;
+  /**
+   * 分けた構成（VERIFY_SPLIT='decide=<モデル ID>'）：読み取り・差分は基準のモデル、判断だけこのモデル。
+   * 追加の呼び出しはしない。同じ実行の記録を組み合わせて、レポートに1行足す
+   */
+  split?: { decide: string };
 }
 
 /** モードごとの既定。うっかり本計測が走らないよう、モードの既定は smoke */
@@ -102,6 +107,11 @@ export function readSettings(env: Record<string, string | undefined>): Settings 
   if (out !== '' && !/^[A-Za-z0-9_-]{1,40}$/.test(out)) {
     throw new Error('VERIFY_OUT は、英数字・ハイフン・下線の 40 文字以内にしてください');
   }
+  const rawSplit = (env.VERIFY_SPLIT ?? '').trim();
+  const splitDecide = /^decide=(\S+)$/.exec(rawSplit)?.[1];
+  if (rawSplit !== '' && splitDecide === undefined) {
+    throw new Error(`VERIFY_SPLIT は decide=<モデル ID> の形で指定してください：${rawSplit}`);
+  }
   return {
     mode,
     runs: {
@@ -113,7 +123,33 @@ export function readSettings(env: Record<string, string | undefined>): Settings 
     capUsd: number('VERIFY_MAX_USD', defaults.capUsd, false),
     ...(cases.length > 0 && { cases: [...new Set(cases)] }),
     ...(out !== '' && { out }),
+    ...(splitDecide !== undefined && { split: { decide: splitDecide } }),
   };
+}
+
+/**
+ * 分けた構成の指定を、流すモデルの一覧と照らす（何も呼ぶ前にエラーにする）。
+ * 組み合わせる相手は基準のモデルなので、基準のモデルと、指定のモデルの両方を流す実行でだけ使える。
+ * 返すのは、読み取り（基準）と判断（指定）のモデル
+ */
+export function checkSplit(split: Settings['split'], models: ModelEntry[]) {
+  if (!split) return null;
+  const read = models.find((m) => m.role === 'baseline');
+  const decide = models.find((m) => m.id === split.decide);
+  if (!decide) {
+    throw new Error(
+      `VERIFY_SPLIT のモデルが、この実行で流すモデルにありません（一覧に無い ID か、VERIFY_MODELS で外れています）：${split.decide}`,
+    );
+  }
+  if (!read) {
+    throw new Error(
+      'VERIFY_SPLIT は、基準のモデルも流す実行でだけ使えます（VERIFY_MODELS に基準のモデルを入れてください）',
+    );
+  }
+  if (read.id === decide.id) {
+    throw new Error('VERIFY_SPLIT に、基準のモデルは指定できません（分けた構成になりません）');
+  }
+  return { read, decide };
 }
 
 /** 結果のファイル（リポジトリのルートからの相対パス）。VERIFY_OUT が無ければ、毎回同じファイルに上書きする */
@@ -327,6 +363,8 @@ export async function run(options: RunOptions) {
   const { models, mode } = options;
   const wait = options.wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const log = options.log ?? (() => undefined);
+  // 分けた構成の指定の誤りは、何も呼ぶ前に止める
+  checkSplit(options.split, models);
   const estimated = estimate(models, countCalls(options));
   const planned = planTasks(options);
   const result: RunResult = {
@@ -334,6 +372,7 @@ export async function run(options: RunOptions) {
     at: options.at,
     runs: options.runs,
     ...(options.cases && { cases: options.cases }),
+    ...(options.split && { split: options.split }),
     concurrency: options.concurrency,
     models,
     region: REGION,
