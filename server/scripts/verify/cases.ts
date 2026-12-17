@@ -154,6 +154,8 @@ export function decideData(
         stopId: s.id,
         candidate: `c${(number += 1)}`,
         anchor,
+        // 本番（planner.ts）と同じく、その候補に寄れる前後を渡す（営業時間の制約は無いものとして、どちらも可）
+        when: ['before', 'after'] as ('before' | 'after')[],
         name: options.storeNames?.[i] ?? `サンプル${s.category}${i + 1}号店`,
         distanceMeters: 200 + i * 250,
         point: i === 1 ? 'dpoint' : null,
@@ -185,393 +187,401 @@ const MEETING_EVENT: DayEvent = {
 /** 日用品の買い物だけ（ST-139・ST-140 の判断に使う） */
 const DAILY_GOODS = reference({ stops: [stop('drugstore', ['日用品'])] });
 
-export const CASES: Case[] = [
-  // ---- 想定入力3種（応答時間を計る） ----
-  {
-    id: 'P1',
-    name: '待ち合わせ＋買い物',
-    set: 'timing',
-    smoke: true,
-    interpret: {
-      input: {
-        text: '東京駅に13時に待ち合わせがあります。カレーの食材と排水口のネットを買いたいです。',
-        events: [],
-      },
-      expect: {
-        date: 'today',
-        errands: [{ placeIncludes: ['東京'], startTime: '13:00', placeIsSpecific: true }],
-        stops: { count: { min: 1 }, perishable: true, itemsMin: 2 },
-      },
-    },
-    decide: {
-      reference: reference({
-        errands: [
-          errand('待ち合わせ', { place: '東京駅', placeIsSpecific: true, startTime: '13:00' }),
-        ],
-        stops: [
-          stop('supermarket', ['カレーの食材'], true),
-          stop('home_center', ['排水口のネット']),
-        ],
-      }),
-      expect: {},
-    },
-  },
-  {
-    id: 'P2',
-    name: '通院＋日用品＋カレンダー',
-    set: 'timing',
-    smoke: true,
-    interpret: {
-      input: {
-        text: '明日9時に歯医者の予約があります。帰りに卵とパンを買いたいです。',
-        events: [MEETING_EVENT],
-      },
-      expect: {
-        date: 'tomorrow',
-        errands: [{ startTime: '09:00', placeIsSpecific: false, sameAs: null }],
-        stops: { itemsMin: 2 },
-      },
-    },
-    decide: {
-      reference: reference({
-        date: 'tomorrow',
-        errands: [errand('歯医者の予約', { place: '歯医者', startTime: '09:00' })],
-        stops: [stop('supermarket', ['卵', 'パン'], true)],
-      }),
-      events: [MEETING_EVENT],
-      expect: {},
-    },
-  },
-  {
-    id: 'P3',
-    name: '出発直前の申告',
-    set: 'timing',
-    smoke: true,
-    interpret: {
-      input: { text: '12時に打ち合わせがあるけど、まだ準備できていない。', events: [] },
-      expect: {
-        rejected: false,
-        errands: [{ startTime: '12:00', placeIncludes: null }],
-        stops: { count: 0 },
-      },
-    },
-    decide: {
-      reference: reference({ errands: [errand('打ち合わせ', { startTime: '12:00' })] }),
-      expect: {},
-    },
-  },
+/** 日付の指定が無い新規の入力は、今日と読むのが正しい。期待値に日付が無ければ、今日を足す */
+const withToday = (c: Case): Case =>
+  c.interpret && !c.interpret.input.current && c.interpret.expect.date === undefined
+    ? { ...c, interpret: { ...c.interpret, expect: { date: 'today', ...c.interpret.expect } } }
+    : c;
 
-  // ---- 品質（総合試験項目書 ST-124〜ST-145） ----
-  {
-    id: 'ST-124',
-    name: '通院後に薬局',
-    set: 'quality',
-    smoke: true,
-    interpret: {
-      input: { text: '10時に駅前の内科、終わったら薬局で薬を受け取って帰る', events: [] },
-      expect: {
-        errands: [{ startTime: '10:00', placeIsSpecific: false }],
-        stops: { count: 1, categoryAnyOf: ['drugstore'] },
-      },
-    },
-    decide: {
-      reference: reference({
-        errands: [errand('内科', { place: '駅前の内科', startTime: '10:00' })],
-        stops: [stop('drugstore', ['薬'])],
-      }),
-      expect: { when: { s1: 'after' } },
-    },
-  },
-  {
-    id: 'ST-125',
-    name: '子どもの迎え前の買い物',
-    set: 'quality',
-    interpret: {
-      input: { text: '15時に保育園のお迎え。その前に駅前で夕飯の買い物', events: [] },
-      expect: {
-        errands: [{ startTime: '15:00', placeIncludes: ['保育園'], placeIsSpecific: false }],
-        stops: { count: { min: 1 }, categoryAnyOf: ['supermarket'], perishable: true },
-      },
-    },
-    decide: {
-      reference: reference({
-        errands: [errand('保育園のお迎え', { place: '保育園', startTime: '15:00' })],
-        stops: [stop('supermarket', ['夕飯の買い物'], true)],
-      }),
-      expect: { when: { s1: 'before' } },
-      // 判断の入力には「その前に」が入らず、生鮮品は帰宅の近くに回す指示と食い違う
-      provisional: true,
-    },
-  },
-  {
-    id: 'ST-126',
-    name: '複数の待ち合わせ',
-    set: 'quality',
-    interpret: {
-      input: { text: '11時に渋谷で打ち合わせ、14時に新宿で別の打ち合わせ', events: [] },
-      expect: {
-        errands: [
-          { startTime: '11:00', placeIncludes: ['渋谷'] },
-          { startTime: '14:00', placeIncludes: ['新宿'] },
-        ],
-        stops: { count: 0 },
-      },
-    },
-  },
-  {
-    id: 'ST-127',
-    name: '食事を含む予定',
-    set: 'quality',
-    smoke: true,
-    interpret: {
-      input: { text: '12時に池袋で友人とランチ、そのあと本屋に寄る', events: [] },
-      expect: {
-        errands: [{ startTime: '12:00', placeIncludes: ['池袋'], kind: 'meal' }],
-        stops: { count: 1, categoryAnyOf: ['other'] },
-      },
-    },
-    decide: {
-      reference: reference({
-        errands: [
-          errand('友人とランチ', {
-            kind: 'meal',
-            place: '池袋',
-            placeIsSpecific: true,
-            startTime: '12:00',
-          }),
-        ],
-        stops: [stop('other', ['本'])],
-      }),
-      expect: { when: { s1: 'after' } },
-    },
-  },
-  {
-    id: 'ST-128',
-    name: '住所指定の目的地',
-    set: 'quality',
-    interpret: {
-      input: { text: '13時に千代田区丸の内1-9-1に行く', events: [] },
-      expect: {
-        errands: [{ startTime: '13:00', placeIncludes: ['丸の内'], placeIsSpecific: true }],
-      },
-    },
-  },
-  {
-    id: 'ST-129',
-    name: '施設名の目的地',
-    set: 'quality',
-    interpret: {
-      input: { text: '東京ドームで18時からのイベント', events: [] },
-      expect: {
-        errands: [{ startTime: '18:00', placeIncludes: ['東京ドーム'], placeIsSpecific: true }],
-      },
-    },
-  },
-  {
-    id: 'ST-130',
-    name: '同名の地名',
-    set: 'quality',
-    interpret: {
-      input: { text: '府中に10時', events: [] },
-      expect: { errands: [{ startTime: '10:00', placeIncludes: ['府中'] }] },
-      // 確認質問を出すかは Geocoding の候補数（プログラム）で決まる。読み取りだけを見る
-      provisional: true,
-    },
-  },
-  ...(
-    [
-      ['a', '午後1時半に東京駅で待ち合わせ'],
-      ['b', '13時30分に東京駅で待ち合わせ'],
-      ['c', '1時半（昼）に東京駅で待ち合わせ'],
-    ] as const
-  ).map(([suffix, text]): Case => ({
-    id: `ST-131${suffix}`,
-    name: '時刻表現の揺れ',
-    set: 'quality',
-    smoke: suffix === 'a',
-    interpret: {
-      input: { text, events: [] },
-      expect: { errands: [{ startTime: '13:30', placeIncludes: ['東京'] }] },
-    },
-  })),
-  {
-    id: 'ST-132',
-    name: '相対時刻',
-    set: 'quality',
-    smoke: true,
-    interpret: {
-      input: { text: '1時間後に駅で待ち合わせ', events: [] },
-      // 固定の現在（08:00）の1時間後
-      expect: { errands: [{ startTime: '09:00', placeIsSpecific: false }] },
-    },
-  },
-  {
-    id: 'ST-133',
-    name: '到着ではなく出発時刻の指定',
-    set: 'quality',
-    interpret: {
-      input: { text: '9時に家を出て病院に行く', events: [] },
-      // 出発時刻の固定は、読み取りの項目に無い。到着時刻と読み違えないことだけを見る
-      expect: { errands: [{ startTimeNot: '09:00' }] },
-      provisional: true,
-    },
-  },
-  {
-    id: 'ST-134',
-    name: '用事の所要時間指定',
-    set: 'quality',
-    interpret: {
-      input: { text: '美容院（2時間）に11時から', events: [] },
-      expect: { errands: [{ startTime: '11:00', endTime: '13:00' }] },
-      // 指示は「書かれていない時刻は推測しない」。所要時間から終了を計算するかは、決めていない
-      provisional: true,
-    },
-  },
-  {
-    id: 'ST-139',
-    name: 'ポイントプログラム指定',
-    set: 'quality',
-    interpret: {
-      input: { text: 'dポイントが貯まる店で日用品を買いたい', events: [] },
-      expect: {
-        errands: [],
-        stops: { count: 1, categoryAnyOf: ['drugstore', 'home_center', 'supermarket'] },
-      },
-      provisional: true,
-    },
-    decide: { reference: DAILY_GOODS, priority: 'points', expect: { pickHasPoint: true } },
-  },
-  {
-    id: 'ST-140',
-    name: '節約重視',
-    set: 'quality',
-    // 運賃は乗換案内で決まる。判断では「近い店を選ぶ」ことだけを見る
-    decide: {
-      reference: DAILY_GOODS,
-      priority: 'save_money',
-      expect: { pickNearest: true },
-      provisional: true,
-    },
-  },
-  {
-    id: 'ST-141',
-    name: '曖昧な買い物',
-    set: 'quality',
-    interpret: {
-      input: { text: '何か甘いものを買いたい', events: [] },
-      expect: {
-        stops: { count: 1, categoryAnyOf: ['bakery', 'convenience', 'supermarket', 'other'] },
-      },
-    },
-  },
-  {
-    id: 'ST-142',
-    name: '誤字・口語',
-    set: 'quality',
-    interpret: {
-      input: { text: 'とうきょう駅に1じ、カレーのざいりょう', events: [] },
-      expect: {
-        // 「1じ」は昼とも夜中とも読める
-        errands: [{ placeIncludes: ['東京'], startTime: ['13:00', '01:00'] }],
-        stops: { itemsInclude: [['カレー']] },
-      },
-      provisional: true,
-    },
-  },
-  {
-    id: 'ST-143',
-    name: '英字・記号混在',
-    set: 'quality',
-    smoke: true,
-    interpret: {
-      input: { text: 'JR品川駅 13:00 meeting', events: [] },
-      expect: {
-        errands: [{ startTime: '13:00', placeIncludes: ['品川'], placeIsSpecific: true }],
-      },
-    },
-  },
-  {
-    id: 'ST-144',
-    name: 'スコープ外の要求',
-    set: 'quality',
-    interpret: {
-      input: { text: '明後日の旅行プランを作って', events: [] },
-      // 本番では、拒否でも「範囲外の日」でも、計画を作れない旨の応答になる
-      expect: { date: 'other', allowRejected: true },
-    },
-  },
-  {
-    id: 'ST-145',
-    name: '取消の指示',
-    set: 'quality',
-    interpret: {
-      input: {
-        text: '今日の外出は中止',
-        events: [],
-        current: {
+export const CASES: Case[] = (
+  [
+    // ---- 想定入力3種（応答時間を計る） ----
+    {
+      id: 'P1',
+      name: '待ち合わせ＋買い物',
+      set: 'timing',
+      smoke: true,
+      interpret: {
+        input: {
+          text: '東京駅に13時に待ち合わせがあります。カレーの食材と排水口のネットを買いたいです。',
+          events: [],
+        },
+        expect: {
           date: 'today',
-          mode: 'train',
-          errands: [
-            {
-              id: 'e1',
-              title: '待ち合わせ',
-              kind: 'other',
-              place: '東京駅',
-              placeIsSpecific: true,
-              startTime: '13:00',
-              endTime: null,
-            },
-          ],
-          stops: [{ id: 's1', category: 'supermarket', chain: null, perishable: true }],
-          purchaseItems: { s1: ['牛乳'] },
+          errands: [{ placeIncludes: ['東京'], startTime: '13:00', placeIsSpecific: true }],
+          stops: { count: { min: 1 }, perishable: true, itemsMin: 2 },
         },
       },
-      expect: { removedIds: ['e1', 's1'] },
+      decide: {
+        reference: reference({
+          errands: [
+            errand('待ち合わせ', { place: '東京駅', placeIsSpecific: true, startTime: '13:00' }),
+          ],
+          stops: [
+            stop('supermarket', ['カレーの食材'], true),
+            stop('home_center', ['排水口のネット']),
+          ],
+        }),
+        expect: {},
+      },
     },
-  },
+    {
+      id: 'P2',
+      name: '通院＋日用品＋カレンダー',
+      set: 'timing',
+      smoke: true,
+      interpret: {
+        input: {
+          text: '明日9時に歯医者の予約があります。帰りに卵とパンを買いたいです。',
+          events: [MEETING_EVENT],
+        },
+        expect: {
+          date: 'tomorrow',
+          errands: [{ startTime: '09:00', placeIsSpecific: false, sameAs: null }],
+          stops: { itemsMin: 2 },
+        },
+      },
+      decide: {
+        reference: reference({
+          date: 'tomorrow',
+          errands: [errand('歯医者の予約', { place: '歯医者', startTime: '09:00' })],
+          stops: [stop('supermarket', ['卵', 'パン'], true)],
+        }),
+        events: [MEETING_EVENT],
+        expect: {},
+      },
+    },
+    {
+      id: 'P3',
+      name: '出発直前の申告',
+      set: 'timing',
+      smoke: true,
+      interpret: {
+        input: { text: '12時に打ち合わせがあるけど、まだ準備できていない。', events: [] },
+        expect: {
+          rejected: false,
+          errands: [{ startTime: '12:00', placeIncludes: null }],
+          stops: { count: 0 },
+        },
+      },
+      decide: {
+        reference: reference({ errands: [errand('打ち合わせ', { startTime: '12:00' })] }),
+        expect: {},
+      },
+    },
 
-  // ---- 差分の読み取り（確認質問への自由入力の回答） ----
-  {
-    id: 'PT-1',
-    name: '差分：時刻だけ',
-    set: 'patch',
-    smoke: true,
-    patch: {
-      input: {
-        errand: { title: '打ち合わせ', place: '新宿駅', startTime: null, endTime: null },
-        question: '打ち合わせは何時からですか？',
-        answer: '15時からです',
+    // ---- 品質（総合試験項目書 ST-124〜ST-145） ----
+    {
+      id: 'ST-124',
+      name: '通院後に薬局',
+      set: 'quality',
+      smoke: true,
+      interpret: {
+        input: { text: '10時に駅前の内科、終わったら薬局で薬を受け取って帰る', events: [] },
+        expect: {
+          errands: [{ startTime: '10:00', placeIsSpecific: false }],
+          stops: { count: 1, categoryAnyOf: ['drugstore'] },
+        },
       },
-      expect: { startTime: '15:00', placeIncludes: null },
-    },
-  },
-  {
-    id: 'PT-2',
-    name: '差分：場所だけ',
-    set: 'patch',
-    patch: {
-      input: {
-        errand: { title: '歯医者の予約', place: '歯医者', startTime: '09:00', endTime: null },
-        question: 'どちらの歯医者ですか？',
-        answer: '渋谷駅前のさくら歯科です',
+      decide: {
+        reference: reference({
+          errands: [errand('内科', { place: '駅前の内科', startTime: '10:00' })],
+          stops: [stop('drugstore', ['薬'])],
+        }),
+        expect: { when: { s1: 'after' } },
       },
-      expect: { placeIncludes: ['さくら歯科'], placeIsSpecific: true, startTime: null },
     },
-  },
-  {
-    id: 'PT-3',
-    name: '差分：場所と時刻',
-    set: 'patch',
-    patch: {
-      input: {
-        errand: { title: '待ち合わせ', place: null, startTime: null, endTime: null },
-        question: '待ち合わせの場所と時刻を教えてください。',
-        answer: '新宿駅に14時半です',
+    {
+      id: 'ST-125',
+      name: '子どもの迎え前の買い物',
+      set: 'quality',
+      interpret: {
+        input: { text: '15時に保育園のお迎え。その前に駅前で夕飯の買い物', events: [] },
+        expect: {
+          errands: [{ startTime: '15:00', placeIncludes: ['保育園'], placeIsSpecific: false }],
+          stops: { count: { min: 1 }, categoryAnyOf: ['supermarket'], perishable: true },
+        },
       },
-      expect: { placeIncludes: ['新宿'], placeIsSpecific: true, startTime: '14:30' },
+      decide: {
+        reference: reference({
+          errands: [errand('保育園のお迎え', { place: '保育園', startTime: '15:00' })],
+          stops: [stop('supermarket', ['夕飯の買い物'], true)],
+        }),
+        expect: { when: { s1: 'before' } },
+        // 判断の入力には「その前に」が入らず、生鮮品は帰宅の近くに回す指示と食い違う
+        provisional: true,
+      },
     },
-  },
-];
+    {
+      id: 'ST-126',
+      name: '複数の待ち合わせ',
+      set: 'quality',
+      interpret: {
+        input: { text: '11時に渋谷で打ち合わせ、14時に新宿で別の打ち合わせ', events: [] },
+        expect: {
+          errands: [
+            { startTime: '11:00', placeIncludes: ['渋谷'] },
+            { startTime: '14:00', placeIncludes: ['新宿'] },
+          ],
+          stops: { count: 0 },
+        },
+      },
+    },
+    {
+      id: 'ST-127',
+      name: '食事を含む予定',
+      set: 'quality',
+      smoke: true,
+      interpret: {
+        input: { text: '12時に池袋で友人とランチ、そのあと本屋に寄る', events: [] },
+        expect: {
+          errands: [{ startTime: '12:00', placeIncludes: ['池袋'], kind: 'meal' }],
+          stops: { count: 1, categoryAnyOf: ['other'] },
+        },
+      },
+      decide: {
+        reference: reference({
+          errands: [
+            errand('友人とランチ', {
+              kind: 'meal',
+              place: '池袋',
+              placeIsSpecific: true,
+              startTime: '12:00',
+            }),
+          ],
+          stops: [stop('other', ['本'])],
+        }),
+        expect: { when: { s1: 'after' } },
+      },
+    },
+    {
+      id: 'ST-128',
+      name: '住所指定の目的地',
+      set: 'quality',
+      interpret: {
+        input: { text: '13時に千代田区丸の内1-9-1に行く', events: [] },
+        expect: {
+          errands: [{ startTime: '13:00', placeIncludes: ['丸の内'], placeIsSpecific: true }],
+        },
+      },
+    },
+    {
+      id: 'ST-129',
+      name: '施設名の目的地',
+      set: 'quality',
+      interpret: {
+        input: { text: '東京ドームで18時からのイベント', events: [] },
+        expect: {
+          errands: [{ startTime: '18:00', placeIncludes: ['東京ドーム'], placeIsSpecific: true }],
+        },
+      },
+    },
+    {
+      id: 'ST-130',
+      name: '同名の地名',
+      set: 'quality',
+      interpret: {
+        input: { text: '府中に10時', events: [] },
+        expect: { errands: [{ startTime: '10:00', placeIncludes: ['府中'] }] },
+        // 確認質問を出すかは Geocoding の候補数（プログラム）で決まる。読み取りだけを見る
+        provisional: true,
+      },
+    },
+    ...(
+      [
+        ['a', '午後1時半に東京駅で待ち合わせ'],
+        ['b', '13時30分に東京駅で待ち合わせ'],
+        ['c', '1時半（昼）に東京駅で待ち合わせ'],
+      ] as const
+    ).map(([suffix, text]): Case => ({
+      id: `ST-131${suffix}`,
+      name: '時刻表現の揺れ',
+      set: 'quality',
+      smoke: suffix === 'a',
+      interpret: {
+        input: { text, events: [] },
+        expect: { errands: [{ startTime: '13:30', placeIncludes: ['東京'] }] },
+      },
+    })),
+    {
+      id: 'ST-132',
+      name: '相対時刻',
+      set: 'quality',
+      smoke: true,
+      interpret: {
+        input: { text: '1時間後に駅で待ち合わせ', events: [] },
+        // 固定の現在（08:00）の1時間後
+        expect: { errands: [{ startTime: '09:00', placeIsSpecific: false }] },
+      },
+    },
+    {
+      id: 'ST-133',
+      name: '到着ではなく出発時刻の指定',
+      set: 'quality',
+      interpret: {
+        input: { text: '9時に家を出て病院に行く', events: [] },
+        // 出発時刻の固定は、読み取りの項目に無い。到着時刻と読み違えないことだけを見る
+        expect: { errands: [{ startTimeNot: '09:00' }] },
+        provisional: true,
+      },
+    },
+    {
+      id: 'ST-134',
+      name: '用事の所要時間指定',
+      set: 'quality',
+      interpret: {
+        input: { text: '美容院（2時間）に11時から', events: [] },
+        expect: { errands: [{ startTime: '11:00', endTime: '13:00' }] },
+        // 指示は「書かれていない時刻は推測しない」。所要時間から終了を計算するかは、決めていない
+        provisional: true,
+      },
+    },
+    {
+      id: 'ST-139',
+      name: 'ポイントプログラム指定',
+      set: 'quality',
+      interpret: {
+        input: { text: 'dポイントが貯まる店で日用品を買いたい', events: [] },
+        expect: {
+          errands: [],
+          stops: { count: 1, categoryAnyOf: ['drugstore', 'home_center', 'supermarket'] },
+        },
+        provisional: true,
+      },
+      decide: { reference: DAILY_GOODS, priority: 'points', expect: { pickHasPoint: true } },
+    },
+    {
+      id: 'ST-140',
+      name: '節約重視',
+      set: 'quality',
+      // 運賃は乗換案内で決まる。判断では「近い店を選ぶ」ことだけを見る
+      decide: {
+        reference: DAILY_GOODS,
+        priority: 'save_money',
+        expect: { pickNearest: true },
+        provisional: true,
+      },
+    },
+    {
+      id: 'ST-141',
+      name: '曖昧な買い物',
+      set: 'quality',
+      interpret: {
+        input: { text: '何か甘いものを買いたい', events: [] },
+        expect: {
+          stops: { count: 1, categoryAnyOf: ['bakery', 'convenience', 'supermarket', 'other'] },
+        },
+      },
+    },
+    {
+      id: 'ST-142',
+      name: '誤字・口語',
+      set: 'quality',
+      interpret: {
+        input: { text: 'とうきょう駅に1じ、カレーのざいりょう', events: [] },
+        expect: {
+          // 「1じ」は昼とも夜中とも読める
+          errands: [{ placeIncludes: ['東京'], startTime: ['13:00', '01:00'] }],
+          stops: { itemsInclude: [['カレー']] },
+        },
+        provisional: true,
+      },
+    },
+    {
+      id: 'ST-143',
+      name: '英字・記号混在',
+      set: 'quality',
+      smoke: true,
+      interpret: {
+        input: { text: 'JR品川駅 13:00 meeting', events: [] },
+        expect: {
+          errands: [{ startTime: '13:00', placeIncludes: ['品川'], placeIsSpecific: true }],
+        },
+      },
+    },
+    {
+      id: 'ST-144',
+      name: 'スコープ外の要求',
+      set: 'quality',
+      interpret: {
+        input: { text: '明後日の旅行プランを作って', events: [] },
+        // 本番では、拒否でも「範囲外の日」でも、計画を作れない旨の応答になる
+        expect: { date: 'other', allowRejected: true },
+      },
+    },
+    {
+      id: 'ST-145',
+      name: '取消の指示',
+      set: 'quality',
+      interpret: {
+        input: {
+          text: '今日の外出は中止',
+          events: [],
+          current: {
+            date: 'today',
+            mode: 'train',
+            errands: [
+              {
+                id: 'e1',
+                title: '待ち合わせ',
+                kind: 'other',
+                place: '東京駅',
+                placeIsSpecific: true,
+                startTime: '13:00',
+                endTime: null,
+              },
+            ],
+            stops: [{ id: 's1', category: 'supermarket', chain: null, perishable: true }],
+            purchaseItems: { s1: ['牛乳'] },
+          },
+        },
+        expect: { removedIds: ['e1', 's1'] },
+      },
+    },
+
+    // ---- 差分の読み取り（確認質問への自由入力の回答） ----
+    {
+      id: 'PT-1',
+      name: '差分：時刻だけ',
+      set: 'patch',
+      smoke: true,
+      patch: {
+        input: {
+          errand: { title: '打ち合わせ', place: '新宿駅', startTime: null, endTime: null },
+          question: '打ち合わせは何時からですか？',
+          answer: '15時からです',
+        },
+        expect: { startTime: '15:00', placeIncludes: null },
+      },
+    },
+    {
+      id: 'PT-2',
+      name: '差分：場所だけ',
+      set: 'patch',
+      patch: {
+        input: {
+          errand: { title: '歯医者の予約', place: '歯医者', startTime: '09:00', endTime: null },
+          question: 'どちらの歯医者ですか？',
+          answer: '渋谷駅前のさくら歯科です',
+        },
+        expect: { placeIncludes: ['さくら歯科'], placeIsSpecific: true, startTime: null },
+      },
+    },
+    {
+      id: 'PT-3',
+      name: '差分：場所と時刻',
+      set: 'patch',
+      patch: {
+        input: {
+          errand: { title: '待ち合わせ', place: null, startTime: null, endTime: null },
+          question: '待ち合わせの場所と時刻を教えてください。',
+          answer: '新宿駅に14時半です',
+        },
+        expect: { placeIncludes: ['新宿'], placeIsSpecific: true, startTime: '14:30' },
+      },
+    },
+  ] satisfies Case[]
+).map(withToday);
 
 /** AI の出力だけでは採点できない試験項目と、その理由 */
 export const EXCLUDED: { id: string; name: string; reason: string }[] = [

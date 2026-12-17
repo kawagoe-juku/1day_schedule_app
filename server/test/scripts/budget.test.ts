@@ -85,6 +85,13 @@ describe('モデルの一覧', () => {
     expect(() => selectModels({ VERIFY_MODELS: 'unknown-model' })).toThrow('unknown-model');
   });
 
+  it('VERIFY_EXTRA_MODELS の中で同じ ID が重なっていたらエラーにする', () => {
+    const spec = 'amazon.nova-micro-v1:0@0.042@0.168';
+    expect(() => selectModels({ VERIFY_EXTRA_MODELS: `${spec},${spec}` })).toThrow(
+      'すでに一覧にあります',
+    );
+  });
+
   it('VERIFY_EXTRA_MODELS で候補を足せる。単価が無い・数字でないものはエラーにする', () => {
     const models = selectModels({ VERIFY_EXTRA_MODELS: 'amazon.nova-micro-v1:0@0.042@0.168' });
     expect(models.at(-1)).toEqual({

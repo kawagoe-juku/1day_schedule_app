@@ -1,7 +1,9 @@
 /**
  * 比較するモデルの一覧。単価は USD／100万トークン（東京リージョン。キャッシュ・バッチの割引は考えない）。
  * 単価の出どころ：AWS Price List（東京、2026-12-16 発行の版で確認）。費用の見積もりと上限は、この表で計算する。
- * 単価が変わったら、この表を直してから流すこと。
+ * 単価が変わったら、この表を直してから流すこと。単価が東京のものなので、実行先も東京（REGION）に固定する。
+ * 開発端末の利用者（infra/iam/schedule-app-cli-policy.json）が呼べるのは、Anthropic のモデルと、
+ * 東京の amazon.nova-lite-v1:0 だけ。ほかのモデルを足すときは、ポリシーの変更（管理者の作業）が要る。
  * モデルごとの設定の差（ツールの強制・temperature など）は、本番と同じ表（src/agent/model-profiles.ts）から引く。
  */
 export interface ModelEntry {
@@ -12,6 +14,9 @@ export interface ModelEntry {
   /** baseline＝基準（いまの本番）、candidate＝候補、reference＝参考 */
   role: 'baseline' | 'candidate' | 'reference';
 }
+
+/** 実行先のリージョン（単価表と合わせる。国内で処理する） */
+export const REGION = 'ap-northeast-1';
 
 export const MODELS: ModelEntry[] = [
   {
@@ -56,6 +61,8 @@ export function selectModels(env: {
   VERIFY_MODELS?: string;
   VERIFY_EXTRA_MODELS?: string;
 }): ModelEntry[] {
+  // 既定の一覧と、追加分どうしの重複を弾く
+  const seen = new Set(MODELS.map((model) => model.id));
   const extra = list(env.VERIFY_EXTRA_MODELS).map((spec): ModelEntry => {
     const [id, input, output, ...rest] = spec.split('@');
     const price = { input: Number(input), output: Number(output) };
@@ -66,9 +73,10 @@ export function selectModels(env: {
         `VERIFY_EXTRA_MODELS は <id>@<入力単価>@<出力単価> の形で指定してください：${spec}`,
       );
     }
-    if (MODELS.some((model) => model.id === id)) {
+    if (seen.has(id)) {
       throw new Error(`VERIFY_EXTRA_MODELS の ${id} は、すでに一覧にあります`);
     }
+    seen.add(id);
     return { id, label: id, price, role: 'candidate' };
   });
   const all = [...MODELS, ...extra];

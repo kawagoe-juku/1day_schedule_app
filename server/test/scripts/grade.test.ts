@@ -254,6 +254,19 @@ describe('gradeDecide', () => {
     expect(messages(gradeDecide(twice, data, {}))).toEqual([missing]);
   });
 
+  it('形：その候補で寄れない前後（when）を選んだら問題にする', () => {
+    // 本番と同じく、候補ごとに寄れる前後を渡している
+    expect(data.candidates.every((c) => c.when.join() === 'before,after')).toBe(true);
+    const afterOnly = {
+      ...data,
+      candidates: data.candidates.map((c) => ({ ...c, when: ['after' as const] })),
+    };
+    expect(gradeDecide(pick('c1', 'after'), afterOnly, {})).toEqual([]);
+    expect(messages(gradeDecide(pick('c1', 'before'), afterOnly, {}))).toEqual([
+      'その候補では寄れない前後（when）を選んでいる',
+    ]);
+  });
+
   it('when・ポイントの対象・最も近い候補', () => {
     expect(gradeDecide(pick('c5', 'after'), data, { when: { s1: 'after' } })).toEqual([]);
     expect(messages(gradeDecide(pick('c5', 'before'), data, { when: { s1: 'after' } }))).toEqual([
@@ -396,6 +409,28 @@ describe('評価データ（cases.ts）', () => {
       { startTime: '09:00', placeIsSpecific: false },
     ]);
     expect(CASES.find((c) => c.id === 'ST-134')!.interpret!.provisional).toBe(true);
+  });
+
+  it('日付の指定が無い新規の入力は、今日を期待する（明日と読んだら読み違いに数える）', () => {
+    const expectOf = (id: string) => CASES.find((c) => c.id === id)!.interpret!.expect;
+    expect(expectOf('P3').date).toBe('today');
+    expect(expectOf('ST-126').date).toBe('today');
+    expect(expectOf('P2').date).toBe('tomorrow');
+    expect(expectOf('ST-144').date).toBe('other');
+    for (const c of CASES) {
+      if (c.interpret && !c.interpret.input.current) expect(c.interpret.expect.date).toBeDefined();
+    }
+  });
+
+  it('判断で期待する前後（when）は、その立寄りの候補で寄れる', () => {
+    for (const c of CASES) {
+      if (!c.decide?.expect.when) continue;
+      const data = decideData(c.decide.reference, { now: FIXED_NOW, events: c.decide.events });
+      for (const [stopId, when] of Object.entries(c.decide.expect.when)) {
+        const mine = data.candidates.filter((x) => x.stopId === stopId);
+        expect(mine.some((x) => x.when.includes(when))).toBe(true);
+      }
+    }
   });
 
   it('判断の期待値が指す立寄りは、reference から作ったデータにある', () => {

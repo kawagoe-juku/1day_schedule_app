@@ -135,7 +135,7 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
   return problems;
 }
 
-/** 判断（AI②）の採点。形（テンプレート・候補の番号・1立寄り1件）は常に確かめる */
+/** 判断（AI②）の採点。形（テンプレート・候補の番号・1立寄り1件・その候補で寄れる前後）は常に確かめる */
 export function gradeDecide(actual: Decisions, data: DecideData, expect: DecideExpect): Problem[] {
   const problems: Problem[] = [];
   const add = (message: string) => problems.push({ field: 'other', message });
@@ -151,6 +151,14 @@ export function gradeDecide(actual: Decisions, data: DecideData, expect: DecideE
     !data.stops.every((s) => picked(s.id).length === 1)
   ) {
     add('店を選んでいない（または重ねて選んだ）立寄りがある');
+  }
+  if (
+    actual.stopovers.some((s) => {
+      const candidate = candidates.get(`${s.stopId}/${s.candidate}`);
+      return candidate !== undefined && !candidate.when.includes(s.when);
+    })
+  ) {
+    add('その候補では寄れない前後（when）を選んでいる');
   }
 
   for (const [stopId, when] of Object.entries(expect.when ?? {})) {

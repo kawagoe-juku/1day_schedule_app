@@ -38,6 +38,7 @@ done
 
 1. アカウントIDを埋めたポリシーをクリップボードにコピーする（Mac）：`sed 's/<ACCOUNT_ID>/<12桁のID>/g' infra/iam/schedule-app-cli-policy.json | pbcopy`
 2. IAM →「ポリシー」→「ポリシーの作成」→「JSON」に貼り付け、名前を `schedule-app-cli` にして作成。
+   - あとで `infra/iam/schedule-app-cli-policy.json` を変えたとき（例：モデルの比較用に足した、東京の `amazon.nova-lite-v1:0` の `InvokeModel`）は、管理者が、1 でコピーした JSON をポリシー `schedule-app-cli` の「編集」で貼り直す。ファイルを変えただけでは、AWS 上の権限は変わらない。
 3. IAM →「ユーザー」→「ユーザーの作成」：名前 `schedule-app-cli`、**コンソールアクセスはなし**、「ポリシーを直接アタッチ」で `schedule-app-cli` を選んで作成。
 4. 作ったユーザー →「セキュリティ認証情報」→「アクセスキーを作成」→ 用途「CLI」。
 

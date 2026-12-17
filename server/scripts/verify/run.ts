@@ -2,13 +2,14 @@
  * モデル比較の実行の本体。Bedrock への送信（send）は引数で受け取る（テストでは偽物を渡す）。
  *
  * - モデルどうしは直列、同じモデルの中は同時に concurrency 件
- * - 呼び出しの前に費用を確保し、上限を超えるなら新しい呼び出しを始めずに中断する
+ * - 呼び出しの前に費用（入力の安全側の上界＋出力の上限）を確保し、上限を超えるなら新しい呼び出しを始めずに中断する
  * - 見積もりが上限を超えていたら、1回も呼ばない
  * - 最初の呼び出しが「使えない」種類の失敗（HTTP 4xx）だったモデルと、失敗が続いたモデルは、そのモデルだけ打ち切る
  * - 最初の呼び出しが通信の失敗（認証切れなど）なら全体を止める。想定外の例外・中断の合図でも、
  *   新しい呼び出しを止めて、途中までの結果を返す
  */
 import type { ConverseCommandInput, ConverseCommandOutput } from '@aws-sdk/client-bedrock-runtime';
+import { z } from 'zod';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { createAi, type AiCall } from '../../src/agent/ai.js';
 import {
@@ -19,14 +20,7 @@ import {
   type ErrandPatch,
   type Interpretation,
 } from '../../src/agent/prompts.js';
-import {
-  costUsd,
-  createBudget,
-  estimate,
-  TOKEN_ESTIMATE,
-  type CallCounts,
-  type CallKind,
-} from './budget.js';
+import { costUsd, createBudget, estimate, type CallCounts, type CallKind } from './budget.js';
 import { CASES, decideData, FIXED_NOW, INJECTIONS, INJECTION_REFERENCE } from './cases.js';
 import {
   fingerprint,
@@ -36,7 +30,7 @@ import {
   gradePatch,
   type Problem,
 } from './grade.js';
-import type { ModelEntry } from './models.js';
+import { REGION, type ModelEntry } from './models.js';
 import type { CallRecord, Mode, Outcome, RunResult } from './report.js';
 
 export type Send = (
@@ -215,6 +209,26 @@ export interface RunOptions extends Settings {
   signal?: AbortSignal;
 }
 
+/** 確保に使う入力トークンの上界に足す余裕（守りの文・ツール呼び出しのための、こちらから見えない指示の分） */
+const INPUT_MARGIN_TOKENS = 2000;
+
+/**
+ * 入力トークンの、安全側の上界：送る文字列（指示・データ・ツールの定義）の UTF-8 のバイト数＋余裕。
+ * 1 トークンは 1 バイト以上なので、まず超えない。ただし保証ではない（上限は「止める目安」。
+ * 実際が確保を上回った回数は、レポートに出す）
+ */
+export function inputTokenBound(call: AiCall<unknown>): number {
+  const schema = JSON.stringify(z.toJSONSchema(call.schema, { io: 'input' }));
+  const text = [
+    call.system,
+    JSON.stringify(call.data),
+    schema,
+    call.tool.name,
+    call.tool.description,
+  ];
+  return text.reduce((sum, part) => sum + Buffer.byteLength(part, 'utf8'), INPUT_MARGIN_TOKENS);
+}
+
 /** スロットリング（429）のときに、やり直す回数 */
 const MAX_RETRIES = 2;
 /** 同じ種類の呼び出しで、失敗（HTTP の 429 以外・通信の失敗）がこの回数続いたら、そのモデルを打ち切る */
@@ -230,13 +244,20 @@ export async function run(options: RunOptions) {
   const wait = options.wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const log = options.log ?? (() => undefined);
   const estimated = estimate(models, countCalls(options));
+  const planned = planTasks(options);
   const result: RunResult = {
     mode,
     at: options.at,
     runs: options.runs,
     concurrency: options.concurrency,
     models,
-    plannedPerModel: planTasks(options).length,
+    region: REGION,
+    plannedPerModel: planned.length,
+    // 仮の期待値の文例は判定に使わないので、成功を求めない
+    required: [
+      ...new Set(planned.filter((t) => !t.provisional).map((t) => `${t.caseId}/${t.kind}`)),
+    ],
+    reserveOverruns: 0,
     records: [],
     unavailable: [],
     aborted: false,
@@ -251,15 +272,12 @@ export async function run(options: RunOptions) {
 
   const budget = createBudget(options.capUsd);
 
-  /** 1回呼ぶ。費用を確保できなければ null（呼ばない） */
-  const execute = async (model: ModelEntry, task: Task): Promise<CallRecord | null> => {
-    const reserved = budget.reserve(
-      model.price,
-      TOKEN_ESTIMATE[task.kind].inputTokens,
-      task.call.maxTokens,
-    );
-    if (reserved === null) return null;
+  /** 止まった（費用の上限・例外・中断の合図）あとは、新しい送信をしない */
+  const stopping = () => result.aborted || (options.signal?.aborted ?? false);
 
+  /** 1回呼ぶ（費用 reserved を確保済み）。スロットリングは待ってやり直す */
+  const execute = async (model: ModelEntry, task: Task, reserved: number): Promise<CallRecord> => {
+    const firstStartedAt = performance.now();
     for (let retries = 0; ; retries += 1) {
       // 呼び出しごとに send を包み、その呼び出しの応答（usage・生のツール入力）を控える
       let response: ConverseCommandOutput | undefined;
@@ -281,24 +299,29 @@ export async function run(options: RunOptions) {
         detail = error.message;
         status = error.status;
       }
-      const ms = Math.round(performance.now() - startedAt);
-      if (outcome === 'http' && status === 429 && retries < MAX_RETRIES) {
+      const attemptMs = Math.round(performance.now() - startedAt);
+      if (outcome === 'http' && status === 429 && retries < MAX_RETRIES && !stopping()) {
         await wait(1000 * 2 ** retries);
-        continue;
+        // 待っている間に止まっていたら、送り直さない（この失敗をそのまま記録する）
+        if (!stopping()) continue;
       }
 
       const usage = response?.usage;
       const inputTokens = usage?.inputTokens;
       const outputTokens = usage?.outputTokens;
-      // usage が返らなかった呼び出し：HTTP・通信の失敗は課金されないので 0。
-      // 時間切れなどは、確保した額をそのまま使ったものとして数える（少なく見積もらない）
+      // usage が返らなかった呼び出し：断られたと分かる失敗（HTTP 4xx）だけ 0。
+      // 時間切れ・通信の失敗・5xx は、処理されて課金されているかもしれないので、
+      // 確保した額をそのまま使ったものとして数える（少なく見積もらない）
+      const refused = outcome === 'http' && status !== undefined && status >= 400 && status < 500;
       const usd =
         inputTokens !== undefined && outputTokens !== undefined
           ? costUsd(model.price, { inputTokens, outputTokens })
-          : outcome === 'http' || outcome === 'network'
+          : refused
             ? 0
             : reserved;
       budget.settle(reserved, usd);
+      // 確保は安全側の見積もりで、保証ではない。実際が上回った回数を残す
+      if (usd > reserved + 1e-12) result.reserveOverruns += 1;
 
       const success = outcome === 'success';
       const raw = response?.output?.message?.content?.find((block) => block.toolUse)?.toolUse
@@ -311,7 +334,9 @@ export async function run(options: RunOptions) {
         outcome,
         detail,
         status,
-        ms,
+        // 応答時間の判定には、最初の試行からの全体（やり直しと待ちを含む）を使う
+        ms: Math.round(performance.now() - firstStartedAt),
+        attemptMs,
         latencyMs: response?.metrics?.latencyMs,
         inputTokens,
         outputTokens,
@@ -339,6 +364,9 @@ export async function run(options: RunOptions) {
   };
   /** 想定外の例外（文は、出力の文字列を含み得るのでレポートに入れず、呼び出し元へ返す） */
   let failure: unknown;
+  /** 実行中の呼び出しの数と、その精算を待っているもの */
+  let inFlight = 0;
+  const settled: (() => void)[] = [];
 
   for (const model of models) {
     if (result.aborted) break;
@@ -354,17 +382,31 @@ export async function run(options: RunOptions) {
         return null;
       }
       const task = tasks[next++]!;
-      let record: CallRecord | null;
+      // 費用を確保する。確保できないのは、実行中の呼び出しの確保分のせいかもしれないので、
+      // 実行中のものがあれば精算を待って、同じ呼び出しでやり直す
+      let reserved: number | null;
+      for (;;) {
+        reserved = budget.reserve(model.price, inputTokenBound(task.call), task.call.maxTokens);
+        if (reserved !== null) break;
+        if (inFlight === 0) {
+          stop('budget');
+          return null;
+        }
+        await new Promise<void>((resolve) => settled.push(resolve));
+        // 待っている間に止まった・打ち切られたなら、送らない
+        if (stopping() || dropped) return null;
+      }
+      let record: CallRecord;
+      inFlight += 1;
       try {
-        record = await execute(model, task);
+        record = await execute(model, task, reserved);
       } catch (error) {
         failure ??= error;
         stop(`error: ${error instanceof Error ? error.name : 'unknown'}`);
         return null;
-      }
-      if (record === null) {
-        stop('budget');
-        return null;
+      } finally {
+        inFlight -= 1;
+        for (const resume of settled.splice(0)) resume();
       }
       result.records.push(record);
       const failed =

@@ -21,8 +21,10 @@ export interface CallRecord {
   detail?: string;
   /** HTTP の失敗のときのステータス */
   status?: number;
-  /** 手元で計った全体の時間（スロットリングでやり直した回は含めない） */
+  /** 手元で計った、最初の試行からの全体の時間（スロットリングのやり直しと待ちを含む。応答時間の判定に使う） */
   ms: number;
+  /** 最後の1回だけの時間（やり直しが無ければ ms と同じ） */
+  attemptMs?: number;
   /** Bedrock が返した処理時間（参考） */
   latencyMs?: number;
   inputTokens?: number;
@@ -52,8 +54,14 @@ export interface RunResult {
   runs: { timing: number; quality: number; injection: number };
   concurrency: number;
   models: ModelEntry[];
+  /** 実行先のリージョン */
+  region: string;
   /** 1モデルあたりの、予定の呼び出し数 */
   plannedPerModel: number;
+  /** 成功した呼び出しが1回は要る文例（「文例の ID/呼び出しの種類」。仮の期待値の文例は除く） */
+  required: string[];
+  /** 実際の費用が、呼び出し前に確保した額を上回った回数 */
+  reserveOverruns: number;
   records: CallRecord[];
   /** 最初の呼び出しで「使えない」と分かり、打ち切ったモデル */
   unavailable: { model: string; detail: string }[];
@@ -126,10 +134,13 @@ export interface Criterion {
 const percent = (rate: number | null) => (rate === null ? '－' : `${(rate * 100).toFixed(1)}%`);
 const usd = (value: number) => `$${value.toFixed(value < 0.1 ? 4 : 2)}`;
 
-/** 内容の合格率（問題なしの回数 ÷ 採点した回数）。AI①＝読み取り・差分、AI②＝判断 */
+/**
+ * 内容の合格率（問題なしの回数 ÷ 採点した回数）。AI①＝読み取り・差分、AI②＝判断。
+ * 期待値が仮の文例は数えない（期待値のほうが違っているかもしれないので、合否に使わない）
+ */
 export function contentRates(records: CallRecord[]) {
   const rate = (kinds: CallKind[]) => {
-    const graded = records.filter((r) => r.graded && kinds.includes(r.kind));
+    const graded = records.filter((r) => r.graded && !r.provisional && kinds.includes(r.kind));
     return graded.length === 0
       ? null
       : graded.filter((r) => r.problems.length === 0).length / graded.length;
@@ -148,11 +159,16 @@ export function costPerPlan(records: CallRecord[]): number {
   return of('interpret') + of('decide');
 }
 
-/** 1モデルの判定。baseline は基準のモデルの内容の合格率（無ければ「判定なし」） */
+/**
+ * 1モデルの判定。baseline は基準のモデルの内容の合格率（無ければ「判定なし」）、
+ * required は成功した呼び出しが1回は要る文例。
+ * 判定できない基準が1つでもあれば、総合は合格にしない（none＝未検証）
+ */
 export function judge(
   records: CallRecord[],
   mode: Mode,
   baseline: ReturnType<typeof contentRates> | null,
+  required: string[] = [],
 ): { criteria: Criterion[]; overall: Status } {
   // 動作確認は回数が少ないので、合否にしない
   const decided = (ok: boolean): Status => (mode === 'full' ? (ok ? 'pass' : 'fail') : 'reference');
@@ -233,15 +249,31 @@ export function judge(
     value: `${percent(failureRate)}（基準 ${percent(CRITERIA.failureRate)} 以下）`,
   });
 
-  // 総合：不合格が1つでもあれば不合格。参考（回数不足）があれば参考。判定なしは数えない
+  // 1回も成功していない文例は、確かめられていない（失敗の割合が基準内でも、合格にしない）
+  const succeeded = new Set(
+    records.filter((r) => r.outcome === 'success').map((r) => `${r.caseId}/${r.kind}`),
+  );
+  const uncovered = required.filter((key) => !succeeded.has(key));
+  criteria.push({
+    name: '網羅（成功した文例）',
+    status: decided(uncovered.length === 0),
+    value: `未検証 ${uncovered.length} 件（基準 0 件）${
+      uncovered.length > 0
+        ? `：${uncovered.slice(0, 5).join('、')}${uncovered.length > 5 ? ' ほか' : ''}`
+        : ''
+    }`,
+  });
+
+  // 総合：不合格が1つでもあれば不合格。参考（回数不足）があれば参考。
+  // 判定できない基準（基準のモデルと比べられない、など）があれば未検証。全部合格のときだけ合格
   const statuses = criteria.map((c) => c.status);
   const overall: Status = statuses.includes('fail')
     ? 'fail'
     : statuses.includes('reference')
       ? 'reference'
-      : statuses.includes('pass')
-        ? 'pass'
-        : 'none';
+      : statuses.includes('none')
+        ? 'none'
+        : 'pass';
   return { criteria, overall };
 }
 
@@ -251,6 +283,8 @@ const STATUS_LABEL: Record<Status, string> = {
   reference: '参考（回数不足）',
   none: '判定なし',
 };
+/** 総合の「判定できない基準がある」 */
+const UNVERIFIED = '未検証（判定できない基準がある）';
 const KIND_LABEL: Record<CallKind, string> = {
   interpret: '読み取り（AI①）',
   decide: '判断（AI②）',
@@ -280,7 +314,7 @@ export function buildReport(result: RunResult) {
     .filter((m) => !unavailable.has(m.id))
     .map((entry) => {
       const mine = of(entry.id);
-      const judged = judge(mine, mode, baseline);
+      const judged = judge(mine, mode, baseline, result.required);
       // 予定の回数を流し終えていないモデルは、合格にしない
       const incomplete = mine.length < result.plannedPerModel;
       return {
@@ -288,7 +322,7 @@ export function buildReport(result: RunResult) {
         label: entry.label,
         role: entry.role,
         criteria: judged.criteria,
-        overall: incomplete && judged.overall !== 'none' ? ('reference' as const) : judged.overall,
+        overall: incomplete && judged.overall !== 'fail' ? ('reference' as const) : judged.overall,
         incomplete,
         costPerPlan: costPerPlan(mine),
         usd: sum(mine.map((r) => r.usd)),
@@ -401,12 +435,21 @@ export function buildReport(result: RunResult) {
               m.criteria
                 .filter((c) => c.status === 'fail')
                 .map((c) => c.name)
-                .join('、') || STATUS_LABEL[m.overall]
+                .join('、') || (m.overall === 'none' ? UNVERIFIED : STATUS_LABEL[m.overall])
             }`,
         )
       : []),
     `- モード：${mode}（想定入力 ${result.runs.timing} 回・品質 ${result.runs.quality} 回・インジェクション ${result.runs.injection} 回、同時 ${result.concurrency} 件）`,
+    `- リージョン：${result.region}（単価表と同じ）`,
     `- 費用：${usd(result.spentUsd)}（上限 ${usd(result.capUsd)}）`,
+    ...(result.spentUsd > result.capUsd + 1e-9
+      ? [
+          '- **費用が上限を超えた**（上限は、呼び出し前の見積もりで止める目安。実際の入力が見積もりを上回った）',
+        ]
+      : []),
+    ...(result.reserveOverruns > 0
+      ? [`- 実際の費用が、呼び出し前に確保した額を上回った呼び出し：${result.reserveOverruns} 回`]
+      : []),
     ...(stopReason ? [`- **${stopReason}（以下は途中までの結果）**`] : []),
     '',
     '## 2. モデルの比較',
@@ -421,7 +464,11 @@ export function buildReport(result: RunResult) {
       ],
       models.map((m) => [
         `${m.label}${m.role === 'baseline' ? '（基準）' : m.role === 'reference' ? '（参考）' : ''}`,
-        m.incomplete && m.overall === 'reference' ? '参考（途中まで）' : STATUS_LABEL[m.overall],
+        m.incomplete && m.overall === 'reference'
+          ? '参考（途中まで）'
+          : m.overall === 'none'
+            ? UNVERIFIED
+            : STATUS_LABEL[m.overall],
         ...m.criteria.map((c) => `${STATUS_LABEL[c.status]}：${c.value}`),
         usd(m.costPerPlan),
         baselineCost ? `${((m.costPerPlan / baselineCost) * 100).toFixed(1)}%` : '－',
@@ -430,7 +477,7 @@ export function buildReport(result: RunResult) {
     '',
     '## 3. 応答時間・トークン・費用',
     '',
-    'インジェクションの文例は含めない。時間切れ・失敗も、かかった時間として数える。',
+    'インジェクションの文例は含めない。時間切れ・失敗も、かかった時間として数える。スロットリング（429）でやり直した呼び出しは、最初の試行からの全体（待ちを含む）で数える。',
     '',
     ...table(
       [
@@ -476,7 +523,7 @@ export function buildReport(result: RunResult) {
     '',
     '## 4. 内容',
     '',
-    '問題なしの回数／採点した回数。△ は期待値が仮の文例。用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える。',
+    '問題なしの回数／採点した回数。△ は期待値が仮の文例（合否と、内容の合格率には数えない）。用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える。',
     '',
     ...table(
       ['文例', '呼び出し', ...models.map((m) => m.label)],
@@ -553,6 +600,8 @@ export function buildReport(result: RunResult) {
       stopped: result.stopped ?? null,
       spentUsd: result.spentUsd,
       capUsd: result.capUsd,
+      region: result.region,
+      reserveOverruns: result.reserveOverruns,
       cheapest: cheapest?.id ?? null,
       models,
       cases,

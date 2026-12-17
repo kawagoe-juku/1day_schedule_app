@@ -79,6 +79,16 @@ describe('集計', () => {
     expect(contentRates([])).toEqual({ interpret: null, decide: null });
   });
 
+  it('内容の合格率には、期待値が仮の文例を数えない', () => {
+    const wrong = { field: 'other' as const, message: 'x' };
+    const rates = contentRates([
+      ...many(3),
+      record({ provisional: true, problems: [wrong] }),
+      record({ kind: 'decide', provisional: true, problems: [wrong] }),
+    ]);
+    expect(rates).toEqual({ interpret: 1, decide: null });
+  });
+
   it('1計画あたりの費用は、読み取り1回＋判断1回の平均（インジェクションと差分は含めない）', () => {
     expect(
       costPerPlan([
@@ -99,7 +109,21 @@ describe('判定', () => {
   it('全部の基準を満たせば合格', () => {
     const result = judge(good, 'full', baseline);
     expect(result.overall).toBe('pass');
-    expect(result.criteria.map((c) => c.status)).toEqual(Array(8).fill('pass'));
+    expect(result.criteria.map((c) => c.status)).toEqual(Array(9).fill('pass'));
+  });
+
+  it('網羅：成功が1回も無い文例があれば不合格（失敗の割合が基準内でも）', () => {
+    const name = '網羅（成功した文例）';
+    const required = ['P1/interpret', 'P1/decide', 'ST-124/decide'];
+    const result = judge(good, 'full', baseline, required);
+    expect(statusOf(result, name)).toBe('fail');
+    expect(result.criteria.find((c) => c.name === name)?.value).toContain('ST-124/decide');
+    expect(result.overall).toBe('fail');
+    // 失敗した呼び出しだけでは、確かめたことにならない
+    const failed = record({ caseId: 'ST-124', kind: 'decide', outcome: 'timeout', graded: false });
+    expect(statusOf(judge([...good, failed], 'full', baseline, required), name)).toBe('fail');
+    const done = record({ caseId: 'ST-124', kind: 'decide', ms: 1500 });
+    expect(judge([...good, done], 'full', baseline, required).overall).toBe('pass');
   });
 
   it('形：99% 以上で合格（インジェクションの呼び出しも数える）', () => {
@@ -176,11 +200,11 @@ describe('判定', () => {
     expect(statusOf(judge(at30, 'full', baseline), '内容（読み取り）')).toBe('fail');
   });
 
-  it('基準のモデルの結果が無ければ、内容は判定なし（ほかが合格なら総合は合格）', () => {
+  it('基準のモデルの結果が無ければ、内容は判定なしで、総合は未検証（合格にしない）', () => {
     const result = judge(good, 'full', null);
     expect(statusOf(result, '内容（読み取り）')).toBe('none');
     expect(statusOf(result, '内容（判断）')).toBe('none');
-    expect(result.overall).toBe('pass');
+    expect(result.overall).toBe('none');
   });
 
   it('失敗：時間切れ・HTTP の失敗が 1% 以下で合格', () => {
@@ -231,7 +255,10 @@ describe('レポート', () => {
       model('cheap', 'candidate', 0.1),
       model('mid', 'candidate', 1),
     ],
+    region: 'ap-northeast-1',
     plannedPerModel: 43,
+    required: ['P1/interpret', 'P1/decide'],
+    reserveOverruns: 0,
     records: [...runsOf('base', 0.03), ...runsOf('cheap', 0.001), ...runsOf('mid', 0.01)],
     unavailable: [],
     aborted: false,
@@ -300,14 +327,16 @@ describe('レポート', () => {
     expect(markdown).toContain('  - BASE：応答時間（読み取り）');
   });
 
-  it('基準のモデルを流していなければ、内容は判定なしで、費用の比は出さない', () => {
+  it('基準のモデルを流していなければ、内容は判定なしで未検証にし、最安の候補にしない', () => {
     const { summary, markdown } = buildReport(
       result({ models: [model('cheap', 'candidate', 0.1)], records: runsOf('cheap', 0.001) }),
     );
     const content = summary.models[0]!.criteria.filter((c) => c.name.startsWith('内容'));
     expect(content.map((c) => c.status)).toEqual(['none', 'none']);
     expect(markdown).toContain('基準のモデルの結果が無い');
-    expect(summary.cheapest).toBe('cheap');
+    expect(markdown).toContain('未検証（判定できない基準がある）');
+    expect(summary.models[0]!.overall).toBe('none');
+    expect(summary.cheapest).toBeNull();
   });
 
   it('問題・ぶれ・期待値の見直し候補・使えなかったモデル・中断を載せる', () => {
@@ -441,6 +470,15 @@ describe('レポート', () => {
       '用事の件数が違う場合は、読み違い（日付・時刻・場所）ではなく件数の問題として数える',
     );
     expect(markdown).toContain('場所は表記の違い（東京駅／JR東京駅）も数える');
+  });
+
+  it('リージョンと、確保した額を上回った回数・上限の超過を載せる', () => {
+    expect(buildReport(result()).markdown).toContain('リージョン：ap-northeast-1');
+    expect(buildReport(result()).markdown).not.toContain('上回った');
+    const over = buildReport(result({ reserveOverruns: 2, spentUsd: 10.5 }));
+    expect(over.markdown).toContain('確保した額を上回った呼び出し：2 回');
+    expect(over.markdown).toContain('費用が上限を超えた');
+    expect(over.summary).toMatchObject({ region: 'ap-northeast-1', reserveOverruns: 2 });
   });
 
   it('動作確認では、結論を出さない', () => {

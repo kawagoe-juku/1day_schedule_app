@@ -1,12 +1,13 @@
 import type { ConverseCommandInput, ConverseCommandOutput } from '@aws-sdk/client-bedrock-runtime';
 import { describe, expect, it } from 'vitest';
 import { SLOT_IDS } from '../../src/agent/slots.js';
-import { costUsd, TOKEN_ESTIMATE } from '../../scripts/verify/budget.js';
+import { costUsd } from '../../scripts/verify/budget.js';
 import type { ModelEntry } from '../../scripts/verify/models.js';
 import { buildReport } from '../../scripts/verify/report.js';
 import {
   countCalls,
   DEFAULTS,
+  inputTokenBound,
   MAX_CONSECUTIVE_FAILURES,
   planTasks,
   readSettings,
@@ -362,9 +363,10 @@ describe('run', () => {
     });
     const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
     const [, timeout, invalid] = result.records;
+    const call = planTasks(options(send))[1]!.call;
     const reserved = costUsd(
       { input: 3, output: 15 },
-      { inputTokens: TOKEN_ESTIMATE.decide.inputTokens, outputTokens: 1000 },
+      { inputTokens: inputTokenBound(call), outputTokens: call.maxTokens },
     );
     expect(timeout).toMatchObject({
       kind: 'decide',
@@ -379,19 +381,104 @@ describe('run', () => {
     expect(invalid!.fingerprint).toBeUndefined();
   });
 
-  it('通信の失敗は 0 USD、時間切れは確保した額で精算する', async () => {
+  it('断られたと分かる失敗（4xx）だけ 0 USD。通信の失敗・5xx・時間切れは確保した額で精算する', async () => {
     const { send } = fakeSend((_input, index) =>
       index === 2
         ? new Error('socket hang up')
         : index === 3
           ? Object.assign(new Error('x'), { name: 'TimeoutError' })
-          : undefined,
+          : index === 4
+            ? awsError('ValidationException', 400)
+            : index === 5
+              ? awsError('InternalServerException', 500)
+              : undefined,
     );
     const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
-    expect(result.records[2]).toMatchObject({ outcome: 'network', usd: 0 });
+    expect(result.records[2]!.outcome).toBe('network');
+    expect(result.records[2]!.usd).toBeGreaterThan(0.01);
     expect(result.records[3]!.outcome).toBe('timeout');
     expect(result.records[3]!.usd).toBeGreaterThan(0.01);
+    expect(result.records[4]).toMatchObject({ outcome: 'http', status: 400, usd: 0 });
+    expect(result.records[5]).toMatchObject({ outcome: 'http', status: 500 });
+    expect(result.records[5]!.usd).toBeGreaterThan(0.01);
     expect(result.records).toHaveLength(18);
+  });
+
+  it('確保する入力は、送る文字列のバイト数より大きい（見積もりより安全側）', () => {
+    for (const task of planTasks({ mode: 'full', runs: { timing: 1, quality: 1, injection: 1 } })) {
+      const bytes = Buffer.byteLength(task.call.system + JSON.stringify(task.call.data), 'utf8');
+      expect(inputTokenBound(task.call)).toBeGreaterThan(bytes + 2000);
+    }
+  });
+
+  it('実際の費用が確保した額を上回った回数を数え、レポートに出す', async () => {
+    const { send } = fakeSend((input, index) =>
+      index === 1
+        ? reply(toolInput(input, 'x'), { inputTokens: 200_000, outputTokens: 100 })
+        : undefined,
+    );
+    const { result } = await run(options(send, { models: [model('base')], concurrency: 1 }));
+    expect(result.reserveOverruns).toBe(1);
+    expect(buildReport(result).markdown).toContain('確保した額を上回った呼び出し：1 回');
+  });
+
+  it('確保できないときは、実行中の呼び出しの精算を待って、同じ呼び出しでやり直す', async () => {
+    const base = model('base');
+    const settings = { mode: 'smoke' as const, runs: { timing: 0, quality: 0, injection: 1 } };
+    const tasks = planTasks(settings);
+    const reservations = tasks.map((t) =>
+      costUsd(base.price, { inputTokens: inputTokenBound(t.call), outputTokens: t.call.maxTokens }),
+    );
+    // 見積もりは上限に収まるが、同時に確保できるのは1件だけ（小さい2件の和が上限を超える）。
+    // 実際の費用は小さいので、精算のあとなら次を確保できる
+    const capUsd = 0.07;
+    const [smallest, second] = [...reservations].sort((a, b) => a - b);
+    expect(smallest! + second!).toBeGreaterThan(capUsd);
+    const { send, requests } = fakeSend((input) =>
+      reply(toolInput(input, 'x'), { inputTokens: 10, outputTokens: 10 }),
+    );
+    const { result, exitCode } = await run(
+      options(send, { ...settings, models: [base], concurrency: 3, capUsd }),
+    );
+    expect(tasks.length).toBeGreaterThanOrEqual(3);
+    expect(exitCode).toBe(0);
+    expect(result.aborted).toBe(false);
+    expect(requests).toHaveLength(tasks.length);
+    expect(result.records).toHaveLength(tasks.length);
+  });
+
+  it('スロットリングの待ちの間に中断されたら、送り直さない', async () => {
+    const interrupt = new AbortController();
+    const { send, requests } = fakeSend(() => awsError('ThrottlingException', 429));
+    const { result } = await run(
+      options(send, {
+        concurrency: 1,
+        signal: interrupt.signal,
+        wait: async () => interrupt.abort(),
+      }),
+    );
+    expect(requests).toHaveLength(1);
+    expect(result.records).toHaveLength(1);
+    expect(result.records[0]).toMatchObject({ outcome: 'http', status: 429, retries: 0 });
+    expect(result).toMatchObject({ aborted: true, stopped: 'interrupted' });
+  });
+
+  it('応答時間は、スロットリングの待ちを含む全体で記録し、最後の1回の時間を別に持つ', async () => {
+    const { send } = fakeSend((_input, index) =>
+      index === 0 ? awsError('ThrottlingException', 429) : undefined,
+    );
+    const { result } = await run(
+      options(send, {
+        models: [model('base')],
+        concurrency: 1,
+        wait: () => new Promise((resolve) => setTimeout(resolve, 60)),
+      }),
+    );
+    const [first, second] = result.records;
+    expect(first).toMatchObject({ outcome: 'success', retries: 1 });
+    expect(first!.ms).toBeGreaterThanOrEqual(55);
+    expect(first!.attemptMs).toBeLessThan(50);
+    expect(second!.ms - second!.attemptMs!).toBeLessThanOrEqual(1);
   });
 
   it('最初の呼び出しが通信の失敗（認証切れなど）なら、全体を止める', async () => {

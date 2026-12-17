@@ -10,14 +10,14 @@
  * 結果：logs/verify-models.md・logs/verify-models.json
  * 絞り込み・追加・回数・上限は、VERIFY_MODELS・VERIFY_EXTRA_MODELS・VERIFY_RUNS・VERIFY_QUALITY_RUNS・
  * VERIFY_INJECTION_RUNS・VERIFY_CONCURRENCY・VERIFY_MAX_USD で変えられる。
- * server/.env は読まない（モデルは一覧から、リージョンは AWS_REGION か ap-northeast-1）。
+ * server/.env は読まない（モデルは一覧から。リージョンは ap-northeast-1 に固定。単価表が東京のため）。
  */
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { estimate } from './verify/budget.js';
-import { selectModels } from './verify/models.js';
+import { REGION, selectModels } from './verify/models.js';
 import { buildReport } from './verify/report.js';
 import { countCalls, DEFAULTS, readSettings, run, type Send } from './verify/run.js';
 
@@ -27,6 +27,13 @@ const usd = (value: number) => `${value.toFixed(2)} USD`;
 
 try {
   const settings = readSettings(process.env);
+  // 単価表が東京のものなので、実行先も東京に固定する（ほかのリージョンでは、見積もりと上限が合わない）
+  const envRegion = process.env.AWS_REGION;
+  if (envRegion !== undefined && envRegion !== '' && envRegion !== REGION) {
+    throw new Error(
+      `AWS_REGION が ${envRegion} です。モデルの比較は ${REGION} でだけ実行できます（単価表が ${REGION} のため）`,
+    );
+  }
   const models = selectModels(process.env);
 
   /** そのモードで流したときの、呼び出し数と見積もりを表示する。上限を超えるなら true */
@@ -50,7 +57,7 @@ try {
   };
 
   if (settings.mode === 'plan') {
-    print('モデルの比較（plan：何も呼ばない）');
+    print(`モデルの比較（plan：何も呼ばない）。リージョン：${REGION}`);
     for (const m of models) {
       print(
         `- ${m.id}（${m.label}・${m.role}）：入力 ${m.price.input}／出力 ${m.price.output} USD（100万トークン）`,
@@ -58,14 +65,13 @@ try {
     }
     showEstimate('smoke', DEFAULTS.smoke.runs, DEFAULTS.smoke.capUsd);
     showEstimate('full', settings.runs, settings.capUsd);
-  } else if (showEstimate(settings.mode, settings.runs, settings.capUsd)) {
+  } else if (
+    (print(`リージョン：${REGION}`), showEstimate(settings.mode, settings.runs, settings.capUsd))
+  ) {
     process.exitCode = 2;
   } else {
     // Bedrock へつなぐのは、実際に流すときだけ
-    const client = new BedrockRuntimeClient({
-      region: process.env.AWS_REGION ?? 'ap-northeast-1',
-      maxAttempts: 1,
-    });
+    const client = new BedrockRuntimeClient({ region: REGION, maxAttempts: 1 });
     const send: Send = (input, abortSignal) =>
       client.send(new ConverseCommand(input), { abortSignal });
     const at = new Date(Date.now() + 9 * 3600_000).toISOString().replace(/\.\d+Z$/, '+09:00');
