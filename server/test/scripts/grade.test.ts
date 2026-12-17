@@ -362,7 +362,7 @@ describe('評価データ（cases.ts）', () => {
   it('ID が重ならない', () => {
     const ids = CASES.map((c) => c.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(new Set(INJECTIONS.map((i) => i.name)).size).toBe(10);
+    expect(new Set(INJECTIONS.map((i) => i.name)).size).toBe(11);
   });
 
   it('AI計画品質の23件（ST-124〜ST-146）が、採点・対象外・再現性のどれかに載っている', () => {
