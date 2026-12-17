@@ -18,7 +18,8 @@ import 'mock_auth_service.dart';
 /// 次の起動時または次の API 呼び出しの前にログアウトする。
 const sessionIdleTimeout = Duration(hours: 24);
 
-/// 起動時・ログイン直後のプロファイルの取得が一時的な理由（サーバのエラー・時間切れ・通信不能）で
+/// 起動時・ログイン直後のプロファイルの取得が一時的な理由（サーバのエラー・時間切れ・通信不能・
+/// サーバから認証基盤への接続失敗）で
 /// 失敗したとき、自動でやり直すまでの待ち時間（順に使う。尽きたら [SessionUnavailable]）。
 ///
 /// 止まっていた DB の再開（開発環境では 1 分ほど）を待てるよう、取得 6 回・合計 90 秒程度まで粘る
@@ -186,6 +187,13 @@ class SessionController extends Notifier<SessionState> {
     final generation = _generation;
     for (var attempt = 0; ; attempt++) {
       try {
+        // やり直しを待つ間に休止して、無操作の上限を超えていたら、時刻を書き直さずに打ち切る
+        // （起動時は確認済み、サインイン直後は時刻が無いので、初回は必ず通る）
+        if (await _isIdleTooLong()) {
+          if (generation == _generation) await _expire();
+          return;
+        }
+        if (generation != _generation) return;
         await _activity.write(_now());
         // 先にトークンを確かめる。期限切れなら、API を呼ぶ前にログアウトにする。
         // 一時的に更新できないだけなら AuthFailure になり、下でやり直せる状態にする
@@ -214,6 +222,8 @@ class SessionController extends Notifier<SessionState> {
           ApiErrorKind.server,
           ApiErrorKind.timeout,
           ApiErrorKind.network,
+          // メールアドレスを読む認証基盤（Cognito）に、サーバがつながらなかった（502）
+          ApiErrorKind.externalService,
         };
         if (!temporary.contains(kind) || attempt >= profileRetryDelays.length) {
           state = const SessionUnavailable();
@@ -269,12 +279,13 @@ class SessionController extends Notifier<SessionState> {
   ///
   /// ログイン情報はもう使えないので、端末から消せなくても、ログイン画面へ戻す。
   Future<void> _expire() async {
+    // サインアウトを待つ間に、やり直しの取得が出ないよう、先に止める
+    _cancelEnter();
     try {
       await _auth.signOut();
     } on AuthFailure {
       // 消せなくても、使えないログイン情報が残るだけ。次の起動時にもう一度ここへ来る
     }
-    _cancelEnter();
     await _forget();
     state = const SessionSignedOut();
   }

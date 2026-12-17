@@ -6,10 +6,12 @@ import 'package:ai_schedule_app/auth/auth_service.dart';
 import 'package:ai_schedule_app/auth/session_controller.dart';
 import 'package:ai_schedule_app/routing/app_router.dart';
 import 'package:ai_schedule_app/widgets/app_frame.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../api/fake_http_adapter.dart';
 import '../helpers.dart';
 import 'fake_auth_service.dart';
 
@@ -675,6 +677,111 @@ void main() {
         expect(env.auth.signedInEmail, isNull);
         expect(find.byKey(const Key('auth-email')), findsOneWidget);
         expect(env.requestsTo('/api/profile'), hasLength(2));
+      });
+
+      /// プロファイルの取得の最初の1回だけを [failure] にして起動し、そのあとの画面を確かめる。
+      Future<TestEnvironment> startWith(
+        WidgetTester tester,
+        FutureOr<ResponseBody> Function(RequestOptions) failure,
+      ) async {
+        final env = TestEnvironment()..addUser(signedIn: true);
+        env.failures['/api/profile'] = failure;
+        await pumpApp(tester, env: env, settle: false);
+        await tester.pump(const Duration(milliseconds: 100));
+        return env;
+      }
+
+      final temporary =
+          <String, FutureOr<ResponseBody> Function(RequestOptions)>{
+            // 止まっていた DB の再開待ちで実際に起きる形（画面が 10 秒で打ち切る）
+            '時間切れ': (r) => throw DioException.connectionTimeout(
+              timeout: const Duration(seconds: 10),
+              requestOptions: r,
+            ),
+            '通信不能': (r) => throw DioException.connectionError(
+              requestOptions: r,
+              reason: 'テスト用の通信エラー',
+            ),
+            // サーバが認証基盤（Cognito）につながらなかった
+            '外部サービスの失敗（502）': (_) =>
+                errorResponse(502, 'EXTERNAL_SERVICE_ERROR', 'テスト用の失敗'),
+          };
+      for (final MapEntry(key: name, value: failure) in temporary.entries) {
+        testWidgets('$nameのあとも、自動でやり直してホームへ進む', (tester) async {
+          final env = await startWith(tester, failure);
+          expect(find.text(waiting), findsOneWidget);
+          await tester.pumpAndSettle();
+          expectScreen('ホーム');
+          expect(env.requestsTo('/api/profile'), hasLength(2));
+        });
+      }
+
+      testWidgets('401 以外の 4xx では、やり直さずに再試行ボタンを出す', (tester) async {
+        final env = await startWith(
+          tester,
+          (_) => errorResponse(404, 'NOT_FOUND', 'テスト用の失敗'),
+        );
+        await tester.pump(const Duration(minutes: 2));
+        expect(find.text('取得に失敗しました'), findsOneWidget);
+        expect(env.requestsTo('/api/profile'), hasLength(1));
+      });
+
+      testWidgets('トークンの更新の一時的な失敗では、やり直さずに再試行ボタンを出す', (tester) async {
+        final env = TestEnvironment()..addUser(signedIn: true);
+        env.auth.tokenFailure = AuthFailureKind.network;
+        await pumpApp(tester, env: env);
+        env.auth.tokenFailure = null;
+        await tester.pump(const Duration(minutes: 2));
+        expect(find.text('取得に失敗しました'), findsOneWidget);
+        expect(env.requestsTo('/api/profile'), isEmpty);
+      });
+
+      testWidgets('やり直しを待つ間に無操作の上限を超えたら、時刻を書き直さずにログアウトする', (tester) async {
+        final env = await startFailing(tester);
+        final start = env.now;
+        // 待ちの間に端末が休止し、24時間後に戻った
+        env.now = start.add(sessionIdleTimeout);
+        env.profileFailureStatus = null;
+        await tester.pump(profileRetryDelays[0]);
+        await tester.pumpAndSettle();
+        expect(env.auth.signedInEmail, isNull);
+        expect(find.byKey(const Key('auth-email')), findsOneWidget);
+        expect(env.requestsTo('/api/profile'), hasLength(1));
+      });
+
+      testWidgets('取得の応答を待つ最中にログアウトしたら、あとから届いた応答で状態を書き換えない', (tester) async {
+        final response = Completer<ResponseBody>();
+        final env = await startWith(tester, (_) => response.future);
+        await containerOf(tester)
+            .read(sessionControllerProvider.notifier)
+            .signOut();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('auth-email')), findsOneWidget);
+
+        response.complete(
+          FakeHttpAdapter.jsonResponse(200, {
+            'email': testEmail,
+            'onboardingCompleted': true,
+          }),
+        );
+        await tester.pump(const Duration(minutes: 2));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('auth-email')), findsOneWidget);
+        expect(
+          containerOf(tester).read(sessionControllerProvider),
+          isA<SessionSignedOut>(),
+        );
+        expect(env.requestsTo('/api/profile'), hasLength(1));
+      });
+
+      testWidgets('サインイン直後は、古い時刻が残っていても無操作の判定でログアウトしない', (tester) async {
+        final env = TestEnvironment()..addUser();
+        await pumpApp(tester, env: env);
+        // 消し残った古い時刻があっても、サインインで消してから入る
+        env.activity.value = env.now.subtract(sessionIdleTimeout);
+        await _fill(tester, testEmail, testPassword);
+        await tapKey(tester, 'auth-submit');
+        expectScreen('ホーム');
       });
 
       testWidgets('やり直しの途中でログアウトしたら、やり直しを止める', (tester) async {

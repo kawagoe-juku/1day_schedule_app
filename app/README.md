@@ -39,7 +39,7 @@ Cognito（メールアドレス＋パスワード）に Amplify Flutter でつ�
 | --- | --- |
 | `lib/auth/auth_service.dart` | 認証の操作と失敗の種類（画面はこれだけを使う） |
 | `lib/auth/amplify_auth_service.dart` | Amplify を使った実体 |
-| `lib/auth/session_controller.dart` | ログインの状態。起動時の復元（プロファイルの取得がサーバのエラー・時間切れ・通信不能で失敗したら、`profileRetryDelays` の間隔で自動でやり直す。止まっていた DB の再開を待つため。その間、ログイン画面は「準備中です。しばらくお待ちください」と出す）、無操作24時間での打ち切り（`sessionIdleTimeout`。Cognito のリフレッシュトークンは 30 日に延ばしたが、こちらは変えていない）、アクセストークンの受け渡し |
+| `lib/auth/session_controller.dart` | ログインの状態。起動時の復元（プロファイルの取得がサーバのエラー・時間切れ・通信不能・サーバから Cognito への接続失敗（502）で失敗したら、`profileRetryDelays` の間隔で自動でやり直す。やり直しの前にも無操作24時間を確かめる。止まっていた DB の再開を待つため。その間、ログイン画面は「準備中です。しばらくお待ちください」と出す）、無操作24時間での打ち切り（`sessionIdleTimeout`。Cognito のリフレッシュトークンは 30 日に延ばしたが、こちらは変えていない）、アクセストークンの受け渡し |
 | `lib/auth/validators.dart` | メールアドレス・パスワード・確認コードの入力チェック |
 
 - Cognito の接続先（User Pool ID など）は、起動時に `GET /api/config` で取得する。ビルド時の設定は要らない。
