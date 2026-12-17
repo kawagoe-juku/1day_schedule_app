@@ -484,7 +484,7 @@ export function buildReport(result: RunResult) {
       : result.aborted
         ? '中断のため判定なし'
         : cheapest
-          ? `合格したモデルのうち最も安いのは ${cheapest.label}（${cheapest.id}、1計画あたり ${usd(cheapest.costPerPlan)}）`
+          ? `合格した構成のうち最も安いのは ${cheapest.label}（${cheapest.id}、1計画あたり ${usd(cheapest.costPerPlan)}）`
           : '合格なし';
 
   const markdown = [

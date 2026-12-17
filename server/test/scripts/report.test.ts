@@ -272,7 +272,7 @@ describe('レポート', () => {
     expect(summary.cheapest).toBe('cheap');
     expect(summary.models.map((m) => m.overall)).toEqual(['pass', 'pass', 'pass']);
     expect(markdown).toContain(
-      '合格したモデルのうち最も安いのは CHEAP（cheap、1計画あたり $0.0020）',
+      '合格した構成のうち最も安いのは CHEAP（cheap、1計画あたり $0.0020）',
     );
     // 基準のモデルとの費用の比
     expect(markdown).toContain('3.3%');
@@ -479,7 +479,7 @@ describe('レポート', () => {
       // 合格のうち最も安いのは、分けた構成（0.04）。基準は 0.06
       expect(summary.cheapest).toBe('split:decide=mid');
       expect(buildReport(two({ records })).markdown).toContain(
-        '合格したモデルのうち最も安いのは 分けた構成（読み取り BASE／判断 MID）',
+        '合格した構成のうち最も安いのは 分けた構成（読み取り BASE／判断 MID）',
       );
     });
 
@@ -552,6 +552,15 @@ describe('レポート', () => {
       expect(buildReport(two({ mode: 'smoke' })).summary.split?.overall).toBe('reference');
       const aborted = buildReport(two({ aborted: true, stopped: 'budget' }));
       expect(aborted.summary.cheapest).toBeNull();
+    });
+
+    it('中断した実行：両方のモデルを流し終えていれば、行の合否は出す（結論の最安は出さない）', () => {
+      const { markdown, summary } = buildReport(two({ aborted: true, stopped: 'interrupted' }));
+      expect(summary.split).toMatchObject({ overall: 'pass', incomplete: false });
+      expect(summary.models.map((m) => m.overall)).toEqual(['pass', 'pass']);
+      expect(markdown).toContain('| 分けた構成（読み取り BASE／判断 MID） | 合格 |');
+      expect(summary.cheapest).toBeNull();
+      expect(markdown).toContain('中断のため判定なし');
     });
 
     it('合格が無いときは、分けた構成の不合格の基準も結論に並べる', () => {
