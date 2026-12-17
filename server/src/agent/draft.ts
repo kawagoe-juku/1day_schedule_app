@@ -82,6 +82,8 @@ export interface DraftStop {
   category: StoreCategory;
   chain?: string;
   perishable: boolean;
+  /** 入力文に書かれた、前後の指定（「その前に」＝before、「帰りに」＝after）。無ければ、書かれていない（以前の下書きにも無い） */
+  timing?: 'before' | 'after';
   selected: boolean;
   /** 選んだ店（先頭）と替えの候補、置く場所 */
   options?: Store[];
@@ -231,6 +233,7 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
       category: s.category,
       chain: s.chain ?? undefined,
       perishable: s.perishable,
+      ...(s.timing && { timing: s.timing }),
       selected: index < MAX_STOPS,
     })),
     nextId,
@@ -399,7 +402,13 @@ export function applyRevision(
   }
   const stopIds = intent.stops.map((s) => {
     if (s.id && removed.has(s.id)) return '';
-    const values = { category: s.category, chain: s.chain ?? undefined, perishable: s.perishable };
+    // 前後の指定は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）
+    const values = {
+      category: s.category,
+      chain: s.chain ?? undefined,
+      perishable: s.perishable,
+      ...(s.timing && { timing: s.timing }),
+    };
     const existing = draft.stops.find((x) => x.selected && x.id === s.id);
     if (existing) return Object.assign(existing, values).id;
     const id = `s${draft.nextId++}`;

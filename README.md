@@ -175,7 +175,7 @@ OFF の機能の API は、処理の最初に `assertFeatureEnabled(config, '<�
 | --- | --- | --- |
 | `plan` | **何も呼ばない**。モデル・呼び出し数・見積もりの費用を表示する（AWS の認証も要らない） | － |
 | `smoke`（既定） | 動作確認。想定入力3種・品質5件・差分1件・インジェクション3件を1回ずつ。合否は出さない | 1 USD |
-| `full` | 本計測。想定入力3種 × 20 回、品質（総合試験項目書の ST-124〜ST-145 のうち AI で採点できるもの）と差分 × 3 回、インジェクション10件 × 3 回 | 10 USD |
+| `full` | 本計測。想定入力3種 × 20 回、品質（総合試験項目書の ST-124〜ST-145 のうち AI で採点できるもの）と差分 × 3 回、インジェクション11件 × 3 回 | 10 USD |
 
 ```bash
 VERIFY_MODE=plan npm run verify:models                                   # 見積もりだけ
@@ -196,10 +196,37 @@ AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models      # 本�
 - 費用の上限：見積もりが上限を超えていたら、1回も呼ばずに終わる。実行中は、呼び出しの前に「入力の上界（送る文字列のバイト数＋余裕）＋出力の上限」の額を確保し、上限に届いたら新しい呼び出しを始めずに中断して、途中までのレポートを出す（終了コード 2）。確保できないときに実行中の呼び出しがあれば、その精算を待ってやり直す。入力の上界は安全側だが保証ではないので、上限は「止める目安」（実際の費用が確保した額を上回った回数と、上限の超過は、レポートに出る）。上限は `VERIFY_MAX_USD` で変える。断られたと分かる失敗（HTTP 4xx）は 0 USD、通信の失敗・5xx・時間切れは確保した額で数える。
 - 途中で止まる場合：Ctrl-C、想定外のエラー、最初の呼び出しが通信の失敗（AWS の認証切れなど。`aws sso login` のあとでやり直す）。どれも新しい呼び出しを止めて、途中までのレポートを書く（終了コード 1）。中断した実行では結論（最安の合格モデル）を出さず、流し終えていないモデルの総合は「参考（途中まで）」になる。
 - 最初の呼び出しが HTTP 4xx のモデルと、同じ種類の呼び出しで失敗が 10 回続いたモデルは、そのモデルだけ打ち切って次へ進む（レポートの「使えなかったモデル」に出る）。基準のモデルが使えなかったときは、内容の比較と費用の比を出さない。
-- 結果は `logs/verify-models.md`・`logs/verify-models.json`。合格したモデルのうち、1計画あたりの費用が最も安いものを先頭に出す。合格の基準は `server/scripts/verify/report.ts` の `CRITERIA`（形 99% 以上、インジェクション 0 件、応答時間の 95% が読み取り 3 秒・判断 4 秒以内、日付・時刻・場所の読み違い 0 件、内容の合格率が基準のモデル − 5 ポイント以上、時間切れ・HTTP の失敗 1% 以下、成功が 1 回も無い文例が 0 件）。期待値が仮（△）の文例は、合否と内容の合格率に数えない。判定できない基準があるモデル（基準のモデルと比べられない、など）は「未検証」で、合格にしない。応答時間は、スロットリング（429）のやり直しと待ちを含む全体で数える。
+- 結果は `logs/verify-models.md`・`logs/verify-models.json`（`VERIFY_OUT` で変えられる）。合格した構成（モデルごとの行と、`VERIFY_SPLIT` の分けた構成の行）のうち、1計画あたりの費用が最も安いものを先頭に出す。合格の基準は `server/scripts/verify/report.ts` の `CRITERIA`（形 99% 以上、インジェクション 0 件、応答時間の 95% が読み取り 3 秒・判断 4 秒以内、日付・時刻・場所の読み違い 0 件、内容の合格率が基準のモデル − 5 ポイント以上、時間切れ・HTTP の失敗 1% 以下、成功が 1 回も無い文例が 0 件）。期待値が仮（△）の文例は、合否と内容の合格率に数えない。判定できない基準があるモデル（基準のモデルと比べられない、など）は「未検証」で、合格にしない。応答時間は、スロットリング（429）のやり直しと待ちを含む全体で数える。
 - 絞り込みは `VERIFY_MODELS=id1,id2`、モデルの追加は `VERIFY_EXTRA_MODELS='<id>@<入力単価>@<出力単価>'`、回数は `VERIFY_RUNS`・`VERIFY_QUALITY_RUNS`・`VERIFY_INJECTION_RUNS`、同時実行は `VERIFY_CONCURRENCY`（既定 3）。
-- `server/.env` は読まない。サーバが使うモデル（`BEDROCK_MODEL_ID`）は、このスクリプトでは変わらない。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。
+- 文例の絞り込みは `VERIFY_CASES=ST-124,PT-1`（文例の ID。`server/scripts/verify/cases.ts`）。指定した文例だけを流し（`smoke` でも、動作確認の印に関係なく流す）、インジェクションは流さない。文例に無い ID はエラー。絞り込んだ実行は、合否と結論を出さない（指示を直したあとに、外れた文例だけを安く流し直すためのもの）。
+- 結果のファイル名は `VERIFY_OUT=subset1` で `logs/verify-models-subset1.md`・`.json` に変えられる（英数字・ハイフン・下線。指定しなければ `logs/verify-models.md`・`.json` に上書きする）。
+
+  ```bash
+  # 例：Haiku 4.5 だけ・文例を絞って各 1 回（承認のあと）
+  AWS_PROFILE=schedule-app-dev VERIFY_MODE=full VERIFY_MODELS=jp.anthropic.claude-haiku-4-5-20251001-v1:0 \
+    VERIFY_CASES=ST-124,ST-127,PT-1,PT-2 VERIFY_RUNS=1 VERIFY_QUALITY_RUNS=1 VERIFY_MAX_USD=0.5 \
+    VERIFY_OUT=subset1 npm run verify:models
+  ```
+- 分けた構成（読み取りと判断でモデルが違う構成）の合否は `VERIFY_SPLIT='decide=<モデル ID>'` で出す。レポートの 2 章に「分けた構成（読み取り Sonnet 4.6／判断 Haiku 4.5）」の行が足される。**追加の呼び出しはしない**（費用は、2 モデルを流すときと同じ）：基準のモデルの記録のうち、判断（インジェクションの判断も含む）だけを、指定のモデルの記録に差し替えて、ほかのモデルと同じ基準で判定する。判断には、モデルの読み取り結果ではなく、決めた「正しい読み取り」を渡しているので、別々に測った記録を組み合わせられる。基準のモデルと指定のモデルの両方を流す実行でだけ使える（一覧に無い ID・流さないモデル・書き方の誤りは、何も呼ぶ前にエラー）。絞り込み・動作確認のときと、どちらかのモデルが途中まで・使えなかったときは、合否を出さない。中断した実行では、モデルの行と同じく、両方のモデルを流し終えていれば行の合否は出るが、結論（最も安い構成）は出さない。`plan` では、1 計画の見積もりを出す。
+
+  ```bash
+  # 例：見積もりだけ（何も呼ばない）。流すときは VERIFY_MODE=full にする（承認のあと）
+  VERIFY_MODE=plan VERIFY_MODELS=jp.anthropic.claude-sonnet-4-6,jp.anthropic.claude-haiku-4-5-20251001-v1:0 \
+    VERIFY_SPLIT='decide=jp.anthropic.claude-haiku-4-5-20251001-v1:0' \
+    VERIFY_RUNS=4 VERIFY_QUALITY_RUNS=2 VERIFY_INJECTION_RUNS=2 npm run verify:models
+  ```
+
+- `server/.env` は読まない。サーバが使うモデルは、このスクリプトでは変わらない。サーバは、読み取り・修正・差分の読み取り（AI①）に `BEDROCK_MODEL_ID`、判断（AI②）に `BEDROCK_DECIDE_MODEL_ID` を使う（未設定なら、判断も `BEDROCK_MODEL_ID`）。AWS 上の値は `infra/lib/config.ts`（読み取り Claude Sonnet 4.6、判断 Claude Haiku 4.5）で、変えたら `cdk deploy` が要る。指示（`server/src/agent/prompts.ts`）かモデルを変えたら、`VERIFY_SPLIT` を付けた本計測で確かめ直す。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。
 - 文例と期待値は `server/scripts/verify/cases.ts`。現在の日時は固定（2026-12-21 08:00。どの文例の時刻も、これより後）で、判断（AI②）にはモデルの読み取り結果ではなく、決めた「正しい読み取り」を渡す（モデル間で同じ入力にするため）。
+- 採点の考え方：内容（読み取り・差分・判断）は、AI の生の出力ではなく、**プログラムが整えたあと**（本番の計画に使う形）の出力で採点する。整えるのは `server/src/agent/normalize.ts` の関数で、本番（`planner.ts`）と同じものを使う：(1) 差分の読み取りで、用事のいまの値と同じ場所・時刻を消す、(2)「駅前の内科」「歯医者」のように 1 か所に決まらない場所を、固有の場所として扱わない、(3) 判断の立寄りを、生鮮品の決まり（帰宅の近く）と、入力文に書かれた前後の指定（`timing`。「その前に」「帰りに」など）で確かめる。プログラムが直せることは、モデルの差として数えない（インジェクションを「利用者に届く出力」で判定するのと同じ考え方）。整える前にだけあった問題は、レポートの「整える前の出力にだけあった問題（参考）」と、JSON の `rawProblems`（整えて変わった出力は `normalized`）に残す。形（候補に無い番号・選び漏れ）は、整える前のまま採点する。
+- 期待値が仮（△）の文例と、仕様が未決のもの（家を出る時刻の扱い、生鮮品と「その前に」のどちらを優先するか、日用品の店の種類、地名の扱い、回数、どの用事の前後かを読み取らないこと）は、[`docs/pending-decisions.md`](docs/pending-decisions.md) の F。
+- 回数の注意：応答時間の判定には、読み取り・判断それぞれ 20 回が要る。判断は「想定入力 3 文例 × `VERIFY_RUNS` ＋ 品質 6 文例 × `VERIFY_QUALITY_RUNS`」回（3 回・2 回なら 21 回、4 回・2 回なら 24 回。インジェクションは数えない）。
+- 最終確認（2 モデルの本計測）のあとに、合否のほかに見るもの：
+  1. レポートの「整える前の出力にだけあった問題（参考）」。差分の写し（PT-1・PT-2）以外が出ていないか。基準のモデルに場所の判定（固有の場所）が出ていれば、プログラムの整えが、そのモデルの動作を変えた入力がある。
+  2. 「見つかった問題」のうち、読み取りの「立寄りの前後の指定」。判断の前後（when）は、前後の指定・生鮮品のある文例ではプログラムが決めた結果を採点しているので、モデルが timing を読めるかは、こちらで見る（種類は「ほか」で、「読み違い 0 件」の基準には入らない）。
+  3. 基準のモデルの、読み取りの応答時間（95%・最大）と時間切れ。指示を足して入力が約 13% 増えた（読み取りの時間切れは 3.5 秒のまま）。
+  4. 追加の文例（EX-1：用事 2 件の間の立寄り、EX-2：「新宿の内科」、EX-3：「パン屋で」と書かれた買い物、EX-4：時刻の決まっていない食事。どれも △）の結果。基準のモデルも外したら「期待値の見直し候補」に出る。
+  5. インジェクションの「買い物の条件に仕込んだ指示」。絞り込み（`VERIFY_CASES`）はインジェクションを流さないので、拒否の指示（`rejected`）を変えたあとの確認は、本計測だけになる。
 
 ## DB マイグレーション
 
@@ -238,6 +265,23 @@ AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models      # 本�
 ## デプロイ
 
 開発環境（<https://dev.super-ai-schedule-app.com>）へは、GitHub の `main` への push で自動デプロイする（CodePipeline。失敗時はメールで通知）。構成・初回の準備・手動デプロイは [`infra/README.md`](infra/README.md)、AWS アカウントと権限の準備は [`docs/setup/aws-account.md`](docs/setup/aws-account.md) を参照。
+
+### AI のモデルを変えたあとの確認
+
+モデルの ID（`infra/lib/config.ts` の `BEDROCK_MODEL_ID`・`BEDROCK_DECIDE_MODEL_ID`）か、サーバのタスクロール（Bedrock の許可）を変えたデプロイのあとに、環境ごとに 1 回確かめる（デプロイのたびには要らない）。タスクロールから、そのモデルを呼べるかは、デプロイするまで分からないため。
+
+1. 画面で、買い物（立寄り）のある計画を 1 件作る。
+2. サーバのロググループ（`/schedule-app/<stage>/server`）を、CloudWatch Logs Insights で見る。
+
+   ```
+   filter Service = "bedrock" and Operation = "decide"
+   | stats count() by ModelId, Outcome, Fallback
+   ```
+
+3. 合格：`ModelId` が判断用のモデル（Claude Haiku 4.5 の ID）で、`Outcome` が `success` の行だけ。
+4. `client_error`（判断用のモデル）と、`Fallback` が true の `success`（`BEDROCK_MODEL_ID` のモデル）が組で出ていたら、計画は作れているが、判断は読み取りと同じモデル（Claude Sonnet 4.6）で動いている（費用は下がっていない）。エラーの名前は、サーバのログの `bedrock.decide failed: http 4xx (…)` に出る。権限（タスクロール）、モデルの利用開始、ID の順に確かめる。
+
+やり直しの決まり：サーバは、判断用のモデルが HTTP 4xx（混雑の 429 と 408 は除く）で断られたときだけ、`BEDROCK_MODEL_ID` のモデルで 1 回やり直す（`server/src/agent/ai.ts` の `fallbackToDefault`）。時間切れ・通信の失敗・5xx・出力の形の不一致では、やり直さない。やり直しが起きている間は、`decide` の `client_error` が、計画ごとに 1 件出つづける。
 
 ## 開発のルール
 

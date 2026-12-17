@@ -63,6 +63,20 @@ describe('createDraft', () => {
     expect(JSON.stringify(draft)).not.toContain('カレー');
   });
 
+  it('立寄りの前後の指定（timing）は、書かれていたときだけ下書きに入れる', () => {
+    const draft = draftOf(
+      intent({
+        stops: [
+          { ...stop(), timing: 'after' },
+          { ...stop('drugstore'), timing: 'before' },
+          { ...stop('bakery'), timing: null },
+        ],
+      }),
+    );
+    expect(draft.stops.map((s) => s.timing)).toEqual(['after', 'before', undefined]);
+    expect('timing' in draft.stops[2]!).toBe(false);
+  });
+
   it('明日の計画は、明日の日付にする。終了が開始より前なら翌日', () => {
     const draft = draftOf(
       intent({ date: 'tomorrow', errands: [errand({ startTime: '23:00', endTime: '01:00' })] }),
@@ -621,6 +635,50 @@ describe('applyRevision（修正の反映）', () => {
     const draft = draftOf(intent({ mode: 'car', stops: [] }));
     applyRevision(draft, intent({ mode: null, errands: [], stops: [] }));
     expect(draft.mode).toBe('car');
+  });
+
+  it('立寄りの前後の指定（timing）：返された指定で書き換え、null なら元のまま。新しい立寄りにも付く', () => {
+    const draft = draftOf(
+      intent({
+        stops: [
+          { ...stop(), timing: 'after' },
+          { ...stop('drugstore'), timing: 'after' },
+        ],
+      }),
+    );
+    const [first, second] = draft.stops.map((s) => s.id);
+    applyRevision(
+      draft,
+      intent({
+        errands: [],
+        stops: [
+          { ...stop(), id: first, timing: 'before' },
+          // AI が前後の指定を写さなかった（null）ときは、消さない
+          { ...stop('drugstore'), id: second, timing: null },
+          { ...stop('bakery'), timing: 'before' },
+          { ...stop('home_center'), timing: null },
+        ],
+      }),
+    );
+    expect(draft.stops.map((s) => [s.category, s.timing])).toEqual([
+      ['supermarket', 'before'],
+      ['drugstore', 'after'],
+      ['bakery', 'before'],
+      ['home_center', undefined],
+    ]);
+  });
+
+  it('以前の形の下書き（立寄りに timing が無い）も、そのまま修正できる', () => {
+    const draft = draftOf();
+    expect(draft.stops[0]).not.toHaveProperty('timing');
+    const id = draft.stops[0]!.id;
+    applyRevision(
+      draft,
+      intent({ errands: [], stops: [{ ...stop('drugstore'), id, timing: null }] }),
+    );
+    expect(draft.stops).toEqual([
+      { id, category: 'drugstore', chain: undefined, perishable: false, selected: true },
+    ]);
   });
 
   it('5件を超えたら、開始の早い順に5件を残し、注意に入れる', () => {

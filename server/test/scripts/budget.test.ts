@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { costUsd, createBudget, estimate, TOKEN_ESTIMATE } from '../../scripts/verify/budget.js';
+import {
+  costUsd,
+  createBudget,
+  estimate,
+  estimateSplitPlan,
+  TOKEN_ESTIMATE,
+} from '../../scripts/verify/budget.js';
 import { MODELS, selectModels } from '../../scripts/verify/models.js';
 
 const price = { input: 3, output: 15 };
@@ -10,13 +16,30 @@ describe('費用の計算', () => {
     expect(costUsd(price, { inputTokens: 2000, outputTokens: 1000 })).toBeCloseTo(0.021, 10);
   });
 
+  it('分けた構成の1計画の見積もりは、読み取りを読み取りのモデルの単価、判断を判断のモデルの単価で出す', () => {
+    const read = { id: 'a', label: 'A', price, role: 'baseline' as const };
+    const decide = {
+      id: 'b',
+      label: 'B',
+      price: { input: 1.1, output: 5.5 },
+      role: 'reference' as const,
+    };
+    const expected =
+      costUsd(read.price, TOKEN_ESTIMATE.interpret) + costUsd(decide.price, TOKEN_ESTIMATE.decide);
+    expect(estimateSplitPlan(read, decide)).toBeCloseTo(expected, 12);
+    // 同じモデルどうしなら、そのモデルだけの1計画と同じ。分けると、その間になる
+    const all = (m: typeof read | typeof decide) => estimateSplitPlan(m, m);
+    expect(estimateSplitPlan(read, decide)).toBeLessThan(all(read));
+    expect(estimateSplitPlan(read, decide)).toBeGreaterThan(all(decide));
+  });
+
   it('見積もりは、1モデルあたりの呼び出し数 × 想定トークン × 単価', () => {
     const models = [
       { id: 'a', label: 'A', price, role: 'baseline' as const },
       { id: 'b', label: 'B', price: { input: 0.3, output: 1.5 }, role: 'candidate' as const },
     ];
     const result = estimate(models, { interpret: 10, decide: 5, patch: 2 });
-    const input = 10 * 3500 + 5 * 3500 + 2 * 800;
+    const input = 10 * 3500 + 5 * 3500 + 2 * 1500;
     const output = 10 * 400 + 5 * 600 + 2 * 100;
     expect(result.perModel[0]).toEqual({
       id: 'a',
@@ -27,7 +50,7 @@ describe('費用の計算', () => {
     });
     expect(result.perModel[1]!.usd).toBeCloseTo(result.perModel[0]!.usd / 10, 10);
     expect(result.totalUsd).toBeCloseTo(result.perModel[0]!.usd * 1.1, 10);
-    expect(TOKEN_ESTIMATE.patch).toEqual({ inputTokens: 800, outputTokens: 100 });
+    expect(TOKEN_ESTIMATE.patch).toEqual({ inputTokens: 1500, outputTokens: 100 });
   });
 });
 

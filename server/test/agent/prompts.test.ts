@@ -23,6 +23,48 @@ describe('Interpretation（読み取りの出力）', () => {
     expect(Interpretation.parse(interpretation)).toEqual(interpretation);
   });
 
+  it('立寄りの前後の指定（timing）：before・after はそのまま。欠け・空文字・知らない値は null で受ける（読み取りを失敗させない）', () => {
+    const withTiming = (timing: unknown) => ({
+      ...interpretation,
+      stops: [{ ...SUPERMARKET, timing }],
+    });
+    for (const timing of ['before', 'after', null]) {
+      expect(Interpretation.parse(withTiming(timing)).stops[0]?.timing).toBe(timing);
+    }
+    for (const timing of ['later', '', 'none', 'その前に', 1, undefined]) {
+      const parsed = Interpretation.safeParse(withTiming(timing));
+      expect(parsed.success, String(timing)).toBe(true);
+      expect(parsed.data?.stops[0]?.timing, String(timing)).toBeNull();
+    }
+    // キーそのものが無い出力
+    const withoutKey = Object.fromEntries(
+      Object.entries(SUPERMARKET).filter(([key]) => key !== 'timing'),
+    );
+    const parsed = Interpretation.parse({ ...interpretation, stops: [withoutKey] });
+    expect(parsed.stops[0]).toMatchObject({ category: 'supermarket', timing: null });
+    // ほかの項目の形の不一致は、いままでどおり受け入れない
+    expect(
+      Interpretation.safeParse({ ...interpretation, stops: [{ ...withoutKey, category: 'x' }] })
+        .success,
+    ).toBe(false);
+  });
+
+  it('ツールの定義（JSON Schema）では、timing は必須のままで、選べる値（before・after・null）が出る', () => {
+    type Node = {
+      required?: string[];
+      properties?: Record<string, Node>;
+      items?: Node;
+      anyOf?: { enum?: string[]; type?: string }[];
+    };
+    const schema = z.toJSONSchema(Interpretation, { io: 'input' }) as unknown as Node;
+    const stop = schema.properties?.stops?.items;
+    expect(stop?.required).toContain('timing');
+    expect(stop?.properties?.timing?.anyOf).toEqual([
+      { type: 'string', enum: ['before', 'after'] },
+      { type: 'null' },
+    ]);
+  });
+
   it('上限を超えた件数・文字数は、切り詰めて受け入れる', () => {
     const parsed = Interpretation.parse({
       ...interpretation,
@@ -157,6 +199,67 @@ describe('AI の呼び出しの定義', () => {
       const schema = z.toJSONSchema(call.schema, { io: 'input' });
       expect(schema).toMatchObject({ type: 'object' });
     }
+  });
+
+  it('項目の決まりは system にだけ書く（ツールの定義に説明を重ねて書かない。入力トークンを増やさないため）', () => {
+    for (const call of calls) {
+      const schema = JSON.stringify(z.toJSONSchema(call.schema, { io: 'input' }));
+      expect(schema).not.toContain('"description"');
+    }
+  });
+
+  it('指示に、読み違いやすい場合の例がある（位置の言葉＋一般名詞・家を出る時刻・店の種類・値を写さない）', () => {
+    const [interpret, patch] = calls.map((c) => c.system);
+    expect(interpret).toMatch(/placeIsSpecific：.*false（歯医者、駅前の皮膚科/);
+    expect(interpret).toMatch(/家を出る時刻なので、startTime は null/);
+    expect(interpret).toMatch(
+      /日用品・薬は drugstore.*convenience は「コンビニ」と書かれたときだけ/,
+    );
+    expect(patch).toMatch(/place は null、startTime は 18:00/);
+    expect(patch).toMatch(/「歯医者」「駅前の皮膚科」のように決まらない呼び方は false/);
+  });
+
+  it('拒否は、外出の計画と関係のない入力・不適切な入力だけ。条件の付いた買い物だけの入力は拒否しない', () => {
+    const interpret = calls[0]!.system;
+    // 既存の基準は、そのまま
+    expect(interpret).toContain(
+      'rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。',
+    );
+    expect(interpret).toMatch(
+      /不適切でなければ、買い物だけの入力や、店に条件.*が付いた買い物は、外出の計画なので false（条件は読み取らず/,
+    );
+  });
+
+  it('店の種類（category）：パン屋と食事も挙げ、どれにも当たらないときだけ other にする', () => {
+    // other でチェーン名の無い立寄りは、店を探さない（lookup.ts）ので、計画から外れる
+    const interpret = calls[0]!.system;
+    const line = interpret.split('\n').find((l) => l.startsWith('- category：')) ?? '';
+    for (const category of ['drugstore', 'supermarket', 'home_center', 'restaurant', 'bakery']) {
+      expect(line, category).toContain(category);
+    }
+    expect(line).toContain('食事は restaurant、パン屋は bakery。');
+    expect(line).toContain('convenience は「コンビニ」と書かれたときだけ');
+    expect(line).toContain('どれにも当たらなければ other');
+    expect(line).not.toContain('ほかは other');
+  });
+
+  it('指示の長さを、決めた範囲に収める（入力トークンは、文字数にほぼ比例して増える）', () => {
+    const [interpret, patch] = calls.map((c) => c.system.length);
+    // 守りの文（ai.ts が足す）は含まない。2026-12 の変更前は、読み取り 1476 文字・差分 244 文字
+    expect(interpret).toBeLessThanOrEqual(1900);
+    expect(patch).toBeLessThanOrEqual(400);
+  });
+
+  it('前後の指定（timing）を、読み取りの指示で読ませ、判断の指示でそのとおりに置かせる', () => {
+    const [interpret, , decide] = calls.map((c) => c.system);
+    expect(interpret).toMatch(/timing：.*before（「その前に」.*after（「そのあと」.*「帰りに」/);
+    expect(interpret).toMatch(/件名・場所・時刻・店の種類・timing/);
+    expect(decide).toMatch(
+      /timing が before の買い物は when を before に、after の買い物は when を after に/,
+    );
+    // どの用事の前後かは、決めつけない（用事が2件以上のとき、最初・最後の用事に寄せない）
+    expect(decide).toMatch(/どの用事の前後かは、用事の並びと時間の余裕から選びます/);
+    expect(decide).not.toMatch(/最初の用事の前に、after の買い物は最後の用事の後/);
   });
 
   it('判断の指示は、テンプレートの全スロットを順番どおりに挙げる', () => {

@@ -112,6 +112,15 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
     if (stops.perishable !== undefined && perishable !== stops.perishable) {
       add('other', stops.perishable ? '生鮮品の印が無い' : '生鮮品の印がある');
     }
+    if (stops.timing !== undefined) {
+      const others = actual.stops.map((s) => s.timing).filter((t) => t !== stops.timing);
+      if (others.length > 0) {
+        add(
+          'other',
+          `立寄りの前後の指定が ${shown(stops.timing)} でない（${others.map(shown).join('、')}）`,
+        );
+      }
+    }
     const items = actual.stops.flatMap((s) => s.items);
     for (const group of stops.itemsInclude ?? []) {
       if (!items.some((item) => group.some((part) => item.includes(part)))) {
@@ -164,6 +173,13 @@ export function gradeDecide(actual: Decisions, data: DecideData, expect: DecideE
   for (const [stopId, when] of Object.entries(expect.when ?? {})) {
     const got = picked(stopId)[0]?.when;
     if (got !== when) add(`立寄り ${stopId} が ${when} でない（${got ?? '選択なし'}）`);
+  }
+  for (const [stopId, anchor] of Object.entries(expect.anchor ?? {})) {
+    const choice = picked(stopId)[0];
+    const got = choice && candidates.get(`${choice.stopId}/${choice.candidate}`)?.anchor;
+    if (got !== anchor) {
+      add(`立寄り ${stopId} の場所が ${anchor} の近くでない（${got ?? '選択なし'}）`);
+    }
   }
   const chosen = actual.stopovers.flatMap((s) => {
     const candidate = candidates.get(`${s.stopId}/${s.candidate}`);

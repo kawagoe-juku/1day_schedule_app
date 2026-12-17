@@ -1,0 +1,377 @@
+import { describe, expect, it } from 'vitest';
+import {
+  isVaguePlace,
+  normalizeInterpretation,
+  normalizePatch,
+  settleStopover,
+} from '../../src/agent/normalize.js';
+import { Interpretation } from '../../src/agent/prompts.js';
+import { CASES } from '../../scripts/verify/cases.js';
+import { gradeInterpret, gradePatch } from '../../scripts/verify/grade.js';
+import { errand, intent } from '../helpers/agent-fakes.js';
+
+const parsed = (errands: unknown[]) => Interpretation.parse(intent({ errands, stops: [] }));
+const caseOf = (id: string) => CASES.find((c) => c.id === id)!;
+
+describe('isVaguePlace（1か所に決まらない呼び方）', () => {
+  it('位置の言葉＋の＋語、一般名詞だけの場所が当たる', () => {
+    for (const place of [
+      '駅前の内科',
+      '近所のスーパー',
+      '近くのカフェ',
+      '最寄りの駅',
+      'いつもの店',
+      '歯医者',
+      '内科',
+      '会社',
+      '駅',
+      '保育園',
+      ' 歯医者 ',
+    ]) {
+      expect(isVaguePlace(place), place).toBe(true);
+    }
+  });
+
+  it('実名・駅名・住所・地名は当たらない', () => {
+    for (const place of [
+      '東京駅',
+      '駅前歯科クリニック',
+      '渋谷駅前のさくら歯科',
+      'さくら歯科',
+      '千代田区丸の内1-9-1',
+      '東京ドーム',
+      '池袋',
+      '品川保育園',
+      '近所',
+    ]) {
+      expect(isVaguePlace(place), place).toBe(false);
+    }
+  });
+});
+
+describe('normalizeInterpretation（読み取りの出力）', () => {
+  it('1か所に決まらない呼び方の場所は、固有の場所の印を false にする', () => {
+    const out = normalizeInterpretation(
+      parsed([
+        errand({ place: '駅前の内科', placeIsSpecific: true }),
+        errand({ place: '歯医者', placeIsSpecific: true }),
+      ]),
+    );
+    expect(out.errands.map((e) => e.placeIsSpecific)).toEqual([false, false]);
+    // 場所の文字列・ほかの項目は変えない
+    expect(out.errands.map((e) => e.place)).toEqual(['駅前の内科', '歯医者']);
+    expect(out.errands[0]).toMatchObject({ title: '待ち合わせ', startTime: '13:00' });
+  });
+
+  it('実名・住所の印は、そのまま。false を true にはしない', () => {
+    const input = parsed([
+      errand({ place: '東京駅', placeIsSpecific: true }),
+      errand({ place: '駅前歯科クリニック', placeIsSpecific: true }),
+      errand({ place: '千代田区丸の内1-9-1', placeIsSpecific: true }),
+      errand({ place: '東京駅', placeIsSpecific: false }),
+      errand({ place: null, placeIsSpecific: false }),
+    ]);
+    expect(normalizeInterpretation(input)).toEqual(input);
+  });
+
+  it('場所が無いのに固有の印が付いていたら、false にする', () => {
+    const out = normalizeInterpretation(parsed([errand({ place: null, placeIsSpecific: true })]));
+    expect(out.errands[0]?.placeIsSpecific).toBe(false);
+  });
+
+  it('Haiku 4.5 の実際の出力（ST-124：「駅前の内科」を固有と判定）が、期待値で問題 0 件になる', () => {
+    const raw = Interpretation.parse({
+      rejected: false,
+      date: 'today',
+      mode: 'train',
+      errands: [
+        errand({
+          title: '駅前の内科',
+          place: '駅前の内科',
+          placeIsSpecific: true,
+          startTime: '10:00',
+          endTime: null,
+        }),
+      ],
+      stops: [
+        {
+          id: null,
+          category: 'drugstore',
+          chain: null,
+          perishable: false,
+          timing: 'after',
+          items: ['薬'],
+        },
+      ],
+      removedIds: [],
+      shoppingTime: null,
+      assumptions: [],
+    });
+    const { expect: want } = caseOf('ST-124').interpret!;
+    expect(gradeInterpret(raw, want)).toEqual([
+      { field: 'place', message: '用事1：固有の場所と判定している' },
+    ]);
+    expect(gradeInterpret(normalizeInterpretation(raw), want)).toEqual([]);
+  });
+});
+
+describe('normalizePatch（差分の読み取りの出力）', () => {
+  const current = { place: '新宿駅', startTime: '09:00', endTime: '10:00' };
+
+  it('用事のいまの値と同じ場所・開始・終了は、null にする', () => {
+    expect(
+      normalizePatch(current, {
+        place: '新宿駅',
+        placeIsSpecific: true,
+        startTime: '09:00',
+        endTime: '10:00',
+      }),
+    ).toEqual({ place: null, placeIsSpecific: false, startTime: null, endTime: null });
+  });
+
+  it('違う値は残す（言い換えた場所も、そのまま）', () => {
+    const patch = {
+      place: 'JR新宿駅',
+      placeIsSpecific: true,
+      startTime: '15:00',
+      endTime: '16:30',
+    };
+    expect(normalizePatch(current, patch)).toEqual(patch);
+    // 用事に値が無い項目は、何も消さない
+    expect(normalizePatch({ place: null, startTime: null, endTime: null }, patch)).toEqual(patch);
+  });
+
+  it('残った場所が、1か所に決まらない呼び方なら、固有の印を false にする', () => {
+    expect(
+      normalizePatch(current, {
+        place: '駅前の内科',
+        placeIsSpecific: true,
+        startTime: null,
+        endTime: null,
+      }),
+    ).toMatchObject({ place: '駅前の内科', placeIsSpecific: false });
+  });
+
+  it('Haiku 4.5 の実際の出力（PT-1・PT-2：用事の値を写した）が、期待値で問題 0 件になる', () => {
+    const outputs = {
+      'PT-1': { place: '新宿駅', placeIsSpecific: true, startTime: '15:00', endTime: null },
+      'PT-2': {
+        place: '渋谷駅前のさくら歯科',
+        placeIsSpecific: true,
+        startTime: '09:00',
+        endTime: null,
+      },
+    };
+    for (const [id, raw] of Object.entries(outputs)) {
+      const { input, expect: want } = caseOf(id).patch!;
+      expect(gradePatch(raw, want), id).toHaveLength(1);
+      const settled = normalizePatch(input.errand as Parameters<typeof normalizePatch>[0], raw);
+      expect(gradePatch(settled, want), id).toEqual([]);
+    }
+  });
+});
+
+describe('settleStopover（立寄りの候補と前後を決める）', () => {
+  type When = 'before' | 'after';
+  const both: When[] = ['before', 'after'];
+  const option = (candidate: string, anchor: string, when: When[] = both) => ({
+    candidate,
+    anchor,
+    when,
+  });
+  /** 自宅の近く・最初の用事（e1）の近く・最後の用事（e2）の近く */
+  const candidates = [option('c1', 'home'), option('c2', 'e1'), option('c3', 'e2')];
+  const settle = (
+    stop: { perishable?: boolean; timing?: When | null },
+    choice: { candidate: string; when: When } | undefined,
+    list = candidates,
+  ) =>
+    settleStopover({
+      stop: { perishable: false, ...stop },
+      choice,
+      candidates: list,
+      firstId: 'e1',
+      lastId: 'e2',
+    });
+  const placed = (result: ReturnType<typeof settle>) =>
+    result && [result.picked.candidate, result.when, result.unmet];
+
+  it('前後の指定が無く、生鮮品でもなければ、AI の選択をそのまま使う', () => {
+    for (const timing of [null, undefined]) {
+      expect(placed(settle({ timing }, { candidate: 'c2', when: 'before' }))).toEqual([
+        'c2',
+        'before',
+        undefined,
+      ]);
+      expect(placed(settle({ timing }, { candidate: 'c3', when: 'after' }))).toEqual([
+        'c3',
+        'after',
+        undefined,
+      ]);
+    }
+  });
+
+  it('候補に無い番号・選ばれなかった立寄りは最初の候補に、その候補で寄れない前後は寄れるほうにする', () => {
+    expect(placed(settle({}, { candidate: 'c99', when: 'before' }))).toEqual([
+      'c1',
+      'before',
+      undefined,
+    ]);
+    expect(placed(settle({}, undefined))).toEqual(['c1', 'after', undefined]);
+    const morning = [option('c1', 'home', ['before'])];
+    expect(placed(settle({}, { candidate: 'c1', when: 'after' }, morning))).toEqual([
+      'c1',
+      'before',
+      undefined,
+    ]);
+    expect(settle({}, { candidate: 'c1', when: 'after' }, [])).toBeNull();
+  });
+
+  it('timing=after：AI が用事の前に置いても、同じ候補で後に寄れれば、後にする', () => {
+    // 自宅の近く（帰宅の前）・最後の用事の近く（用事の後）
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c1', when: 'before' }))).toEqual([
+      'c1',
+      'after',
+      undefined,
+    ]);
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c3', when: 'before' }))).toEqual([
+      'c3',
+      'after',
+      undefined,
+    ]);
+    // すでに後なら、そのまま
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c3', when: 'after' }))).toEqual([
+      'c3',
+      'after',
+      undefined,
+    ]);
+  });
+
+  it('用事が2件以上でも、AI の前後が指定と同じ向きなら、候補を替えない（最初・最後の用事に寄せない）', () => {
+    // 「10時に歯医者、そのあとドラッグストア、19時から飲み会」：最初の用事（e1）の後は、文のとおり
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'after' }))).toEqual([
+      'c2',
+      'after',
+      undefined,
+    ]);
+    // 「19時から飲み会、その前にドラッグストア」：最後の用事（e2）の前も、文のとおり
+    expect(placed(settle({ timing: 'before' }, { candidate: 'c3', when: 'before' }))).toEqual([
+      'c3',
+      'before',
+      undefined,
+    ]);
+    // 最後の用事の後に寄れる店が無くても（閉店）、向きが合っていれば、そのまま。守れなかった扱いにしない
+    const closed = [
+      option('c1', 'home', ['before']),
+      option('c2', 'e1'),
+      option('c3', 'e2', ['before']),
+    ];
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'after' }, closed))).toEqual(
+      ['c2', 'after', undefined],
+    );
+  });
+
+  it('向きが逆なら、同じ候補で前後だけ替える（同じ店、同じ用事の反対側）', () => {
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c3', when: 'before' }))).toEqual([
+      'c3',
+      'after',
+      undefined,
+    ]);
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'before' }))).toEqual([
+      'c2',
+      'after',
+      undefined,
+    ]);
+    expect(placed(settle({ timing: 'before' }, { candidate: 'c2', when: 'after' }))).toEqual([
+      'c2',
+      'before',
+      undefined,
+    ]);
+    expect(placed(settle({ timing: 'before' }, { candidate: 'c1', when: 'after' }))).toEqual([
+      'c1',
+      'before',
+      undefined,
+    ]);
+  });
+
+  it('同じ候補で寄れなければ、別の候補に替える：同じ場所 → 最初・最後の用事の側 → 寄れるもの', () => {
+    // 同じ場所（e1 の近く）に、後に寄れる別の店がある
+    const sameAnchor = [
+      option('c1', 'home'),
+      option('c2', 'e1', ['before']),
+      option('c3', 'e1'),
+      option('c4', 'e2'),
+    ];
+    expect(
+      placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'before' }, sameAnchor)),
+    ).toEqual(['c3', 'after', undefined]);
+    // 同じ場所には無い：after は、帰宅の前・最後の用事の後を先に探す
+    const list = [option('c1', 'home', ['before']), option('c2', 'e1'), option('c3', 'e2')];
+    expect(placed(settle({ timing: 'after' }, { candidate: 'c1', when: 'before' }, list))).toEqual([
+      'c3',
+      'after',
+      undefined,
+    ]);
+    // before は、出発してすぐ・最初の用事の前を先に探す
+    const early = [option('c1', 'home', ['after']), option('c2', 'e2'), option('c3', 'e1')];
+    expect(placed(settle({ timing: 'before' }, { candidate: 'c1', when: 'after' }, early))).toEqual(
+      ['c3', 'before', undefined],
+    );
+    // どちらの側にも無ければ、指定の前後で寄れるもの
+    const middle = [
+      option('c1', 'home', ['after']),
+      option('c2', 'e2'),
+      option('c3', 'e1', ['after']),
+    ];
+    expect(
+      placed(settle({ timing: 'before' }, { candidate: 'c1', when: 'after' }, middle)),
+    ).toEqual(['c2', 'before', undefined]);
+  });
+
+  it('指定の前後で寄れる候補が無ければ、AI の選択のままにして、守れなかったことを返す', () => {
+    const morning = [option('c1', 'home', ['before']), option('c2', 'e1', ['before'])];
+    expect(
+      placed(settle({ timing: 'after' }, { candidate: 'c2', when: 'before' }, morning)),
+    ).toEqual(['c2', 'before', 'timing']);
+    const evening = [option('c1', 'home', ['after']), option('c3', 'e2', ['after'])];
+    expect(
+      placed(settle({ timing: 'before' }, { candidate: 'c3', when: 'after' }, evening)),
+    ).toEqual(['c3', 'after', 'timing']);
+  });
+
+  it('生鮮品は、いままでどおり帰宅の近くにする。前後の指定（before）があっても、生鮮品の決まりを優先する', () => {
+    for (const timing of [null, 'before', 'after'] as const) {
+      expect(
+        placed(settle({ perishable: true, timing }, { candidate: 'c2', when: 'before' })),
+      ).toEqual(['c1', 'after', undefined]);
+      expect(
+        placed(settle({ perishable: true, timing }, { candidate: 'c3', when: 'before' })),
+      ).toEqual(['c3', 'after', undefined]);
+    }
+    // 後に寄れる候補が無ければ、前のまま（生鮮品の注意を出す側に知らせる）
+    const morning = [option('c1', 'home', ['before'])];
+    expect(
+      placed(
+        settle(
+          { perishable: true, timing: 'before' },
+          { candidate: 'c1', when: 'before' },
+          morning,
+        ),
+      ),
+    ).toEqual(['c1', 'before', 'perishable']);
+  });
+
+  it('場所へ行く用事が無い（買い物だけ）ときは、生鮮品の決まりは掛けず、前後の指定は自宅の近くの候補で見る', () => {
+    const home = [option('c1', 'home')];
+    const only = (stop: { perishable?: boolean; timing?: When | null }, when: When) =>
+      placed(
+        settleStopover({
+          stop: { perishable: false, ...stop },
+          choice: { candidate: 'c1', when },
+          candidates: home,
+        }),
+      );
+    expect(only({ perishable: true }, 'before')).toEqual(['c1', 'before', undefined]);
+    expect(only({ timing: 'after' }, 'before')).toEqual(['c1', 'after', undefined]);
+  });
+});

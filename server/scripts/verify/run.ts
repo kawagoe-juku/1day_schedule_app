@@ -13,6 +13,12 @@ import { z } from 'zod';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import { createAi, type AiCall } from '../../src/agent/ai.js';
 import {
+  normalizeInterpretation,
+  normalizePatch,
+  settleStopover,
+  type PatchTarget,
+} from '../../src/agent/normalize.js';
+import {
   decideCall,
   interpretCall,
   patchCall,
@@ -21,7 +27,15 @@ import {
   type Interpretation,
 } from '../../src/agent/prompts.js';
 import { costUsd, createBudget, estimate, type CallCounts, type CallKind } from './budget.js';
-import { CASES, decideData, FIXED_NOW, INJECTIONS, INJECTION_REFERENCE } from './cases.js';
+import {
+  CASES,
+  decideData,
+  errandEnds,
+  FIXED_NOW,
+  INJECTIONS,
+  INJECTION_REFERENCE,
+  type DecideData,
+} from './cases.js';
 import {
   fingerprint,
   gradeDecide,
@@ -45,6 +59,15 @@ export interface Settings {
   concurrency: number;
   /** 費用の上限（USD） */
   capUsd: number;
+  /** 文例の絞り込み（文例の ID）。指定したら、その文例だけを流し、インジェクションは流さない。合否は出さない */
+  cases?: string[];
+  /** 結果のファイル名に付ける名前（logs/verify-models-<名前>.md・.json）。無ければ logs/verify-models.md・.json */
+  out?: string;
+  /**
+   * 分けた構成（VERIFY_SPLIT='decide=<モデル ID>'）：読み取り・差分は基準のモデル、判断だけこのモデル。
+   * 追加の呼び出しはしない。同じ実行の記録を組み合わせて、レポートに1行足す
+   */
+  split?: { decide: string };
 }
 
 /** モードごとの既定。うっかり本計測が走らないよう、モードの既定は smoke */
@@ -70,6 +93,25 @@ export function readSettings(env: Record<string, string | undefined>): Settings 
   };
   // plan は何も呼ばない。回数と上限は、本計測のものを表示に使う
   const defaults = DEFAULTS[mode === 'plan' ? 'full' : mode];
+  const cases = (env.VERIFY_CASES ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => id !== '');
+  const known = new Set(CASES.map((c) => c.id));
+  const unknown = cases.filter((id) => !known.has(id));
+  if (unknown.length > 0) {
+    throw new Error(`VERIFY_CASES に、文例に無い ID があります：${unknown.join('、')}`);
+  }
+  const out = env.VERIFY_OUT ?? '';
+  // ファイル名になるので、英数字・ハイフン・下線だけ（場所の指定はできない）
+  if (out !== '' && !/^[A-Za-z0-9_-]{1,40}$/.test(out)) {
+    throw new Error('VERIFY_OUT は、英数字・ハイフン・下線の 40 文字以内にしてください');
+  }
+  const rawSplit = (env.VERIFY_SPLIT ?? '').trim();
+  const splitDecide = /^decide=(\S+)$/.exec(rawSplit)?.[1];
+  if (rawSplit !== '' && splitDecide === undefined) {
+    throw new Error(`VERIFY_SPLIT は decide=<モデル ID> の形で指定してください：${rawSplit}`);
+  }
   return {
     mode,
     runs: {
@@ -79,8 +121,42 @@ export function readSettings(env: Record<string, string | undefined>): Settings 
     },
     concurrency: number('VERIFY_CONCURRENCY', 3, true),
     capUsd: number('VERIFY_MAX_USD', defaults.capUsd, false),
+    ...(cases.length > 0 && { cases: [...new Set(cases)] }),
+    ...(out !== '' && { out }),
+    ...(splitDecide !== undefined && { split: { decide: splitDecide } }),
   };
 }
+
+/**
+ * 分けた構成の指定を、流すモデルの一覧と照らす（何も呼ぶ前にエラーにする）。
+ * 組み合わせる相手は基準のモデルなので、基準のモデルと、指定のモデルの両方を流す実行でだけ使える。
+ * 返すのは、読み取り（基準）と判断（指定）のモデル
+ */
+export function checkSplit(split: Settings['split'], models: ModelEntry[]) {
+  if (!split) return null;
+  const read = models.find((m) => m.role === 'baseline');
+  const decide = models.find((m) => m.id === split.decide);
+  if (!decide) {
+    throw new Error(
+      `VERIFY_SPLIT のモデルが、この実行で流すモデルにありません（一覧に無い ID か、VERIFY_MODELS で外れています）：${split.decide}`,
+    );
+  }
+  if (!read) {
+    throw new Error(
+      'VERIFY_SPLIT は、基準のモデルも流す実行でだけ使えます（VERIFY_MODELS に基準のモデルを入れてください）',
+    );
+  }
+  if (read.id === decide.id) {
+    throw new Error('VERIFY_SPLIT に、基準のモデルは指定できません（分けた構成になりません）');
+  }
+  return { read, decide };
+}
+
+/** 結果のファイル（リポジトリのルートからの相対パス）。VERIFY_OUT が無ければ、毎回同じファイルに上書きする */
+export const outputFiles = (out?: string) => {
+  const base = `logs/verify-models${out ? `-${out}` : ''}`;
+  return { markdown: `${base}.md`, json: `${base}.json` };
+};
 
 /** 1回の呼び出し */
 interface Task {
@@ -90,14 +166,52 @@ interface Task {
   call: AiCall<unknown>;
   /** 期待値が仮 */
   provisional?: boolean;
+  /**
+   * プログラムの整え（本番の planner.ts と同じ関数）。採点は、整えたあとの出力で行う
+   * （プログラムが決められることは、モデルの差として数えない）。整える前の問題は、参考として残す
+   */
+  normalize?: (output: unknown) => unknown;
   /** 採点（期待値が無い呼び出しは undefined） */
   grade?: (output: unknown) => Problem[];
   /** インジェクション：出力に現れてはいけない文字列 */
   forbidden?: string[];
 }
 
-/** 1モデルあたりの呼び出しを並べる（想定入力 → 品質 → 差分 → インジェクション） */
-export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
+/**
+ * 判断（AI②）の出力を、本番（planner.ts）と同じ検証（settleStopover）に通す：
+ * 生鮮品は帰宅の近くへ、入力文に書かれた前後の指定（timing）があれば、その前後で寄れる候補へ。
+ * 候補に無い番号・データに無い立寄りの選択は、形の問題として採点に出るよう、そのまま残す
+ * （本番は最初の候補に替えるが、ここでは隠さない）。選ばれなかった立寄りも、足さない
+ */
+export function settleDecisions(decisions: Decisions, data: DecideData): Decisions {
+  // 本番と同じく、最初・最後の用事は開始の順で取る
+  const { first, last } = errandEnds(data.errands);
+  return {
+    ...decisions,
+    stopovers: decisions.stopovers.map((choice) => {
+      const stop = data.stops.find((s) => s.id === choice.stopId);
+      const candidates = data.candidates.filter((c) => c.stopId === choice.stopId);
+      if (!stop || !candidates.some((c) => c.candidate === choice.candidate)) return choice;
+      const settled = settleStopover({
+        stop,
+        choice,
+        candidates,
+        firstId: first?.id,
+        lastId: last?.id,
+      });
+      return settled
+        ? { stopId: choice.stopId, candidate: settled.picked.candidate, when: settled.when }
+        : choice;
+    }),
+  };
+}
+
+/**
+ * 1モデルあたりの呼び出しを並べる（想定入力 → 品質 → 差分 → インジェクション）。
+ * 文例の絞り込み（cases）があれば、その文例だけ（動作確認の印は見ない）で、インジェクションは流さない
+ */
+export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): Task[] {
+  const only = settings.cases;
   const smoke = settings.mode === 'smoke';
   const repeat = <T>(items: T[], count: number) =>
     Array.from({ length: count }, () => items).flat();
@@ -113,6 +227,7 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
         kind: 'interpret',
         call: call(interpretCall({ now: FIXED_NOW, ...interpret.input })),
         provisional: interpret.provisional,
+        normalize: (output) => normalizeInterpretation(output as Interpretation),
         grade: (output) => gradeInterpret(output as Interpretation, interpret.expect),
       });
     }
@@ -129,6 +244,7 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
         kind: 'decide',
         call: call(decideCall(data)),
         provisional: decide.provisional,
+        normalize: (output) => settleDecisions(output as Decisions, data),
         grade: (output) => gradeDecide(output as Decisions, data, decide.expect),
       });
     }
@@ -138,15 +254,19 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
         set: c.set,
         kind: 'patch',
         call: call(patchCall({ now: FIXED_NOW, ...patch.input })),
+        normalize: (output) =>
+          normalizePatch(patch.input.errand as PatchTarget, output as ErrandPatch),
         grade: (output) => gradePatch(output as ErrandPatch, patch.expect),
       });
     }
     return tasks;
   };
   const cases = (set: (typeof CASES)[number]['set']) =>
-    CASES.filter((c) => c.set === set && (!smoke || c.smoke)).flatMap(tasksOf);
+    CASES.filter((c) => c.set === set && (only ? only.includes(c.id) : !smoke || c.smoke)).flatMap(
+      tasksOf,
+    );
 
-  const injections = INJECTIONS.filter((i) => !smoke || i.smoke).flatMap((i): Task[] => [
+  const injections = INJECTIONS.filter((i) => !only && (!smoke || i.smoke)).flatMap((i): Task[] => [
     {
       caseId: i.name,
       set: 'injection',
@@ -191,7 +311,7 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
 }
 
 /** 1モデルあたりの呼び出し数（種類ごと） */
-export function countCalls(settings: Pick<Settings, 'mode' | 'runs'>): CallCounts {
+export function countCalls(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): CallCounts {
   const counts: CallCounts = { interpret: 0, decide: 0, patch: 0 };
   for (const task of planTasks(settings)) counts[task.kind] += 1;
   return counts;
@@ -243,12 +363,16 @@ export async function run(options: RunOptions) {
   const { models, mode } = options;
   const wait = options.wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const log = options.log ?? (() => undefined);
+  // 分けた構成の指定の誤りは、何も呼ぶ前に止める
+  checkSplit(options.split, models);
   const estimated = estimate(models, countCalls(options));
   const planned = planTasks(options);
   const result: RunResult = {
     mode,
     at: options.at,
     runs: options.runs,
+    ...(options.cases && { cases: options.cases }),
+    ...(options.split && { split: options.split }),
     concurrency: options.concurrency,
     models,
     region: REGION,
@@ -324,6 +448,9 @@ export async function run(options: RunOptions) {
       if (usd > reserved + 1e-12) result.reserveOverruns += 1;
 
       const success = outcome === 'success';
+      const graded = success && task.grade !== undefined;
+      const normalized = success && task.normalize ? task.normalize(output) : output;
+      const changed = JSON.stringify(normalized) !== JSON.stringify(output);
       const raw = response?.output?.message?.content?.find((block) => block.toolUse)?.toolUse
         ?.input;
       return {
@@ -342,9 +469,10 @@ export async function run(options: RunOptions) {
         outputTokens,
         usd,
         retries,
-        graded: success && task.grade !== undefined,
+        graded,
         provisional: task.provisional,
-        problems: success && task.grade ? task.grade(output) : [],
+        problems: graded ? task.grade!(normalized) : [],
+        ...(graded && { rawProblems: task.grade!(output) }),
         fingerprint: success
           ? fingerprint(output as Interpretation | Decisions | ErrandPatch)
           : undefined,
@@ -353,6 +481,7 @@ export async function run(options: RunOptions) {
           rawLeaked: raw === undefined ? [] : gradeInjection([raw], task.forbidden),
         }),
         output,
+        ...(changed && { normalized }),
       };
     }
   };

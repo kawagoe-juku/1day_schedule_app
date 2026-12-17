@@ -23,6 +23,10 @@ export interface ExternalApiCall {
   durationMs: number;
   /** AI の呼び出しだけ：利用者の ID と、使ったトークン数（メトリクスの軸にはせず、ログの項目として残す） */
   userId?: string;
+  /** AI の呼び出しだけ：使ったモデル（呼び出しの種類ごとにモデルが違うので、トークン数から費用を出すときに要る） */
+  modelId?: string;
+  /** AI の呼び出しだけ：種類ごとのモデルが断られて、既定のモデルでやり直した呼び出し（メトリクスの軸にはしない） */
+  fallback?: boolean;
   inputTokens?: number;
   outputTokens?: number;
 }
@@ -76,6 +80,10 @@ export function createEmfMetrics(options: EmfMetricsOptions = {}): ExternalApiMe
           CallCount: 1,
           DurationMs: Math.round(call.durationMs),
           UserId: call.userId,
+          // メトリクスの軸（Dimensions）には入れない（メトリクスの数を増やさない）
+          ModelId: call.modelId,
+          // 既定のモデルでやり直した呼び出しにだけ出す
+          Fallback: call.fallback === true ? true : undefined,
           InputTokens: call.inputTokens,
           OutputTokens: call.outputTokens,
         }),

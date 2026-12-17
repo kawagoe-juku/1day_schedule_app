@@ -71,7 +71,7 @@ const Errand = z.object({
   title: aiText(40).transform((value) => value || '用事'),
   kind: z.enum(['meal', 'party', 'other']),
   place: optionalText(100),
-  /** 固有の場所か（「歯医者」「カフェ」のような一般名詞は false） */
+  /** 固有の場所か（「歯医者」「駅前の内科」のように、どこの施設かが決まらない呼び方は false） */
   placeIsSpecific: z.boolean(),
   startTime: time,
   endTime: time,
@@ -84,6 +84,12 @@ const Stop = z.object({
   chain: optionalText(40),
   /** 生鮮品・冷蔵品を含む */
   perishable: z.boolean(),
+  /**
+   * 用事の前に寄るか後に寄るかの、入力文での指定（「その前に」「帰りに」など）。書かれていなければ null。
+   * 補助の情報なので、欠け・空文字・知らない値は null として受ける（読み取りにはやり直しが無く、
+   * ここで形の不一致にすると、計画の作成ごと失敗する）。ツールの定義では、必須の項目のまま
+   */
+  timing: z.enum(['before', 'after']).nullable().catch(null),
   items: z.array(aiText(40)).transform((list) => list.filter((text) => text !== '').slice(0, 20)),
 });
 
@@ -160,10 +166,13 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 
 # 読み取り方
 - errands：場所と時刻のある用事（待ち合わせ、通院、打ち合わせ、飲み会など）。書かれていない場所・時刻は推測せず null にします。
-- placeIsSpecific：場所が固有の名称（駅名、施設名、店名、住所）なら true。「歯医者」「カフェ」「会社」のような一般名詞は false。
+- placeIsSpecific：その名前だけで地図の1か所に決まるなら true（東京駅、横浜アリーナ、みどり歯科、吉祥寺、住所）。どこの店・施設かが決まらない呼び方は false（歯医者、駅前の皮膚科、近所のスーパー、会社）。
+- startTime：用事が始まる時刻。「8時に家を出る」は家を出る時刻なので、startTime は null。
 - kind：食事の予定は meal、飲み会・宴会は party、それ以外は other。
-- stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos があれば、そこに書かれた買う物も含めます。
+- stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos に書かれた買う物も含めます。
+- category：日用品・薬は drugstore、食材は supermarket、工具・収納は home_center、食事は restaurant、パン屋は bakery。convenience は「コンビニ」と書かれたときだけ。どれにも当たらなければ other。
 - perishable：生鮮品・冷蔵品・冷凍品を含むなら true。
+- timing：買い物を用事の前に済ませると書かれていれば before（「その前に」「行きに」）、後なら after（「そのあと」「終わったら」「帰りに」）。書かれていなければ null。
 - date：today か tomorrow。それ以外の日（明後日、来週など）は other。日付が書かれていなければ today。
 - mode：移動手段の指定が無ければ train。
 - errands に入れるのは、text に書かれた用事だけです。events（その日にすでに入っている予定）は参考の情報で、errands には入れません。text の用事が events のどれかと同じ予定のときだけ、その用事の sameAs に events の id を入れます。
@@ -171,12 +180,12 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - shoppingTime：用事が無く買い物だけで、出かける時刻が書かれているときだけ入れます。
 - 時刻は HH:mm（24時間制。24時は 00:00）。
 - title は 40 文字以内、place は 100 文字以内。stops と errands は、それぞれ 10 件まで。
-- rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。
+- rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。不適切でなければ、買い物だけの入力や、店に条件（「◯◯ポイントが貯まる店で」など）が付いた買い物は、外出の計画なので false（条件は読み取らず、買い物を stops に入れます）。
 - assumptions：日付・時刻・場所のあいまいな表現（「夕方」「いつもの店」など）を解釈したときだけ、どう解釈したかを書きます。それ以外は空にします。買い物の内容・品目名・店の種類の選び方は書きません。
 
 # 修正のとき（current があるとき）
 - text は、いまの計画（current）への修正指示です。指示で変える用事・立寄りだけを、id を付けて返します。変えないものは返しません（そのまま残ります）。
-- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類）は current の値をそのまま入れます。
+- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類・timing）は current の値をそのまま入れます。
 - 取りやめるものは、removedIds に id を入れます（errands・stops には入れません）。新しく加わるものは、id を null にして返します。
 - date と mode は、指示で変えるとき以外は current の値をそのまま返します。shoppingTime は、指示で出かける時刻を変えるときだけ入れます。
 - current.purchaseItems は、いま買う予定の品目です。品目が変わる立寄りだけを返し、items には、修正を反映したあとの品目をすべて入れます。品目が無くなる立寄りは、removedIds に入れます。`;
@@ -184,7 +193,8 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 const PATCH_SYSTEM = `あなたは、外出の計画を作るための「読み取り係」です。<data> の errand（用事）について、question（確認の質問）への answer（利用者の回答）から分かったことを、submit_patch で提出します。
 
 - 回答から分かった項目だけを埋めます。回答に書かれていない項目は null にします（errand の値を写しません）。
-- placeIsSpecific：場所が固有の名称（駅名、施設名、店名、住所）なら true。
+- 例：errand の place が「渋谷駅」で、answer が「18時からです」なら、place は null、startTime は 18:00。
+- placeIsSpecific：その名前だけで地図の1か所に決まるなら true。「歯医者」「駅前の皮膚科」のように決まらない呼び方は false。
 - 時刻は HH:mm（24時間制）。`;
 
 const DECIDE_SYSTEM = `あなたは、外出の計画を作るための「判断係」です。<data> の用事（errands）・買い物（stops）・店の候補（candidates）・その日の条件を見て、submit_decisions で提出します。時刻の計算はしません。
@@ -197,6 +207,7 @@ ${SLOTS.map((slot, index) => `${index + 1}. ${slot.id}（${slot.name}）：${slo
 - stops の1件ごとに、candidates からその stop の候補を1つ選び、番号（c1 など）を candidate に入れます。候補が無い stop は入れません。
 - when：候補の場所（anchor）の用事の前に寄るなら before、後なら after。anchor が home のときは、出発してすぐが before、帰宅の直前が after。
 - perishable が true の買い物は、できるだけ帰宅に近いところで寄ります。
+- timing が before の買い物は when を before に、after の買い物は when を after にします（利用者が書いた前後の指定です）。どの用事の前後かは、用事の並びと時間の余裕から選びます。perishable が true のときは、帰宅に近いところを優先します。
 - priority が points のときは、ポイントの対象（point がある候補）を選びます。save_money のときは近い店、on_time のときは用事に遅れない位置を選びます。`;
 
 /** 読み取り・修正（AI①） */

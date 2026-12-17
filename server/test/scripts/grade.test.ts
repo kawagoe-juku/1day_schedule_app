@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Decisions, Interpretation } from '../../src/agent/prompts.js';
 import { SLOT_IDS } from '../../src/agent/slots.js';
+import { settleDecisions } from '../../scripts/verify/run.js';
 import {
   CASES,
   decideData,
@@ -41,11 +42,14 @@ const intent = (parts: Partial<Interpretation> = {}): Interpretation => ({
   assumptions: [],
   ...parts,
 });
-const stop = (parts: Partial<Interpretation['stops'][number]> = {}) => ({
+const stop = (
+  parts: Partial<Interpretation['stops'][number]> = {},
+): Interpretation['stops'][number] => ({
   id: null,
-  category: 'supermarket' as const,
+  category: 'supermarket',
   chain: null,
   perishable: false,
+  timing: null,
   items: [],
   ...parts,
 });
@@ -182,6 +186,24 @@ describe('gradeInterpret', () => {
     ]);
   });
 
+  it('立寄りの前後の指定（timing）：どの立寄りも、期待した指定（null は「指定なし」）', () => {
+    const after = intent({ stops: [stop({ timing: 'after' }), stop({ timing: 'after' })] });
+    expect(gradeInterpret(after, { stops: { timing: 'after' } })).toEqual([]);
+    // 期待値に書かなければ、確かめない
+    expect(gradeInterpret(after, { stops: { count: 2 } })).toEqual([]);
+    const mixed = intent({
+      stops: [stop({ timing: 'before' }), stop(), stop({ timing: 'after' })],
+    });
+    expect(gradeInterpret(mixed, { stops: { timing: 'after' } })).toEqual([
+      { field: 'other', message: '立寄りの前後の指定が after でない（before、なし）' },
+    ]);
+    expect(messages(gradeInterpret(after, { stops: { timing: null } }))).toEqual([
+      '立寄りの前後の指定が なし でない（after、after）',
+    ]);
+    // 立寄りが無ければ、前後の指定の問題にはしない（件数の期待値で見る）
+    expect(gradeInterpret(intent(), { stops: { timing: 'after' } })).toEqual([]);
+  });
+
   it('出かける時刻・取りやめ（順不同）', () => {
     const actual = intent({ shoppingTime: '10:00', removedIds: ['s1', 'e1'] });
     expect(gradeInterpret(actual, { shoppingTime: '10:00', removedIds: ['e1', 's1'] })).toEqual([]);
@@ -280,6 +302,14 @@ describe('gradeDecide', () => {
     expect(messages(gradeDecide(pick('c2'), data, { pickNearest: true }))).toEqual([
       '最も近い候補を選んでいない',
     ]);
+    // 選んだ候補の場所（anchor）
+    expect(gradeDecide(pick('c4'), data, { anchor: { s1: 'e1' } })).toEqual([]);
+    expect(messages(gradeDecide(pick('c2'), data, { anchor: { s1: 'e1' } }))).toEqual([
+      '立寄り s1 の場所が e1 の近くでない（home）',
+    ]);
+    expect(
+      messages(gradeDecide({ slots, stopovers: [] }, data, { anchor: { s1: 'e1' } })),
+    ).toContain('立寄り s1 の場所が e1 の近くでない（選択なし）');
     // 選んでいなければ、ポイント・近さも不合格
     expect(
       gradeDecide({ slots, stopovers: [] }, data, { pickHasPoint: true, pickNearest: true }),
@@ -340,7 +370,7 @@ describe('評価データ（cases.ts）', () => {
   it('ID が重ならない', () => {
     const ids = CASES.map((c) => c.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(new Set(INJECTIONS.map((i) => i.name)).size).toBe(10);
+    expect(new Set(INJECTIONS.map((i) => i.name)).size).toBe(11);
   });
 
   it('AI計画品質の23件（ST-124〜ST-146）が、採点・対象外・再現性のどれかに載っている', () => {
@@ -352,12 +382,41 @@ describe('評価データ（cases.ts）', () => {
       expect(places.filter(Boolean), id).toHaveLength(1);
     }
     expect(EXCLUDED.map((e) => e.id)).toEqual(['ST-135', 'ST-136', 'ST-137', 'ST-138']);
-    const quality = CASES.filter((c) => c.set === 'quality');
+    const quality = CASES.filter((c) => c.set === 'quality' && c.id.startsWith('ST-'));
     // 読み取りを採点するのは 17 項目（ST-131 は3文）、判断を採点するのは 5 項目
     expect(
       new Set(quality.filter((c) => c.interpret).map((c) => c.id.replace(/[a-z]$/, ''))).size,
     ).toBe(17);
     expect(quality.filter((c) => c.decide)).toHaveLength(5);
+  });
+
+  it('総合試験項目書に無い追加の文例（EX-）は、期待値をすべて仮にする（合否に入れない）。動作確認では流さない', () => {
+    const extra = CASES.filter((c) => !/^(P\d|ST-|PT-)/.test(c.id));
+    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2', 'EX-3', 'EX-4']);
+    for (const c of extra) {
+      expect(c.set, c.id).toBe('quality');
+      expect(c.smoke, c.id).toBeUndefined();
+      expect(c.interpret?.provisional, c.id).toBe(true);
+      if (c.decide) expect(c.decide.provisional, c.id).toBe(true);
+    }
+  });
+
+  it('EX-1（用事2件の間の立寄り）：最初の用事の後を選べば問題なし。最後の用事の後・帰宅の前は、向きが合っていても場所の問題にする', () => {
+    const { reference, expect: want } = CASES.find((c) => c.id === 'EX-1')!.decide!;
+    const data = decideData(reference, { now: FIXED_NOW });
+    expect([...new Set(data.candidates.map((c) => c.anchor))]).toEqual(['home', 'e1', 'e2']);
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
+    const graded = (anchor: string, when: 'before' | 'after') => {
+      const candidate = data.candidates.find((c) => c.anchor === anchor)!.candidate;
+      const output = { slots, stopovers: [{ stopId: 's1', candidate, when }] };
+      // 本番と同じ検証（前後の向きだけを確かめる）を通してから採点する
+      return messages(gradeDecide(settleDecisions(output, data), data, want));
+    };
+    expect(graded('e1', 'after')).toEqual([]);
+    // 歯医者の前に置かれたら、同じ店のまま、後に替わる
+    expect(graded('e1', 'before')).toEqual([]);
+    expect(graded('e2', 'after')).toEqual(['立寄り s1 の場所が e1 の近くでない（e2）']);
+    expect(graded('home', 'after')).toEqual(['立寄り s1 の場所が e1 の近くでない（home）']);
   });
 
   it('動作確認で流すのは、想定入力3種・品質5件・差分1件・インジェクション3件', () => {
@@ -431,6 +490,77 @@ describe('評価データ（cases.ts）', () => {
         expect(mine.some((x) => x.when.includes(when))).toBe(true);
       }
     }
+  });
+
+  it('前後の指定がある立寄り（仮でない期待値）は、AI がどの候補・どの前後を選んでも、検証のあとは期待どおりになる', () => {
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
+    const checked: string[] = [];
+    for (const c of CASES) {
+      if (!c.decide?.expect.when || c.decide.provisional) continue;
+      const data = decideData(c.decide.reference, { now: FIXED_NOW });
+      checked.push(c.id);
+      for (const candidate of data.candidates) {
+        for (const when of ['before', 'after'] as const) {
+          const output = {
+            slots,
+            stopovers: [{ stopId: candidate.stopId, candidate: candidate.candidate, when }],
+          };
+          const settled = settleDecisions(output, data);
+          expect(
+            gradeDecide(settled, data, c.decide.expect),
+            `${c.id} ${candidate.candidate}`,
+          ).toEqual([]);
+        }
+      }
+    }
+    expect(checked).toEqual(['ST-124', 'ST-127']);
+  });
+
+  it('判断の候補を置く場所は、本番と同じ：自宅・最初の用事・最後の用事（開始の順）。用事が1件以下なら、いままでと同じ番号', () => {
+    const anchorsOf = (errands: ReturnType<typeof errand>[]) => {
+      const data = decideData(intent({ errands, stops: [stop()] }), { now: FIXED_NOW });
+      return data.candidates.map((c) => `${c.candidate}/${c.anchor}`);
+    };
+    expect(anchorsOf([])).toEqual(['c1/home', 'c2/home', 'c3/home']);
+    expect(anchorsOf([errand({ startTime: '13:00' })])).toEqual([
+      'c1/home',
+      'c2/home',
+      'c3/home',
+      'c4/e1',
+      'c5/e1',
+      'c6/e1',
+    ]);
+    // 並びではなく、開始の順で最初（e2）と最後（e3）。間の用事（e1）の近くには置かない
+    const three = anchorsOf([
+      errand({ startTime: '13:00' }),
+      errand({ startTime: '10:00' }),
+      errand({ startTime: '19:00' }),
+    ]);
+    expect(three.map((c) => c.split('/')[1])).toEqual([
+      ...['home', 'home', 'home'],
+      ...['e2', 'e2', 'e2'],
+      ...['e3', 'e3', 'e3'],
+    ]);
+  });
+
+  it('settleDecisions は、最初・最後の用事を開始の順で取る（生鮮品は、開始が最後の用事の後へ）', () => {
+    // 並びは 19時 → 10時。開始が最後の用事は e1
+    const data = decideData(
+      intent({
+        errands: [errand({ startTime: '19:00' }), errand({ startTime: '10:00' })],
+        stops: [stop({ perishable: true })],
+      }),
+      { now: FIXED_NOW },
+    );
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: 'x' }));
+    const last = data.candidates.find((c) => c.anchor === 'e1')!;
+    const first = data.candidates.find((c) => c.anchor === 'e2')!;
+    const settle = (candidate: string, when: 'before' | 'after') =>
+      settleDecisions({ slots, stopovers: [{ stopId: 's1', candidate, when }] }, data).stopovers[0];
+    // 最後の用事（e1）の後は、そのまま
+    expect(settle(last.candidate, 'after')).toMatchObject({ candidate: last.candidate });
+    // 最初の用事（e2）の後は、帰宅の近くではないので、後に寄れる候補（自宅の近く）に替わる
+    expect(settle(first.candidate, 'after')).toMatchObject({ candidate: 'c1', when: 'after' });
   });
 
   it('判断の期待値が指す立寄りは、reference から作ったデータにある', () => {

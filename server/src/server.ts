@@ -2,7 +2,7 @@ import { createCognitoUserClient } from './adapters/cognito.js';
 import { createExternalClients } from './adapters/index.js';
 import { createEmfMetrics } from './adapters/metrics.js';
 import { mockCognito, mockVerifier } from './adapters/mock.js';
-import { createAi } from './agent/ai.js';
+import { createAi, decideModel } from './agent/ai.js';
 import { createMockAi } from './agent/mock-ai.js';
 import { buildApp, toLoggableError } from './app.js';
 import { createCalendarDeps } from './calendar-sync.js';
@@ -38,7 +38,15 @@ const app = await buildApp({
     ai: config.MOCK_EXTERNAL
       ? createMockAi()
       : config.BEDROCK_MODEL_ID
-        ? createAi({ modelId: config.BEDROCK_MODEL_ID, region: config.AWS_REGION, metrics })
+        ? createAi({
+            modelId: config.BEDROCK_MODEL_ID,
+            // 判断（AI②）だけ別のモデルにする指定（未設定なら、判断も同じモデル）
+            operationModels: decideModel(config.BEDROCK_DECIDE_MODEL_ID),
+            // 判断用のモデルが断られた（ID の誤り・権限なしなど）ときは、既定のモデルで1回やり直す
+            fallbackToDefault: true,
+            region: config.AWS_REGION,
+            metrics,
+          })
         : undefined,
     googleMaps: agentClients.googleMaps,
     navitime: agentClients.navitime,

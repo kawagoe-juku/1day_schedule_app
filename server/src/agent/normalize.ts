@@ -1,0 +1,174 @@
+/**
+ * AI の出力を、プログラムで決められる範囲で整える（純粋な関数だけ。外部 API も DB も呼ばない）。
+ * 本番（planner.ts）とモデル比較（scripts/verify）が、同じ関数を使う。
+ *
+ * 整えるのは「狭める向き」だけ：値を消す（null にする）・固有の場所の印を false にする。
+ * 文字列を足したり、false を true にしたりはしない（AI が書いていないことを、プログラムが作らない）。
+ */
+import type { ErrandPatch, Interpretation } from './prompts.js';
+
+/** 場所の前に付く、位置の言葉。これ＋「の」で始まる場所は、その名前だけでは1か所に決まらない */
+const VAGUE_PREFIX = /^(駅前|駅近く|近所|近く|最寄り|最寄|いつも|行きつけ|家の近く|自宅の近く)の/;
+
+/** その語だけでは、どこの店・施設かが決まらない一般名詞（広げすぎると、実名を候補の確認に回してしまうので短くする） */
+const GENERIC_PLACES = new Set([
+  '歯医者',
+  '歯科',
+  '内科',
+  '病院',
+  'クリニック',
+  '薬局',
+  '美容院',
+  '美容室',
+  'カフェ',
+  '喫茶店',
+  '会社',
+  '職場',
+  '駅',
+  '最寄り駅',
+  '最寄駅',
+  '保育園',
+  '幼稚園',
+  '学校',
+  '銀行',
+  '郵便局',
+  'スーパー',
+  'コンビニ',
+]);
+
+/**
+ * 場所の名前が、その名前だけでは地図の1か所に決まらない呼び方か。
+ * 「駅前の内科」「近所のスーパー」（位置の言葉＋の＋語）と、「歯医者」「駅」（一般名詞だけ）が当たる。
+ * 「駅前歯科クリニック」「渋谷駅前のさくら歯科」のような実名は当たらない
+ */
+export function isVaguePlace(place: string): boolean {
+  const name = place.replace(/\s/g, '');
+  return VAGUE_PREFIX.test(name) || GENERIC_PLACES.has(name);
+}
+
+/** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
+const specificOf = (place: string | null, placeIsSpecific: boolean) =>
+  placeIsSpecific && place !== null && !isVaguePlace(place);
+
+/**
+ * 読み取り・修正（AI①）の出力を整える：1か所に決まらない呼び方の場所を、固有の場所として扱わない。
+ * 固有（true）のままだと、検索の先頭の結果を確認なしで使ってしまう
+ */
+export function normalizeInterpretation(intent: Interpretation): Interpretation {
+  return {
+    ...intent,
+    errands: intent.errands.map((e) => ({
+      ...e,
+      placeIsSpecific: specificOf(e.place, e.placeIsSpecific),
+    })),
+  };
+}
+
+/** 差分の読み取りに渡した、用事のいまの値（時刻は HH:mm） */
+export interface PatchTarget {
+  place: string | null;
+  startTime: string | null;
+  endTime: string | null;
+}
+
+/**
+ * 差分の読み取り（確認への自由入力の回答）の出力を整える：
+ * 用事のいまの値と同じ場所・開始・終了は、回答から分かったことではないので、消す（AI が用事の値を写したもの）。
+ * 残った場所には、読み取りと同じ「固有の場所」の検査を掛ける
+ */
+export function normalizePatch(errand: PatchTarget, patch: ErrandPatch): ErrandPatch {
+  const fresh = <T>(value: T | null, current: T | null) => (value === current ? null : value);
+  const place = fresh(patch.place, errand.place);
+  return {
+    place,
+    placeIsSpecific: specificOf(place, patch.placeIsSpecific),
+    startTime: fresh(patch.startTime, errand.startTime),
+    endTime: fresh(patch.endTime, errand.endTime),
+  };
+}
+
+/** 立寄りの候補のうち、前後を決めるのに使う項目（本番の StoreCandidate も、モデル比較の候補も、この形を持つ） */
+export interface StopoverOption {
+  /** 候補の番号（c1, c2…） */
+  candidate: string;
+  /** 置く場所（home、または用事の ID） */
+  anchor: string;
+  /** その候補で選べる置き方（その時刻に営業しているもの） */
+  when: readonly ('before' | 'after')[];
+}
+
+export interface SettledStopover<C extends StopoverOption> {
+  picked: C;
+  when: 'before' | 'after';
+  /**
+   * 守れなかった決まり（呼び出し側が、注意の文にする）。
+   * perishable＝生鮮品なのに、最後の用事の後に寄れる候補が無い／timing＝書かれた前後に寄れる候補が無い
+   */
+  unmet?: 'perishable' | 'timing';
+}
+
+/**
+ * 判断（AI②）が選んだ立寄りの候補と前後を、プログラムの決まりで確かめて決める。
+ * - 候補に無い番号・選ばれなかった立寄りは、最初の候補にする。その候補で寄れない前後は、寄れるほうにする
+ * - 生鮮品は、帰宅に近いところ（最後の用事の後、または帰宅の前）に替える
+ * - 入力文に前後の指定（timing）があれば、前後の「向き」だけを確かめる。AI の前後が指定と同じなら、候補も前後も替えない
+ *   （どの用事の前後かは、読み取りが持っていないので、AI の選択に任せる。用事が2件以上でも、最初・最後の用事には寄せない）。
+ *   向きが逆なら、同じ候補で前後だけ替える。その候補で寄れなければ、同じ立寄りの別の候補に替える：
+ *   AI が選んだ候補と同じ場所（anchor）→ 最初の用事の前（before）・最後の用事の後（after）→ 指定の前後で寄れるもの、の順
+ * - 生鮮品の決まりは、前後の指定より優先する（どちらを優先するかは未決。docs/pending-decisions.md）
+ * - 決まりを守れる候補が無ければ、AI の選択のままにして unmet を返す
+ * 指定が無い（timing が null）生鮮品でない立寄りは、AI の選択をそのまま使う。
+ * candidates は、その立寄りの候補だけを渡す。候補が無ければ null
+ */
+export function settleStopover<C extends StopoverOption>(args: {
+  stop: { perishable: boolean; timing?: 'before' | 'after' | null };
+  /** AI の選択（その立寄りを選んでいなければ undefined） */
+  choice?: { candidate: string; when: 'before' | 'after' };
+  candidates: readonly C[];
+  /** 場所へ行く用事のうち、最初と最後の ID（無ければ undefined） */
+  firstId?: string;
+  lastId?: string;
+}): SettledStopover<C> | null {
+  const { stop, choice, candidates, firstId, lastId } = args;
+  let picked = candidates.find((c) => c.candidate === choice?.candidate) ?? candidates[0];
+  if (!picked) return null;
+  let when =
+    choice && picked.when.includes(choice.when) ? choice.when : (picked.when.at(-1) ?? 'after');
+
+  /** 帰宅に近い置き方ができる候補（最後の用事の後、または帰宅の前） */
+  const late = (c: C) => (c.anchor === 'home' || c.anchor === lastId) && c.when.includes('after');
+  /** 用事の前に寄れる候補（最初の用事の前、または出発してすぐ） */
+  const early = (c: C) =>
+    (c.anchor === 'home' || c.anchor === firstId) && c.when.includes('before');
+
+  let unmet: SettledStopover<C>['unmet'];
+  if (stop.perishable && lastId !== undefined) {
+    // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
+    if (!(late(picked) && when === 'after')) {
+      const later = late(picked) ? picked : candidates.find(late);
+      if (later) {
+        picked = later;
+        when = 'after';
+      } else {
+        unmet = 'perishable';
+      }
+    }
+  } else if (stop.timing && when !== stop.timing) {
+    // 前後の指定と逆に置かれた：同じ候補で前後を替える。だめなら、同じ場所 → 最初・最後の用事の側 → 寄れるもの
+    const wanted = stop.timing;
+    const anchor = picked.anchor;
+    const can = (c: C) => c.when.includes(wanted);
+    const other = can(picked)
+      ? picked
+      : (candidates.find((c) => c.anchor === anchor && can(c)) ??
+        candidates.find(wanted === 'after' ? late : early) ??
+        candidates.find(can));
+    if (other) {
+      picked = other;
+      when = wanted;
+    } else {
+      unmet = 'timing';
+    }
+  }
+  return { picked, when, ...(unmet && { unmet }) };
+}

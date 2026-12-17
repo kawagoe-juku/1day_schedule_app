@@ -266,6 +266,57 @@ describe('answerPlan（確認への回答）', () => {
     expect((unknown as AppError).statusCode).toBe(400);
   });
 
+  it('AI が「駅前の内科」を固有の場所と判定しても、検索の先頭を黙って使わず、場所の候補を出す', async () => {
+    const clinic = {
+      placeId: 'p-clinic',
+      name: 'みどり内科',
+      address: '世田谷区',
+      location: TOKYO,
+    };
+    const { deps, calls } = setup(
+      {
+        interpret: intent({
+          errands: [errand({ title: '内科', place: '駅前の内科', placeIsSpecific: true })],
+          stops: [],
+        }),
+      },
+      { places: { 駅前の内科: [clinic, { ...clinic, placeId: 'p-2', name: 'あおば内科' }] } },
+    );
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.status).toBe('clarifying');
+    expect(first.draft.errands[0]).toMatchObject({ place: '駅前の内科', specific: false });
+    expect(first.draft.errands[0]?.spot).toBeUndefined();
+    expect(first.draft.pending).toMatchObject({
+      kind: 'place',
+      options: [{ name: 'みどり内科' }, { name: 'あおば内科' }],
+    });
+    // 判断（AI②）は、場所が決まるまで呼ばない
+    expect(calls.map((c) => c.operation)).toEqual(['interpret']);
+  });
+
+  it('差分の読み取りが用事の値（同じ場所・同じ開始）を写しても、確定した場所を捨てず、回答の項目だけを反映する', async () => {
+    const { deps, searches } = setup({
+      interpret: intent({ errands: [errand({ endTime: null })], stops: [] }),
+      // 回答は「15時まで」だけ。場所と開始は、用事の値の写し
+      patch: { place: '東京駅', placeIsSpecific: true, startTime: '13:00', endTime: '15:00' },
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    const spot = first.draft.errands[0]?.spot;
+    expect(spot).toBeDefined();
+    const before = searches.length;
+    const outcome = await answerPlan(deps, context(), saved(first), { answer: '15時まで' });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.errands[0]).toMatchObject({
+      place: '東京駅',
+      specific: true,
+      spot,
+      start: at('13:00'),
+      end: at('15:00'),
+    });
+    // 場所を検索し直していない
+    expect(searches.slice(before).filter((s) => s.fields === 'basic')).toEqual([]);
+  });
+
   it('質問は2回まで。3回目は出さず、残りを仮定で埋めて完成させる', async () => {
     const { deps } = setup({
       interpret: intent({ errands: [errand({ startTime: null, endTime: null })], stops: [] }),
@@ -494,6 +545,105 @@ describe('整合性チェック', () => {
     const kept = await startPlan(stores(morning), context(), INPUT);
     expect(kept.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'before' });
     expect(kept.warnings).toContain(caution);
+  });
+
+  it('入力文に前後の指定（timing）がある立寄りは、AI が逆に置いても、指定のとおりに寄る', async () => {
+    const plan = (timing: 'before' | 'after', chosen: 'before' | 'after') =>
+      startPlan(
+        setup({
+          interpret: intent({ stops: [{ ...SUPERMARKET, perishable: false, timing }] }),
+          decide: (data) => ({
+            ...decide(data),
+            stopovers: [{ stopId: 's2', candidate: 'c1', when: chosen }],
+          }),
+        }).deps,
+        context(),
+        INPUT,
+      );
+    const order = (outcome: Outcome) =>
+      outcome.composed?.items
+        .filter((i) => i.itemType !== 'move')
+        .map((i) => (i.itemType === 'stopover' ? '立寄り' : i.title));
+
+    // 「そのあと」と書いたのに、AI が用事の前に置いた（Haiku 4.5 の ST-127 と同じ形）
+    const after = await plan('after', 'before');
+    expect(after.status).toBe('completed');
+    expect(after.draft.stops[0]).toMatchObject({ timing: 'after', when: 'after' });
+    expect(order(after)).toEqual(['自宅を出発', '待ち合わせ', '立寄り', '帰宅']);
+    expect(after.warnings).toEqual([]);
+
+    // 「その前に」と書いたのに、AI が用事の後に置いた
+    const before = await plan('before', 'after');
+    expect(before.draft.stops[0]).toMatchObject({ timing: 'before', when: 'before' });
+    expect(order(before)).toEqual(['自宅を出発', '立寄り', '待ち合わせ', '帰宅']);
+    expect(before.warnings).toEqual([]);
+  });
+
+  it('用事のあとに予定（カレンダー）があっても、「帰りに」の立寄りは、AI が選んだ用事の後のまま（最後の予定の後に回さない）', async () => {
+    const { deps } = setup({
+      interpret: intent({ stops: [{ ...SUPERMARKET, perishable: false, timing: 'after' }] }),
+      // 入力の用事（e1：13時の待ち合わせ）の近くの店を、その用事の後に選ぶ
+      decide: (data) => {
+        const near = data.candidates.find((c) => c.anchor === 'e1')!;
+        return {
+          ...decide(data),
+          stopovers: [{ stopId: 's3', candidate: near.candidate, when: 'after' }],
+        };
+      },
+    });
+    const ctx = context({ events: [event('c2', '18:00', '19:00')] });
+    const first = await startPlan(deps, ctx, INPUT);
+    expect(first.draft.pending?.kind).toBe('selection');
+    const outcome = await answerPlan(deps, ctx, saved(first), { selectedIds: ['e1', 'e2', 's3'] });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.stops[0]).toMatchObject({ timing: 'after', anchor: 'e1', when: 'after' });
+    expect(outcome.warnings).toEqual([]);
+    const order = outcome.composed?.items
+      .filter((i) => i.itemType !== 'move')
+      .map((i) => (i.itemType === 'stopover' ? '立寄り' : i.title));
+    expect(order).toEqual(['自宅を出発', '待ち合わせ', '立寄り', '予定c2', '帰宅']);
+  });
+
+  it('指定の前後で寄れる店が無ければ、AI の選択のままにして、注意を出す', async () => {
+    const morning = [{ open: at('08:00'), close: at('13:30') }];
+    const { deps } = setup(
+      {
+        interpret: intent({ stops: [{ ...SUPERMARKET, perishable: false, timing: 'after' }] }),
+        decide: (data) => ({
+          ...decide(data),
+          stopovers: [{ stopId: 's2', candidate: 'c1', when: 'before' }],
+        }),
+      },
+      {
+        stores: ({ near = HOME }) => [
+          {
+            placeId: near === HOME ? 'home' : 'station',
+            name: '店',
+            location: { lat: near.lat + 0.001, lng: near.lng },
+            openingPeriods: morning,
+          },
+        ],
+      },
+    );
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'before' });
+    expect(outcome.warnings).toEqual([
+      '「スーパー」は、用事の後に寄れる店が見つからなかったため、別の順番で寄る計画です',
+    ]);
+  });
+
+  it('生鮮品は、「その前に」と書かれていても、いままでどおり最後の用事の後に寄る（どちらを優先するかは未決）', async () => {
+    const { deps } = setup({
+      interpret: intent({ stops: [{ ...SUPERMARKET, perishable: true, timing: 'before' }] }),
+      decide: (data) => ({
+        ...decide(data),
+        stopovers: [{ stopId: 's2', candidate: 'c1', when: 'before' }],
+      }),
+    });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.draft.stops[0]).toMatchObject({ timing: 'before', when: 'after' });
+    expect(outcome.warnings).toEqual([]);
   });
 
   it('2件の立寄りが同じ店になったら、2件目は、まだ使っていない店を先頭の候補にする', async () => {
@@ -785,6 +935,35 @@ describe('revisePlan（修正）', () => {
       { sourceId: 's2', items: ['カレーの食材', '牛乳'] },
       { sourceId: 's3', items: ['洗剤'] },
     ]);
+  });
+
+  it('立寄りの前後の指定（timing）を、判断（AI②）と、修正の読み取り（いまの計画）に渡す', async () => {
+    const { deps, calls } = setup({
+      interpret: intent({
+        stops: [
+          { ...SUPERMARKET, perishable: false, timing: 'after' },
+          { ...SUPERMARKET, category: 'drugstore', perishable: false },
+        ],
+      }),
+      revise: intent({ errands: [], stops: [] }),
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.draft.stops.map((s) => s.timing)).toEqual(['after', undefined]);
+    const timings = (operation: string) =>
+      calls.findLast((c) => c.operation === operation)?.data as {
+        stops?: { id: string; timing: unknown }[];
+        current?: { stops: { id: string; timing: unknown }[] };
+      };
+    const expected = [
+      { id: 's2', timing: 'after' },
+      { id: 's3', timing: null },
+    ];
+    expect(timings('decide')?.stops).toMatchObject(expected);
+    await revisePlan(deps, context(), saved(first), { instruction: '少し早めに出たい' });
+    expect(timings('revise')?.current?.stops).toMatchObject(expected);
+    // 修正のあとの判断にも、同じ指定が渡る
+    expect(timings('decide')?.stops).toMatchObject(expected);
+    expect(calls.map((c) => c.operation)).toEqual(['interpret', 'decide', 'revise', 'decide']);
   });
 
   it('返されなかった用事・立寄りは、そのまま残す。対象日の変更は受け付けず、注意に入れる', async () => {

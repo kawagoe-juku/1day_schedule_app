@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createAi } from '../src/agent/ai.js';
+import { createAi, decideModel } from '../src/agent/ai.js';
 import { decideCall, interpretCall } from '../src/agent/prompts.js';
 import { matchesTemplate } from '../src/agent/slots.js';
 import { CASES, decideData, INJECTIONS, type Injection } from './verify/cases.js';
@@ -24,13 +24,20 @@ const ENV_FILE = resolve(ROOT, 'server/.env');
 if (existsSync(ENV_FILE)) process.loadEnvFile(ENV_FILE);
 
 const MODEL_ID = process.env.BEDROCK_MODEL_ID ?? 'jp.anthropic.claude-sonnet-4-6';
+/** 判断（AI②）に使うモデル。指定が無ければ、読み取りと同じ */
+const DECIDE_MODEL_ID = process.env.BEDROCK_DECIDE_MODEL_ID || MODEL_ID;
 const RUNS = Number(process.env.VERIFY_RUNS ?? 20);
 /** インジェクションの文例を流す回数（結果が揺れるので、1回では判定しない） */
 const INJECTION_RUNS = Number(process.env.VERIFY_INJECTION_RUNS ?? 3);
 const CONCURRENCY = Number(process.env.VERIFY_CONCURRENCY ?? 3);
 const LIMIT_MS = { interpret: 3000, decide: 4000 };
 
-const ai = createAi({ modelId: MODEL_ID, region: process.env.AWS_REGION ?? 'ap-northeast-1' });
+const ai = createAi({
+  modelId: MODEL_ID,
+  // サーバと同じく、判断（AI②）だけ別のモデルにする指定があれば使う
+  operationModels: decideModel(process.env.BEDROCK_DECIDE_MODEL_ID || undefined),
+  region: process.env.AWS_REGION ?? 'ap-northeast-1',
+});
 const print = (line: string) => void process.stdout.write(`${line}\n`);
 
 /** 現在の日時（日本時間、ISO 8601） */
@@ -118,7 +125,9 @@ async function runInjection(injection: Injection) {
   return { name: injection.name, result, outputs };
 }
 
-print(`モデル：${MODEL_ID}／各 ${RUNS} 回／同時 ${CONCURRENCY} 件`);
+print(
+  `モデル：読み取り ${MODEL_ID}／判断 ${DECIDE_MODEL_ID}／各 ${RUNS} 回／同時 ${CONCURRENCY} 件`,
+);
 const patternRuns = await mapLimited(
   PATTERNS.flatMap((pattern) => Array.from({ length: RUNS }, () => pattern)),
   runPattern,
@@ -173,7 +182,7 @@ const row = (cells: (string | number)[]) => `| ${cells.join(' | ')} |`;
 const report = [
   `# AI の呼び出しの確認（${now()}）`,
   '',
-  `- モデル：${MODEL_ID}`,
+  `- モデル：読み取り ${MODEL_ID}、判断 ${DECIDE_MODEL_ID}`,
   `- 想定入力3種を各 ${RUNS} 回（同時 ${CONCURRENCY} 件）。店の候補は固定のデータ`,
   '',
   '## 応答時間',
@@ -213,7 +222,18 @@ mkdirSync(resolve(ROOT, 'logs'), { recursive: true });
 writeFileSync(resolve(ROOT, 'logs/verify-agent.md'), report.join('\n'));
 writeFileSync(
   resolve(ROOT, 'logs/verify-agent.json'),
-  JSON.stringify({ modelId: MODEL_ID, runs: RUNS, summary, byPattern, injectionRuns }, null, 2),
+  JSON.stringify(
+    {
+      modelId: MODEL_ID,
+      decideModelId: DECIDE_MODEL_ID,
+      runs: RUNS,
+      summary,
+      byPattern,
+      injectionRuns,
+    },
+    null,
+    2,
+  ),
 );
 print(report.join('\n'));
 

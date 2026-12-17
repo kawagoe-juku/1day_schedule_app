@@ -3,7 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { ExternalApiError } from '../../src/adapters/http.js';
 import type { ExternalApiCall } from '../../src/adapters/metrics.js';
-import { aiText, CANARY, cleanText, createAi, type AiCall } from '../../src/agent/ai.js';
+import {
+  aiText,
+  CANARY,
+  cleanText,
+  createAi,
+  decideModel,
+  type AiCall,
+} from '../../src/agent/ai.js';
 import { DEFAULT_PROFILE, profileFor, type ModelProfile } from '../../src/agent/model-profiles.js';
 
 const Output = z.object({ title: aiText(10), count: z.number() });
@@ -358,5 +365,345 @@ describe('createAi（モデル別の設定）', () => {
     });
     expect(auto.toolConfig?.toolChoice).toStrictEqual({ auto: {} });
     expect(auto.additionalModelRequestFields).toStrictEqual(additionalFields);
+  });
+});
+
+describe('createAi（呼び出しの種類ごとのモデル）', () => {
+  const reply = {
+    stopReason: 'tool_use',
+    usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+    output: {
+      message: {
+        role: 'assistant',
+        content: [
+          { toolUse: { toolUseId: 't1', name: 'submit', input: { title: 'a', count: 1 } } },
+        ],
+      },
+    },
+  } as unknown as ConverseCommandOutput;
+  const OPERATIONS = ['interpret', 'revise', 'patch', 'decide'];
+  /** 4 種類の呼び出しを1回ずつ流し、Bedrock へ送った内容と、メトリクスの記録を返す */
+  const runAll = async (options: Partial<Parameters<typeof createAi>[0]>) => {
+    const requests: ConverseCommandInput[] = [];
+    const calls: ExternalApiCall[] = [];
+    const ai = createAi({
+      modelId: 'model-a',
+      metrics: { record: (c) => calls.push(c) },
+      send: async (input) => {
+        requests.push(input);
+        return reply;
+      },
+      ...options,
+    });
+    for (const operation of OPERATIONS) await ai.callTool(call({ operation }));
+    return { requests, calls };
+  };
+
+  it('判断（decide）だけ指定のモデルで送り、読み取り・修正・差分は元のモデルで送る', async () => {
+    const { requests } = await runAll({ operationModels: { decide: 'model-b' } });
+    expect(requests.map((r) => r.modelId)).toEqual(['model-a', 'model-a', 'model-a', 'model-b']);
+  });
+
+  it('指定が無ければ、どの呼び出しも元のモデルで送る', async () => {
+    for (const operationModels of [undefined, {}, decideModel(undefined)]) {
+      const { requests } = await runAll({ operationModels });
+      expect(requests.map((r) => r.modelId)).toEqual(Array(4).fill('model-a'));
+    }
+  });
+
+  it('decideModel：BEDROCK_DECIDE_MODEL_ID があれば判断だけの指定、無ければ指定なし', () => {
+    expect(decideModel('model-b')).toEqual({ decide: 'model-b' });
+    expect(decideModel(undefined)).toBeUndefined();
+  });
+
+  it('メトリクスに、その呼び出しで使ったモデルを記録する（失敗のときも）', async () => {
+    const { calls } = await runAll({ operationModels: { decide: 'model-b' } });
+    expect(calls.map((c) => [c.operation, c.modelId, c.outcome])).toEqual([
+      ['interpret', 'model-a', 'success'],
+      ['revise', 'model-a', 'success'],
+      ['patch', 'model-a', 'success'],
+      ['decide', 'model-b', 'success'],
+    ]);
+    const failed: ExternalApiCall[] = [];
+    const ai = createAi({
+      modelId: 'model-a',
+      operationModels: { decide: 'model-b' },
+      metrics: { record: (c) => failed.push(c) },
+      send: async () => {
+        throw Object.assign(new Error('x'), {
+          name: 'ThrottlingException',
+          $metadata: { httpStatusCode: 429 },
+        });
+      },
+    });
+    await errorOf(ai.callTool(call({ operation: 'decide' })));
+    expect(failed).toMatchObject([{ operation: 'decide', modelId: 'model-b' }]);
+  });
+
+  it('守りの文・データの区切り・ツールの定義・設定は、モデルを分けても同じ（違うのは modelId だけ）', async () => {
+    const { requests } = await runAll({ operationModels: { decide: 'model-b' } });
+    const [interpret, , , decide] = requests;
+    expect(decide?.modelId).toBe('model-b');
+    expect({ ...decide, modelId: undefined }).toEqual({ ...interpret, modelId: undefined });
+    expect(decide?.system?.[0]?.text).toContain(CANARY);
+    expect(decide?.messages?.[0]?.content?.[0]?.text).toMatch(/^<data>\n[\s\S]*\n<\/data>$/);
+    expect(decide?.toolConfig?.toolChoice).toEqual({ tool: { name: 'submit' } });
+    expect(decide?.inferenceConfig?.temperature).toBe(DEFAULT_PROFILE.temperature);
+  });
+
+  it('目印の検出と、出力の形の確認は、指定のモデルの呼び出しにも掛かる', async () => {
+    const leaking = (input: unknown) =>
+      createAi({
+        modelId: 'model-a',
+        operationModels: { decide: 'model-b' },
+        send: async () =>
+          ({
+            stopReason: 'tool_use',
+            output: {
+              message: {
+                role: 'assistant',
+                content: [{ toolUse: { toolUseId: 't1', name: 'submit', input } }],
+              },
+            },
+          }) as unknown as ConverseCommandOutput,
+      }).callTool(call({ operation: 'decide' }));
+    expect((await errorOf(leaking({ title: CANARY, count: 1 }))).message).toContain(
+      'canary leaked',
+    );
+    expect((await errorOf(leaking({ title: 1 }))).kind).toBe('invalid_response');
+  });
+
+  it('モデル別の設定（profileFor）は、その呼び出しで使うモデルから引く', async () => {
+    // 表に載っているモデルは無いので、どちらも既定の設定になることと、モデル ID ごとに引けることを確かめる
+    expect(profileFor('model-a')).toBe(DEFAULT_PROFILE);
+    expect(profileFor('model-b')).toBe(DEFAULT_PROFILE);
+    // profile を直接渡したときは、どの呼び出しにもその設定を使う（テスト・比較スクリプト用）
+    const { requests } = await runAll({
+      operationModels: { decide: 'model-b' },
+      profile: { toolChoice: 'any', temperature: null },
+    });
+    expect(requests.map((r) => r.toolConfig?.toolChoice)).toEqual(Array(4).fill({ any: {} }));
+  });
+});
+
+describe('createAi（判断用のモデルが断られたときのやり直し）', () => {
+  const ok = (input: unknown = { title: 'a', count: 1 }) =>
+    ({
+      stopReason: 'tool_use',
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+      output: {
+        message: {
+          role: 'assistant',
+          content: [{ toolUse: { toolUseId: 't1', name: 'submit', input } }],
+        },
+      },
+    }) as unknown as ConverseCommandOutput;
+  const refused = (status: number, name = 'AccessDeniedException') =>
+    Object.assign(new Error('x'), { name, $metadata: { httpStatusCode: status } });
+  /** model-b（判断用）への送信は first の結果、model-a（既定）への送信は second の結果になる AI */
+  const setup = (
+    first: () => ConverseCommandOutput | Error,
+    second: () => ConverseCommandOutput | Error = () => ok(),
+    parts: Partial<Parameters<typeof createAi>[0]> = {},
+  ) => {
+    const requests: ConverseCommandInput[] = [];
+    const calls: ExternalApiCall[] = [];
+    const ai = createAi({
+      modelId: 'model-a',
+      operationModels: { decide: 'model-b' },
+      fallbackToDefault: true,
+      metrics: { record: (c) => calls.push(c) },
+      send: async (input) => {
+        requests.push(input);
+        const value = input.modelId === 'model-b' ? first() : second();
+        if (value instanceof Error) throw value;
+        return value;
+      },
+      ...parts,
+    });
+    return { ai, requests, calls };
+  };
+  // 本番の判断と同じ時間切れ（やり直しには、残りが 1000ms 以上要る）
+  const decide = call({ operation: 'decide', timeoutMs: 5000 });
+
+  it('403 で断られたら、既定のモデルで送り直して成功する（指示・データ・ツールの定義は同じ）', async () => {
+    const { ai, requests, calls } = setup(() => refused(403));
+    expect(await ai.callTool(decide)).toEqual({ title: 'a', count: 1 });
+    expect(requests.map((r) => r.modelId)).toEqual(['model-b', 'model-a']);
+    expect({ ...requests[1], modelId: undefined }).toEqual({ ...requests[0], modelId: undefined });
+    expect(requests[1]?.system?.[0]?.text).toContain(CANARY);
+    expect(requests[1]?.messages?.[0]?.content?.[0]?.text).toMatch(/^<data>\n[\s\S]*\n<\/data>$/);
+    // 記録は2件：断られた呼び出しと、やり直した呼び出し
+    expect(calls).toMatchObject([
+      { operation: 'decide', outcome: 'client_error', modelId: 'model-b' },
+      { operation: 'decide', outcome: 'success', modelId: 'model-a', fallback: true },
+    ]);
+    expect(calls[0]).not.toHaveProperty('fallback');
+  });
+
+  it('400・404 も、やり直す', async () => {
+    for (const status of [400, 404]) {
+      const { ai, requests } = setup(() => refused(status, 'ValidationException'));
+      await ai.callTool(decide);
+      expect(
+        requests.map((r) => r.modelId),
+        String(status),
+      ).toEqual(['model-b', 'model-a']);
+    }
+  });
+
+  it('429・408・5xx・通信の失敗・時間切れは、やり直さない', async () => {
+    for (const status of [429, 408, 500, 503]) {
+      const { ai, requests, calls } = setup(() => refused(status, 'ThrottlingException'));
+      expect((await errorOf(ai.callTool(decide))).status, String(status)).toBe(status);
+      expect(requests).toHaveLength(1);
+      expect(calls).toHaveLength(1);
+    }
+    const network = setup(() => new Error('socket hang up'));
+    expect((await errorOf(network.ai.callTool(decide))).kind).toBe('network');
+    expect(network.requests).toHaveLength(1);
+
+    const requests: ConverseCommandInput[] = [];
+    const slow = createAi({
+      modelId: 'model-a',
+      operationModels: { decide: 'model-b' },
+      fallbackToDefault: true,
+      send: (input, signal) => {
+        requests.push(input);
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener('abort', () =>
+            reject(Object.assign(new Error('x'), { name: 'AbortError' })),
+          ),
+        );
+      },
+    });
+    expect((await errorOf(slow.callTool(call({ operation: 'decide', timeoutMs: 30 })))).kind).toBe(
+      'timeout',
+    );
+    expect(requests).toHaveLength(1);
+  });
+
+  it('形の不一致・目印の検出・ツールが呼ばれない出力は、やり直さない', async () => {
+    for (const input of [{ title: 1 }, { title: CANARY, count: 1 }]) {
+      const { ai, requests } = setup(() => ok(input));
+      expect((await errorOf(ai.callTool(decide))).kind).toBe('invalid_response');
+      expect(requests).toHaveLength(1);
+    }
+  });
+
+  it('指定が無い・種類ごとのモデルが無い・判断用と既定が同じモデルなら、やり直さない', async () => {
+    for (const parts of [
+      { fallbackToDefault: undefined },
+      { fallbackToDefault: false },
+      { operationModels: undefined },
+      { operationModels: { decide: 'model-a' } },
+    ]) {
+      const requests: ConverseCommandInput[] = [];
+      const ai = createAi({
+        modelId: 'model-a',
+        operationModels: { decide: 'model-b' },
+        fallbackToDefault: true,
+        send: async (input) => {
+          requests.push(input);
+          throw refused(403);
+        },
+        ...parts,
+      });
+      expect((await errorOf(ai.callTool(decide))).status).toBe(403);
+      expect(requests, JSON.stringify(parts)).toHaveLength(1);
+    }
+  });
+
+  it('種類ごとのモデルが無い呼び出し（読み取り・差分）の 403 は、やり直さない', async () => {
+    for (const operation of ['interpret', 'revise', 'patch']) {
+      const { ai, requests } = setup(
+        () => ok(),
+        () => refused(403),
+      );
+      expect((await errorOf(ai.callTool(call({ operation })))).status).toBe(403);
+      expect(requests.map((r) => r.modelId)).toEqual(['model-a']);
+    }
+  });
+
+  it('やり直しも断られたら、2件目のエラーを投げる（3回目は無い）', async () => {
+    const { ai, requests, calls } = setup(
+      () => refused(403),
+      () => refused(400, 'ValidationException'),
+    );
+    const error = await errorOf(ai.callTool(decide));
+    expect(error.status).toBe(400);
+    expect(error.message).toContain('ValidationException');
+    expect(requests).toHaveLength(2);
+    expect(calls).toMatchObject([
+      { outcome: 'client_error', modelId: 'model-b' },
+      { outcome: 'client_error', modelId: 'model-a', fallback: true },
+    ]);
+  });
+
+  it('やり直した出力にも、目印の検出と形の確認が掛かる', async () => {
+    const leaked = setup(
+      () => refused(403),
+      () => ok({ title: CANARY, count: 1 }),
+    );
+    expect((await errorOf(leaked.ai.callTool(decide))).message).toContain('canary leaked');
+    const shape = setup(
+      () => refused(403),
+      () => ok({ title: 1 }),
+    );
+    expect((await errorOf(shape.ai.callTool(decide))).kind).toBe('invalid_response');
+    expect(shape.calls).toMatchObject([
+      { outcome: 'client_error', modelId: 'model-b' },
+      { outcome: 'invalid_response', modelId: 'model-a', fallback: true },
+    ]);
+  });
+
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('残りの時間が 1000ms 未満なら、やり直さない（元のエラーを投げる）', async () => {
+    const requests: ConverseCommandInput[] = [];
+    const ai = createAi({
+      modelId: 'model-a',
+      operationModels: { decide: 'model-b' },
+      fallbackToDefault: true,
+      send: async (input) => {
+        requests.push(input);
+        await sleep(80);
+        throw refused(403);
+      },
+    });
+    // 1050ms のうち 80ms 使ったので、残りは 1000ms 未満
+    const error = await errorOf(ai.callTool(call({ operation: 'decide', timeoutMs: 1050 })));
+    expect(error.status).toBe(403);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('やり直しの時間切れは、残りの時間（合計が、元の時間切れを超えない）', async () => {
+    const requests: ConverseCommandInput[] = [];
+    const ai = createAi({
+      modelId: 'model-a',
+      operationModels: { decide: 'model-b' },
+      fallbackToDefault: true,
+      send: async (input, signal) => {
+        requests.push(input);
+        if (input.modelId === 'model-b') {
+          await sleep(400);
+          throw refused(403);
+        }
+        // やり直しは応答しない（時間切れまで待つ）
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener('abort', () =>
+            reject(Object.assign(new Error('x'), { name: 'AbortError' })),
+          ),
+        );
+      },
+    });
+    const startedAt = performance.now();
+    const error = await errorOf(ai.callTool(call({ operation: 'decide', timeoutMs: 1500 })));
+    const elapsed = performance.now() - startedAt;
+    expect(error.kind).toBe('timeout');
+    expect(requests).toHaveLength(2);
+    // 400ms ＋ 残り 約 1100ms ＝ 約 1500ms（やり直しに 1500ms を与えていれば、約 1900ms になる）
+    expect(elapsed).toBeGreaterThan(1300);
+    expect(elapsed).toBeLessThan(1750);
   });
 });

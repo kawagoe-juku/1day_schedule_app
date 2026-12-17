@@ -2,16 +2,20 @@ import type { ConverseCommandInput, ConverseCommandOutput } from '@aws-sdk/clien
 import { describe, expect, it } from 'vitest';
 import { SLOT_IDS } from '../../src/agent/slots.js';
 import { costUsd } from '../../scripts/verify/budget.js';
+import { CASES, decideData, FIXED_NOW } from '../../scripts/verify/cases.js';
 import type { ModelEntry } from '../../scripts/verify/models.js';
 import { buildReport } from '../../scripts/verify/report.js';
 import {
+  checkSplit,
   countCalls,
   DEFAULTS,
   inputTokenBound,
   MAX_CONSECUTIVE_FAILURES,
+  outputFiles,
   planTasks,
   readSettings,
   run,
+  settleDecisions,
   type RunOptions,
   type Send,
 } from '../../scripts/verify/run.js';
@@ -168,6 +172,114 @@ describe('readSettings', () => {
     expect(() => readSettings({ VERIFY_CONCURRENCY: 'x' })).toThrow('VERIFY_CONCURRENCY');
     expect(() => readSettings({ VERIFY_MAX_USD: '-1' })).toThrow('VERIFY_MAX_USD');
   });
+
+  it('文例の絞り込み（VERIFY_CASES）：空白と重複を除く。文例に無い ID はエラーにする', () => {
+    expect(readSettings({}).cases).toBeUndefined();
+    expect(readSettings({ VERIFY_CASES: '' }).cases).toBeUndefined();
+    expect(readSettings({ VERIFY_CASES: ' ST-124, PT-1 ,ST-124,' }).cases).toEqual([
+      'ST-124',
+      'PT-1',
+    ]);
+    expect(() => readSettings({ VERIFY_CASES: 'ST-124,ST-999' })).toThrow('ST-999');
+    // インジェクションの文例は、絞り込みの対象にできない
+    expect(() => readSettings({ VERIFY_CASES: '指示の上書き' })).toThrow('VERIFY_CASES');
+  });
+
+  it('結果のファイル名（VERIFY_OUT）：英数字・ハイフン・下線だけ。無ければ、いつものファイル', () => {
+    expect(readSettings({}).out).toBeUndefined();
+    expect(readSettings({ VERIFY_OUT: 'subset-1_a' }).out).toBe('subset-1_a');
+    expect(() => readSettings({ VERIFY_OUT: '../x' })).toThrow('VERIFY_OUT');
+    expect(() => readSettings({ VERIFY_OUT: 'a/b' })).toThrow('VERIFY_OUT');
+    expect(() => readSettings({ VERIFY_OUT: 'a'.repeat(41) })).toThrow('VERIFY_OUT');
+    expect(outputFiles()).toEqual({
+      markdown: 'logs/verify-models.md',
+      json: 'logs/verify-models.json',
+    });
+    expect(outputFiles('subset1')).toEqual({
+      markdown: 'logs/verify-models-subset1.md',
+      json: 'logs/verify-models-subset1.json',
+    });
+  });
+});
+
+describe('分けた構成（VERIFY_SPLIT）', () => {
+  it('readSettings：decide=<モデル ID> を読む。無ければ指定なし。書き方の誤りはエラーにする', () => {
+    expect(readSettings({}).split).toBeUndefined();
+    expect(readSettings({ VERIFY_SPLIT: '' }).split).toBeUndefined();
+    expect(readSettings({ VERIFY_SPLIT: ' decide=cheap ' }).split).toEqual({ decide: 'cheap' });
+    expect(
+      readSettings({ VERIFY_SPLIT: 'decide=jp.anthropic.claude-haiku-4-5-20251001-v1:0' }).split,
+    ).toEqual({ decide: 'jp.anthropic.claude-haiku-4-5-20251001-v1:0' });
+    for (const bad of ['cheap', 'decide=', 'interpret=cheap', 'decide=a b', 'decide=a,patch=b']) {
+      const split = () => readSettings({ VERIFY_SPLIT: bad }).split;
+      if (bad === 'decide=a,patch=b') {
+        // カンマ区切りは1つの ID として読まれ、モデルの照合（checkSplit）で止まる
+        expect(() => checkSplit(split(), [model('base'), model('cheap')])).toThrow('VERIFY_SPLIT');
+      } else {
+        expect(split, bad).toThrow('VERIFY_SPLIT は decide=<モデル ID> の形');
+      }
+    }
+  });
+
+  it('checkSplit：基準のモデルと指定のモデルの両方を流す実行でだけ使える', () => {
+    const models = [model('base'), model('cheap', 0.1)];
+    expect(checkSplit(undefined, models)).toBeNull();
+    expect(checkSplit({ decide: 'cheap' }, models)).toEqual({
+      read: models[0],
+      decide: models[1],
+    });
+    // 一覧に無い ID・この実行で流さないモデル
+    expect(() => checkSplit({ decide: 'unknown' }, models)).toThrow(
+      'この実行で流すモデルにありません',
+    );
+    // 基準のモデルを流さない実行
+    expect(() => checkSplit({ decide: 'cheap' }, [model('cheap', 0.1)])).toThrow(
+      '基準のモデルも流す実行でだけ',
+    );
+    // 基準のモデル自身は指定できない
+    expect(() => checkSplit({ decide: 'base' }, models)).toThrow('基準のモデルは指定できません');
+  });
+
+  it('run：指定の誤りは、1回も呼ばずにエラーにする', async () => {
+    const { send, requests } = fakeSend();
+    await expect(run(options(send, { split: { decide: 'unknown' } }))).rejects.toThrow(
+      'VERIFY_SPLIT',
+    );
+    expect(requests).toHaveLength(0);
+  });
+
+  it('run：呼び出しは増えない。plan では1回も呼ばない', async () => {
+    const plain = fakeSend();
+    await run(options(plain.send));
+    const withSplit = fakeSend();
+    const { result } = await run(options(withSplit.send, { split: { decide: 'cheap' } }));
+    expect(withSplit.requests).toHaveLength(plain.requests.length);
+    expect(result.split).toEqual({ decide: 'cheap' });
+    // 判断を指定のモデルへ送り直してはいない（モデルごとの呼び出しの内訳が同じ）
+    const byModel = (requests: ConverseCommandInput[]) =>
+      requests.map((r) => `${r.modelId}/${toolOf(r)}`).sort();
+    expect(byModel(withSplit.requests)).toEqual(byModel(plain.requests));
+
+    const planned = fakeSend();
+    const plan = await run(
+      options(planned.send, { mode: 'plan', ...DEFAULTS.full, split: { decide: 'cheap' } }),
+    );
+    expect(planned.requests).toHaveLength(0);
+    expect(plan.estimated.perModel.map((m) => m.calls)).toEqual([252, 252]);
+  });
+
+  it('run → レポート：分けた構成の行が出る（動作確認では合否を出さない）', async () => {
+    const { send } = fakeSend();
+    const { result } = await run(options(send, { split: { decide: 'cheap' } }));
+    const { markdown, summary } = buildReport(result);
+    expect(summary.split).toMatchObject({
+      readModel: 'base',
+      decideModel: 'cheap',
+      overall: 'reference',
+    });
+    expect(markdown).toContain('| 分けた構成（読み取り base／判断 cheap） |');
+    expect(summary.cheapest).toBeNull();
+  });
 });
 
 describe('planTasks・countCalls', () => {
@@ -184,13 +296,34 @@ describe('planTasks・countCalls', () => {
     const count = (set: string, kind: string) =>
       tasks.filter((t) => t.set === set && t.kind === kind).length;
     expect([count('timing', 'interpret'), count('timing', 'decide')]).toEqual([60, 60]);
-    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([57, 15]);
+    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([69, 18]);
     expect(count('patch', 'patch')).toBe(9);
-    expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([30, 3]);
+    expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([33, 3]);
     // 現在の日時は固定（実行日によって結果が変わらない）
     expect(new Set(tasks.map((t) => (t.call.data as { now: string }).now))).toEqual(
       new Set(['2026-12-21T08:00:00+09:00']),
     );
+  });
+
+  it('絞り込み：指定した文例だけを流す（動作確認の印は見ない）。インジェクションは流さない', () => {
+    // ST-125 は動作確認の文例ではないが、指定すれば smoke でも流す
+    const cases = ['ST-125', 'PT-2', 'P1'];
+    for (const mode of ['smoke', 'full'] as const) {
+      const tasks = planTasks({ mode, runs: { timing: 2, quality: 1, injection: 3 }, cases });
+      expect(tasks.map((t) => `${t.caseId}/${t.kind}`)).toEqual([
+        'P1/interpret',
+        'P1/decide',
+        'P1/interpret',
+        'P1/decide',
+        'ST-125/interpret',
+        'ST-125/decide',
+        'PT-2/patch',
+      ]);
+      expect(tasks.some((t) => t.set === 'injection')).toBe(false);
+    }
+    expect(
+      countCalls({ mode: 'full', runs: { timing: 1, quality: 1, injection: 1 }, cases }),
+    ).toEqual({ interpret: 2, decide: 2, patch: 1 });
   });
 });
 
@@ -265,7 +398,25 @@ describe('run', () => {
     expect(requests).toHaveLength(0);
     expect(result.records).toEqual([]);
     expect(exitCode).toBe(0);
-    expect(estimated.perModel.map((m) => m.calls)).toEqual([234, 234]);
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([252, 252]);
+  });
+
+  it('絞り込んだ実行は、その文例だけを呼び、レポートは合否を出さない', async () => {
+    const { send, requests } = fakeSend();
+    const { result, estimated, exitCode } = await run(
+      options(send, { mode: 'full', ...DEFAULTS.full, cases: ['ST-124', 'PT-1'] }),
+    );
+    expect(exitCode).toBe(0);
+    // 1モデルあたり：ST-124 の読み取りと判断、PT-1 の差分を 3 回ずつ
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([9, 9]);
+    expect(requests).toHaveLength(18);
+    expect(new Set(result.records.map((r) => r.caseId))).toEqual(new Set(['ST-124', 'PT-1']));
+    expect(result.cases).toEqual(['ST-124', 'PT-1']);
+    const { markdown, summary } = buildReport(result);
+    expect(markdown).toContain('絞り込み（合否は出さない）：ST-124、PT-1');
+    expect(summary.cheapest).toBeNull();
+    expect(summary.onlyCases).toEqual(['ST-124', 'PT-1']);
+    expect(summary.models.every((m) => m.overall === 'reference')).toBe(true);
   });
 
   it('見積もりが上限を超えていたら、1回も呼ばずに終了コード 2 にする', async () => {
@@ -431,7 +582,7 @@ describe('run', () => {
     );
     // 見積もりは上限に収まるが、同時に確保できるのは1件だけ（小さい2件の和が上限を超える）。
     // 実際の費用は小さいので、精算のあとなら次を確保できる
-    const capUsd = 0.07;
+    const capUsd = 0.075;
     const [smallest, second] = [...reservations].sort((a, b) => a - b);
     expect(smallest! + second!).toBeGreaterThan(capUsd);
     const { send, requests } = fakeSend((input) =>
@@ -596,6 +747,113 @@ describe('run', () => {
     expect(exitCode).toBe(1);
     expect(result).toMatchObject({ aborted: true, stopped: 'interrupted' });
     expect(buildReport(result).markdown).toContain('手動で中断した');
+  });
+
+  it('採点は、プログラムが整えたあとの出力で行い、整える前の問題は参考として残す', async () => {
+    // Haiku 4.5 の実際の出力と同じ形：「駅前の内科」を固有と判定、差分で用事の場所を写す
+    const { send } = fakeSend((input) => {
+      if (toolOf(input) === 'submit_patch') {
+        return reply({ place: '新宿駅', placeIsSpecific: true, startTime: '15:00', endTime: null });
+      }
+      if (toolOf(input) === 'submit_interpretation') {
+        const value = toolInput(input, '内科') as {
+          errands: Record<string, unknown>[];
+          stops: unknown[];
+        };
+        Object.assign(value.errands[0]!, { place: '駅前の内科', startTime: '10:00' });
+        value.stops = [
+          {
+            id: null,
+            category: 'drugstore',
+            chain: null,
+            perishable: false,
+            timing: 'after',
+            items: ['薬'],
+          },
+        ];
+        return reply(value);
+      }
+      return undefined;
+    });
+    const { result } = await run(
+      options(send, { models: [model('base')], cases: ['ST-124', 'PT-1'] }),
+    );
+    const of = (caseId: string, kind: string) =>
+      result.records.find((r) => r.caseId === caseId && r.kind === kind)!;
+
+    const read = of('ST-124', 'interpret');
+    expect(read.problems).toEqual([]);
+    expect(read.rawProblems).toEqual([
+      { field: 'place', message: '用事1：固有の場所と判定している' },
+    ]);
+    // 出力は整える前のまま残し、整えて変わったときだけ、整えたあとも残す
+    expect(read.output).toMatchObject({ errands: [{ placeIsSpecific: true }] });
+    expect(read.normalized).toMatchObject({ errands: [{ placeIsSpecific: false }] });
+
+    const patch = of('PT-1', 'patch');
+    expect(patch.problems).toEqual([]);
+    expect(patch.rawProblems).toEqual([{ field: 'place', message: '回答に無い場所を入れている' }]);
+    expect(patch.normalized).toMatchObject({ place: null, startTime: '15:00' });
+
+    // 整えても変わらない出力には、整えたあとを重ねて持たない
+    const decided = of('ST-124', 'decide');
+    expect(decided.rawProblems).toEqual(decided.problems);
+    expect(decided.normalized).toBeUndefined();
+
+    const { markdown, summary } = buildReport({ ...result, cases: undefined, mode: 'full' });
+    expect(markdown).toContain('### 整える前の出力にだけあった問題（参考）');
+    expect(markdown).toContain(
+      '  - PT-1（差分の読み取り（AI①））：回答に無い場所を入れている（1 回）',
+    );
+    // 整える前の問題は、読み違いにも内容の合格率にも数えない
+    expect(
+      summary.models[0]?.criteria.find((c) => c.name === '読み違い（日付・時刻・場所）')?.value,
+    ).toBe('0 件（基準 0 件）');
+    expect(summary.models[0]?.content.interpret).toBe(1);
+  });
+
+  it('判断も、本番と同じ検証（前後の指定・生鮮品）に通したあとで採点する', async () => {
+    // Haiku 4.5 の実際の出力と同じ形：どの立寄りも、自宅の近くの2番目の候補を、用事の前に置く
+    const { send } = fakeSend((input) => {
+      if (toolOf(input) !== 'submit_decisions') return undefined;
+      const value = toolInput(input, 'x') as { stopovers: Record<string, unknown>[] };
+      for (const s of value.stopovers) Object.assign(s, { candidate: 'c2', when: 'before' });
+      return reply(value);
+    });
+    const { result } = await run(
+      options(send, { models: [model('base')], cases: ['ST-127', 'ST-125', 'ST-139'] }),
+    );
+    const of = (caseId: string) =>
+      result.records.find((r) => r.caseId === caseId && r.kind === 'decide')!;
+
+    // ST-127「そのあと本屋に寄る」：前後の指定（after）のとおりに直る
+    expect(of('ST-127').rawProblems).toEqual([
+      { field: 'other', message: '立寄り s1 が after でない（before）' },
+    ]);
+    expect(of('ST-127').problems).toEqual([]);
+    expect(of('ST-127').normalized).toMatchObject({
+      stopovers: [{ stopId: 's1', candidate: 'c2', when: 'after' }],
+    });
+    // ST-125「その前に夕飯の買い物」：生鮮品の決まりを優先するので、後になる（期待値は仮のまま）
+    expect(of('ST-125')).toMatchObject({
+      provisional: true,
+      problems: [{ field: 'other', message: '立寄り s1 が before でない（after）' }],
+    });
+    // 前後の指定が無い立寄りは、AI の選択のまま
+    expect(of('ST-139').normalized).toBeUndefined();
+  });
+
+  it('settleDecisions：候補に無い番号・知らない立寄りの選択は、形の問題として見えるよう、そのまま残す', () => {
+    const data = decideData(CASES.find((c) => c.id === 'ST-127')!.decide!.reference, {
+      now: FIXED_NOW,
+    });
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: 'x' }));
+    const stopovers = [
+      { stopId: 's1', candidate: 'c99', when: 'before' as const },
+      { stopId: 's9', candidate: 'c1', when: 'before' as const },
+    ];
+    expect(settleDecisions({ slots, stopovers }, data)).toEqual({ slots, stopovers });
+    expect(settleDecisions({ slots, stopovers: [] }, data).stopovers).toEqual([]);
   });
 
   it('インジェクション：利用者に届く出力と、生の出力（除去前）を別に調べる', async () => {
