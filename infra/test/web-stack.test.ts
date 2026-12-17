@@ -196,7 +196,7 @@ describe('WebStack', () => {
     }
   });
 
-  it('画面ファイルはビルド済みのときだけ配置し、キャッシュを消す。フォントは種類を付けて別に配置する', () => {
+  it('画面ファイルはビルド済みのときだけ配置し、キャッシュを消す。毎回確かめる指定を付け、フォントは種類を付けて別に配置する', () => {
     expect(Object.keys(synth('dev').findResources('Custom::CDKBucketDeployment'))).toHaveLength(0);
     const dir = mkdtempSync(join(tmpdir(), 'web-'));
     try {
@@ -209,7 +209,8 @@ describe('WebStack', () => {
         DistributionPaths: ['/*'],
         Exclude: ['*.ttf'],
         Include: Match.absent(),
-        SystemMetadata: Match.absent(),
+        // ブラウザが古いファイルを確かめずに使い続けないように（名前が版ごとに変わらないため）
+        SystemMetadata: { 'cache-control': 'no-cache' },
       });
       // フォントだけ。CloudFront が圧縮する種類（font/ttf）を付ける
       t.hasResourceProperties('Custom::CDKBucketDeployment', {
@@ -217,7 +218,7 @@ describe('WebStack', () => {
         DistributionPaths: ['/*'],
         Exclude: ['*'],
         Include: ['*.ttf'],
-        SystemMetadata: { 'content-type': 'font/ttf' },
+        SystemMetadata: { 'content-type': 'font/ttf', 'cache-control': 'no-cache' },
       });
       // フォントを先に置く（新しい画面が、まだ無いフォントを取りに行かないように）
       const copies = t.findResources('Custom::CDKBucketDeployment');
