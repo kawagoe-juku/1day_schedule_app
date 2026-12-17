@@ -28,7 +28,7 @@ import { HttpOrigin, S3BucketOrigin } from 'aws-cdk-lib/aws-cloudfront-origins';
 import { AaaaRecord, ARecord, RecordTarget } from 'aws-cdk-lib/aws-route53';
 import { CloudFrontTarget } from 'aws-cdk-lib/aws-route53-targets';
 import { Bucket } from 'aws-cdk-lib/aws-s3';
-import { BucketDeployment, Source } from 'aws-cdk-lib/aws-s3-deployment';
+import { BucketDeployment, CacheControl, Source } from 'aws-cdk-lib/aws-s3-deployment';
 import type { ISecret } from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
 import { existsSync } from 'node:fs';
@@ -168,6 +168,11 @@ export class WebStack extends Stack {
         distributionPaths: ['/*'],
         prune: true,
         memoryLimit: 512,
+        // 画面ファイルは名前が版ごとに変わらない（index.html → flutter_bootstrap.js → main.dart.js を
+        // 版なしの名前で読む）。付けないと、ブラウザが手元の古いファイルを確かめずに使い続け、
+        // リリースが反映されない。no-cache は「使う前に毎回確かめる」で、変わっていなければ 304 で済む。
+        // CloudFront 側の保持は 1 秒になり（CACHING_OPTIMIZED の最小 TTL）、あとは S3 に確かめる
+        cacheControl: [CacheControl.noCache()],
       };
       // フォント（.ttf）は別に配置して、種類を付ける。付けないと binary/octet-stream になり、
       // CloudFront が圧縮しない（圧縮するのは font/ttf など、決まった種類だけ）。
