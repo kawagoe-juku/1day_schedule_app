@@ -58,6 +58,19 @@ export const STORE_TYPE: Partial<Record<StoreCategory, string>> = {
   restaurant: 'restaurant',
 };
 
+/**
+ * ツールの項目に付ける説明（JSON Schema の description）。system の箇条書きと同じ決まりを、項目のそばにも書く。
+ * 固定の文だけにする（利用者の文字列を入れない）
+ */
+const DESCRIBE = {
+  placeIsSpecific:
+    'その名前だけで地図の1か所に決まるなら true（東京駅、横浜アリーナ、港区芝公園4-2-8、みどり歯科、吉祥寺）。どこの店・施設かが決まらない呼び方は false（歯医者、駅前の皮膚科、近所のスーパー、会社、駅、保育園、いつもの店）',
+  startTime:
+    '用事が始まる時刻（その場所に着いている時刻）。HH:mm。家を出る時刻・出発の時刻は入れない。書かれていなければ null',
+  category:
+    '買う店の種類。日用品・洗剤・ティッシュ・薬は drugstore、食材・飲み物は supermarket、工具・園芸・収納は home_center、パン屋の指定は bakery、外食は restaurant。convenience は「コンビニ」と書かれたときだけ。どれでもなければ other',
+} as const;
+
 /** 仮定の文（最大3件、各80文字） */
 const assumptions = z
   .array(aiText(80))
@@ -71,15 +84,17 @@ const Errand = z.object({
   title: aiText(40).transform((value) => value || '用事'),
   kind: z.enum(['meal', 'party', 'other']),
   place: optionalText(100),
-  /** 固有の場所か（「歯医者」「カフェ」のような一般名詞は false） */
-  placeIsSpecific: z.boolean(),
-  startTime: time,
+  /** 固有の場所か（「歯医者」「駅前の内科」のように、どこの施設かが決まらない呼び方は false） */
+  placeIsSpecific: z.boolean().describe(DESCRIBE.placeIsSpecific),
+  startTime: time.describe(DESCRIBE.startTime),
   endTime: time,
 });
 
 const Stop = z.object({
   id: optionalId,
-  category: z.enum(Object.keys(STORE_LABEL) as [StoreCategory, ...StoreCategory[]]),
+  category: z
+    .enum(Object.keys(STORE_LABEL) as [StoreCategory, ...StoreCategory[]])
+    .describe(DESCRIBE.category),
   /** 店のチェーン名の指定（「マツキヨで」など）。無ければ null */
   chain: optionalText(40),
   /** 生鮮品・冷蔵品を含む */
@@ -160,9 +175,11 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 
 # 読み取り方
 - errands：場所と時刻のある用事（待ち合わせ、通院、打ち合わせ、飲み会など）。書かれていない場所・時刻は推測せず null にします。
-- placeIsSpecific：場所が固有の名称（駅名、施設名、店名、住所）なら true。「歯医者」「カフェ」「会社」のような一般名詞は false。
+- placeIsSpecific：その名前だけで、地図の1か所に決まるなら true。例：東京駅、横浜アリーナ、港区芝公園4-2-8、みどり歯科、吉祥寺（駅名・施設名・住所・店名・地名）。どこの店・施設かが決まらない呼び方は false。例：歯医者、駅前の皮膚科、近所のスーパー、会社、駅、保育園、いつもの店（「駅前の」「近所の」が付いても、1か所には決まりません）。
+- startTime：用事が始まる時刻（その場所に着いている時刻）です。「8時に家を出る」「10時に出発」は家を出る時刻なので、startTime には入れず null にします。
 - kind：食事の予定は meal、飲み会・宴会は party、それ以外は other。
 - stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos があれば、そこに書かれた買う物も含めます。
+- category：品目から、買う店の種類を決めます。日用品・洗剤・ティッシュ・薬は drugstore、食材・飲み物は supermarket、工具・園芸・収納は home_center、パン屋の指定は bakery、外食は restaurant。convenience は「コンビニ」と書かれたときだけ。どれでもなければ other。
 - perishable：生鮮品・冷蔵品・冷凍品を含むなら true。
 - date：today か tomorrow。それ以外の日（明後日、来週など）は other。日付が書かれていなければ today。
 - mode：移動手段の指定が無ければ train。
@@ -184,7 +201,9 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 const PATCH_SYSTEM = `あなたは、外出の計画を作るための「読み取り係」です。<data> の errand（用事）について、question（確認の質問）への answer（利用者の回答）から分かったことを、submit_patch で提出します。
 
 - 回答から分かった項目だけを埋めます。回答に書かれていない項目は null にします（errand の値を写しません）。
-- placeIsSpecific：場所が固有の名称（駅名、施設名、店名、住所）なら true。
+- 例：errand の place が「渋谷駅」で、answer が「18時からです」なら、place は null、startTime は 18:00。errand の startTime が 10:00 で、answer が「駅前のみどり歯科です」なら、place は「駅前のみどり歯科」、startTime は null。
+- placeIsSpecific：その名前だけで、地図の1か所に決まるなら true（駅名・施設名・住所・店名・地名）。「歯医者」「駅前の皮膚科」「近所のスーパー」のように、どこの店・施設かが決まらない呼び方は false。
+- startTime：用事が始まる時刻です。家を出る時刻は入れません。
 - 時刻は HH:mm（24時間制）。`;
 
 const DECIDE_SYSTEM = `あなたは、外出の計画を作るための「判断係」です。<data> の用事（errands）・買い物（stops）・店の候補（candidates）・その日の条件を見て、submit_decisions で提出します。時刻の計算はしません。
