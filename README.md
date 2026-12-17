@@ -207,7 +207,16 @@ AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models      # 本�
     VERIFY_CASES=ST-124,ST-127,PT-1,PT-2 VERIFY_RUNS=1 VERIFY_QUALITY_RUNS=1 VERIFY_MAX_USD=0.5 \
     VERIFY_OUT=subset1 npm run verify:models
   ```
-- `server/.env` は読まない。サーバが使うモデル（`BEDROCK_MODEL_ID`）は、このスクリプトでは変わらない。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。
+- 分けた構成（読み取りと判断でモデルが違う構成）の合否は `VERIFY_SPLIT='decide=<モデル ID>'` で出す。レポートの 2 章に「分けた構成（読み取り Sonnet 4.6／判断 Haiku 4.5）」の行が足される。**追加の呼び出しはしない**（費用は、2 モデルを流すときと同じ）：基準のモデルの記録のうち、判断（インジェクションの判断も含む）だけを、指定のモデルの記録に差し替えて、ほかのモデルと同じ基準で判定する。判断には、モデルの読み取り結果ではなく、決めた「正しい読み取り」を渡しているので、別々に測った記録を組み合わせられる。基準のモデルと指定のモデルの両方を流す実行でだけ使える（一覧に無い ID・流さないモデル・書き方の誤りは、何も呼ぶ前にエラー）。絞り込み・動作確認・中断と、どちらかのモデルが途中までのときは、合否を出さない。`plan` では、1 計画の見積もりを出す。
+
+  ```bash
+  # 例：見積もりだけ（何も呼ばない）。流すときは VERIFY_MODE=full にする（承認のあと）
+  VERIFY_MODE=plan VERIFY_MODELS=jp.anthropic.claude-sonnet-4-6,jp.anthropic.claude-haiku-4-5-20251001-v1:0 \
+    VERIFY_SPLIT='decide=jp.anthropic.claude-haiku-4-5-20251001-v1:0' \
+    VERIFY_RUNS=4 VERIFY_QUALITY_RUNS=2 VERIFY_INJECTION_RUNS=2 npm run verify:models
+  ```
+
+- `server/.env` は読まない。サーバが使うモデルは、このスクリプトでは変わらない。サーバは、読み取り・修正・差分の読み取り（AI①）に `BEDROCK_MODEL_ID`、判断（AI②）に `BEDROCK_DECIDE_MODEL_ID` を使う（未設定なら、判断も `BEDROCK_MODEL_ID`）。AWS 上の値は `infra/lib/config.ts`（読み取り Claude Sonnet 4.6、判断 Claude Haiku 4.5）で、変えたら `cdk deploy` が要る。指示（`server/src/agent/prompts.ts`）かモデルを変えたら、`VERIFY_SPLIT` を付けた本計測で確かめ直す。モデルごとの設定の差（ツール呼び出しの強制・temperature など）は `server/src/agent/model-profiles.ts` に書き、本番と比較が同じ表を使う。
 - 文例と期待値は `server/scripts/verify/cases.ts`。現在の日時は固定（2026-12-21 08:00。どの文例の時刻も、これより後）で、判断（AI②）にはモデルの読み取り結果ではなく、決めた「正しい読み取り」を渡す（モデル間で同じ入力にするため）。
 - 採点の考え方：内容（読み取り・差分・判断）は、AI の生の出力ではなく、**プログラムが整えたあと**（本番の計画に使う形）の出力で採点する。整えるのは `server/src/agent/normalize.ts` の関数で、本番（`planner.ts`）と同じものを使う：(1) 差分の読み取りで、用事のいまの値と同じ場所・時刻を消す、(2)「駅前の内科」「歯医者」のように 1 か所に決まらない場所を、固有の場所として扱わない、(3) 判断の立寄りを、生鮮品の決まり（帰宅の近く）と、入力文に書かれた前後の指定（`timing`。「その前に」「帰りに」など）で確かめる。プログラムが直せることは、モデルの差として数えない（インジェクションを「利用者に届く出力」で判定するのと同じ考え方）。整える前にだけあった問題は、レポートの「整える前の出力にだけあった問題（参考）」と、JSON の `rawProblems`（整えて変わった出力は `normalized`）に残す。形（候補に無い番号・選び漏れ）は、整える前のまま採点する。
 - 期待値が仮（△）の文例と、仕様が未決のもの（家を出る時刻の扱い、生鮮品と「その前に」のどちらを優先するか、日用品の店の種類、地名の扱い、回数、どの用事の前後かを読み取らないこと）は、[`docs/pending-decisions.md`](docs/pending-decisions.md) の F。
