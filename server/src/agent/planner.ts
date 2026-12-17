@@ -284,11 +284,12 @@ export async function revisePlan(
             startTime: timeOf(e.start),
             endTime: timeOf(e.end),
           })),
-          stops: stops.map(({ id, category, chain, perishable }) => ({
+          stops: stops.map(({ id, category, chain, perishable, timing }) => ({
             id,
             category,
             chain: chain ?? null,
             perishable,
+            timing: timing ?? null,
           })),
           purchaseItems: Object.fromEntries(kept.map((p) => [p.sourceId, p.items])),
         },
@@ -518,11 +519,12 @@ async function advance(
             start: timeOf(e.start),
             end: timeOf(e.end),
           })),
-          stops: stops.map(({ id, category, chain, perishable }) => ({
+          stops: stops.map(({ id, category, chain, perishable, timing }) => ({
             id,
             category,
             chain: chain ?? null,
             perishable,
+            timing: timing ?? null,
           })),
           candidates: found.candidates.map((c) => ({
             stopId: c.stopId,

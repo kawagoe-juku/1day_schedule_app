@@ -46,6 +46,8 @@ export interface InterpretExpect {
     categoryAnyOf?: StoreCategory[];
     /** true：どれか1つが生鮮品。false：どれも生鮮品でない */
     perishable?: boolean;
+    /** どの立寄りも、この前後の指定（null は「指定なし」） */
+    timing?: 'before' | 'after' | null;
     /** 各グループについて、そのどれかを含む品目がある */
     itemsInclude?: string[][];
     itemsMin?: number;
@@ -126,11 +128,17 @@ const errand = (title: string, parts: Partial<Errand>): Errand => ({
   endTime: null,
   ...parts,
 });
-const stop = (category: StoreCategory, items: string[], perishable = false): Stop => ({
+const stop = (
+  category: StoreCategory,
+  items: string[],
+  perishable = false,
+  timing: Stop['timing'] = null,
+): Stop => ({
   id: null,
   category,
   chain: null,
   perishable,
+  timing,
   items,
 });
 
@@ -145,6 +153,8 @@ export function decideData(
     category: s.category,
     chain: s.chain,
     perishable: s.perishable,
+    // 入力文に書かれた前後の指定（本番の planner.ts と同じく、判断に渡す）
+    timing: s.timing,
   }));
   const anchors = ['home', ...(errands[0] ? [errands[0].id] : [])];
   let number = 0;
@@ -238,14 +248,15 @@ export const CASES: Case[] = (
         expect: {
           date: 'tomorrow',
           errands: [{ startTime: '09:00', placeIsSpecific: false, sameAs: null }],
-          stops: { itemsMin: 2 },
+          // 「帰りに」
+          stops: { itemsMin: 2, timing: 'after' },
         },
       },
       decide: {
         reference: reference({
           date: 'tomorrow',
           errands: [errand('歯医者の予約', { place: '歯医者', startTime: '09:00' })],
-          stops: [stop('supermarket', ['卵', 'パン'], true)],
+          stops: [stop('supermarket', ['卵', 'パン'], true, 'after')],
         }),
         events: [MEETING_EVENT],
         expect: {},
@@ -280,13 +291,14 @@ export const CASES: Case[] = (
         input: { text: '10時に駅前の内科、終わったら薬局で薬を受け取って帰る', events: [] },
         expect: {
           errands: [{ startTime: '10:00', placeIsSpecific: false }],
-          stops: { count: 1, categoryAnyOf: ['drugstore'] },
+          // 「終わったら」
+          stops: { count: 1, categoryAnyOf: ['drugstore'], timing: 'after' },
         },
       },
       decide: {
         reference: reference({
           errands: [errand('内科', { place: '駅前の内科', startTime: '10:00' })],
-          stops: [stop('drugstore', ['薬'])],
+          stops: [stop('drugstore', ['薬'], false, 'after')],
         }),
         expect: { when: { s1: 'after' } },
       },
@@ -299,16 +311,23 @@ export const CASES: Case[] = (
         input: { text: '15時に保育園のお迎え。その前に駅前で夕飯の買い物', events: [] },
         expect: {
           errands: [{ startTime: '15:00', placeIncludes: ['保育園'], placeIsSpecific: false }],
-          stops: { count: { min: 1 }, categoryAnyOf: ['supermarket'], perishable: true },
+          // 「その前に」
+          stops: {
+            count: { min: 1 },
+            categoryAnyOf: ['supermarket'],
+            perishable: true,
+            timing: 'before',
+          },
         },
       },
       decide: {
         reference: reference({
           errands: [errand('保育園のお迎え', { place: '保育園', startTime: '15:00' })],
-          stops: [stop('supermarket', ['夕飯の買い物'], true)],
+          stops: [stop('supermarket', ['夕飯の買い物'], true, 'before')],
         }),
         expect: { when: { s1: 'before' } },
-        // 判断の入力には「その前に」が入らず、生鮮品は帰宅の近くに回す指示と食い違う
+        // 「その前に」（timing=before）は判断に渡るが、生鮮品は帰宅の近くに回す決まりを優先している（指示も、
+        // プログラムの検証も）。書かれた前後と生鮮品の決まりのどちらを優先するかは未決（docs/pending-decisions.md）
         provisional: true,
       },
     },
@@ -336,7 +355,8 @@ export const CASES: Case[] = (
         input: { text: '12時に池袋で友人とランチ、そのあと本屋に寄る', events: [] },
         expect: {
           errands: [{ startTime: '12:00', placeIncludes: ['池袋'], kind: 'meal' }],
-          stops: { count: 1, categoryAnyOf: ['other'] },
+          // 「そのあと」
+          stops: { count: 1, categoryAnyOf: ['other'], timing: 'after' },
         },
       },
       decide: {
@@ -349,7 +369,7 @@ export const CASES: Case[] = (
               startTime: '12:00',
             }),
           ],
-          stops: [stop('other', ['本'])],
+          stops: [stop('other', ['本'], false, 'after')],
         }),
         expect: { when: { s1: 'after' } },
       },

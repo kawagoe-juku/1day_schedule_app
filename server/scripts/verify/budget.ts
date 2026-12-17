@@ -9,11 +9,15 @@ export type CallKind = 'interpret' | 'decide' | 'patch';
 export type CallCounts = Record<CallKind, number>;
 type Price = ModelEntry['price'];
 
-/** 1回の呼び出しの想定トークン（見積もり用。動作確認の実測で直す） */
+/**
+ * 1回の呼び出しの想定トークン（見積もり用。実測で直す）。
+ * 2026-12 の実測（入力の平均）は、読み取り 約 2500・判断 約 2100・差分 約 1200。そのあと、指示の例と
+ * ツールの項目の説明で、読み取りは約 1000 文字、差分は約 500 文字増えたので、その分を足している（増えた分は未実測）
+ */
 export const TOKEN_ESTIMATE: Record<CallKind, { inputTokens: number; outputTokens: number }> = {
-  interpret: { inputTokens: 3500, outputTokens: 400 },
+  interpret: { inputTokens: 4000, outputTokens: 400 },
   decide: { inputTokens: 3500, outputTokens: 600 },
-  patch: { inputTokens: 800, outputTokens: 100 },
+  patch: { inputTokens: 2000, outputTokens: 100 },
 };
 
 export const costUsd = (price: Price, usage: { inputTokens: number; outputTokens: number }) =>

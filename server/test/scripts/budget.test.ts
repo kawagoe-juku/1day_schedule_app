@@ -16,7 +16,7 @@ describe('費用の計算', () => {
       { id: 'b', label: 'B', price: { input: 0.3, output: 1.5 }, role: 'candidate' as const },
     ];
     const result = estimate(models, { interpret: 10, decide: 5, patch: 2 });
-    const input = 10 * 3500 + 5 * 3500 + 2 * 800;
+    const input = 10 * 4000 + 5 * 3500 + 2 * 2000;
     const output = 10 * 400 + 5 * 600 + 2 * 100;
     expect(result.perModel[0]).toEqual({
       id: 'a',
@@ -27,7 +27,7 @@ describe('費用の計算', () => {
     });
     expect(result.perModel[1]!.usd).toBeCloseTo(result.perModel[0]!.usd / 10, 10);
     expect(result.totalUsd).toBeCloseTo(result.perModel[0]!.usd * 1.1, 10);
-    expect(TOKEN_ESTIMATE.patch).toEqual({ inputTokens: 800, outputTokens: 100 });
+    expect(TOKEN_ESTIMATE.patch).toEqual({ inputTokens: 2000, outputTokens: 100 });
   });
 });
 

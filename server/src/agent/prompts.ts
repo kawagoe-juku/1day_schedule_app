@@ -69,6 +69,8 @@ const DESCRIBE = {
     '用事が始まる時刻（その場所に着いている時刻）。HH:mm。家を出る時刻・出発の時刻は入れない。書かれていなければ null',
   category:
     '買う店の種類。日用品・洗剤・ティッシュ・薬は drugstore、食材・飲み物は supermarket、工具・園芸・収納は home_center、パン屋の指定は bakery、外食は restaurant。convenience は「コンビニ」と書かれたときだけ。どれでもなければ other',
+  timing:
+    'その買い物を、用事の前に済ませると書かれていれば before（その前に、行く前に、行きに）、用事の後と書かれていれば after（そのあと、終わったら、帰りに）。書かれていなければ null',
 } as const;
 
 /** 仮定の文（最大3件、各80文字） */
@@ -99,6 +101,8 @@ const Stop = z.object({
   chain: optionalText(40),
   /** 生鮮品・冷蔵品を含む */
   perishable: z.boolean(),
+  /** 用事の前に寄るか後に寄るかの、入力文での指定（「その前に」「帰りに」など）。書かれていなければ null */
+  timing: z.enum(['before', 'after']).nullable().describe(DESCRIBE.timing),
   items: z.array(aiText(40)).transform((list) => list.filter((text) => text !== '').slice(0, 20)),
 });
 
@@ -181,6 +185,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos があれば、そこに書かれた買う物も含めます。
 - category：品目から、買う店の種類を決めます。日用品・洗剤・ティッシュ・薬は drugstore、食材・飲み物は supermarket、工具・園芸・収納は home_center、パン屋の指定は bakery、外食は restaurant。convenience は「コンビニ」と書かれたときだけ。どれでもなければ other。
 - perishable：生鮮品・冷蔵品・冷凍品を含むなら true。
+- timing：その買い物・食事を、用事の前に済ませると書かれていれば before（「その前に」「行く前に」「行きに」）、用事の後と書かれていれば after（「そのあと」「終わったら」「帰りに」）。前後が書かれていなければ null（推測しません）。
 - date：today か tomorrow。それ以外の日（明後日、来週など）は other。日付が書かれていなければ today。
 - mode：移動手段の指定が無ければ train。
 - errands に入れるのは、text に書かれた用事だけです。events（その日にすでに入っている予定）は参考の情報で、errands には入れません。text の用事が events のどれかと同じ予定のときだけ、その用事の sameAs に events の id を入れます。
@@ -193,7 +198,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 
 # 修正のとき（current があるとき）
 - text は、いまの計画（current）への修正指示です。指示で変える用事・立寄りだけを、id を付けて返します。変えないものは返しません（そのまま残ります）。
-- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類）は current の値をそのまま入れます。
+- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類・timing）は current の値をそのまま入れます。
 - 取りやめるものは、removedIds に id を入れます（errands・stops には入れません）。新しく加わるものは、id を null にして返します。
 - date と mode は、指示で変えるとき以外は current の値をそのまま返します。shoppingTime は、指示で出かける時刻を変えるときだけ入れます。
 - current.purchaseItems は、いま買う予定の品目です。品目が変わる立寄りだけを返し、items には、修正を反映したあとの品目をすべて入れます。品目が無くなる立寄りは、removedIds に入れます。`;
@@ -216,6 +221,7 @@ ${SLOTS.map((slot, index) => `${index + 1}. ${slot.id}（${slot.name}）：${slo
 - stops の1件ごとに、candidates からその stop の候補を1つ選び、番号（c1 など）を candidate に入れます。候補が無い stop は入れません。
 - when：候補の場所（anchor）の用事の前に寄るなら before、後なら after。anchor が home のときは、出発してすぐが before、帰宅の直前が after。
 - perishable が true の買い物は、できるだけ帰宅に近いところで寄ります。
+- timing が before の買い物は最初の用事の前に、after の買い物は最後の用事の後に置きます（利用者が書いた前後の指定です）。perishable が true のときは、帰宅に近いところを優先します。timing が null の買い物は、ほかの決まりで決めます。
 - priority が points のときは、ポイントの対象（point がある候補）を選びます。save_money のときは近い店、on_time のときは用事に遅れない位置を選びます。`;
 
 /** 読み取り・修正（AI①） */

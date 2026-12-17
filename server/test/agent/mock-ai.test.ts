@@ -134,6 +134,31 @@ describe('モックの AI・地図・乗換で計画を作る', () => {
     expect(stopovers(removed)).toHaveLength(0);
   });
 
+  it('「帰りに」「その前に」を、立寄りの前後の指定として読み、修正のあとも保つ', async () => {
+    const after = await startPlan(deps, ctx, '明日、東京駅に13時に待ち合わせ。帰りに牛乳を買う');
+    expect(after.draft.stops.map((s) => s.timing)).toEqual(['after']);
+    const before = await startPlan(
+      deps,
+      ctx,
+      '明日、東京駅に13時に待ち合わせ。その前にドラッグストアで洗剤を買う',
+    );
+    expect(before.draft.stops.map((s) => s.timing)).toEqual(['before']);
+    const none = await startPlan(deps, ctx, '明日、東京駅に13時に待ち合わせ。牛乳を買いたい');
+    expect(none.draft.stops[0]).not.toHaveProperty('timing');
+
+    // 修正（品目を減らす）では、いまの計画の指定をそのまま返す
+    const first = await startPlan(
+      deps,
+      ctx,
+      '明日、東京駅に13時に待ち合わせ。帰りに牛乳と卵を買う',
+    );
+    const revised = await revisePlan(deps, ctx, saved(first), {
+      instruction: '卵は買わなくていい',
+      purchaseItems: first.purchaseItems,
+    });
+    expect(revised.draft.stops.map((s) => s.timing)).toEqual(['after']);
+  });
+
   it('外出と関係のない入力・対象外の日は 400 にする', async () => {
     await expect(startPlan(deps, ctx, 'こんにちは')).rejects.toMatchObject({ statusCode: 400 });
     await expect(startPlan(deps, ctx, '来週、東京駅に13時')).rejects.toMatchObject({

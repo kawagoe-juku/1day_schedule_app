@@ -34,6 +34,13 @@ const STORE_WORDS: [RegExp, StoreCategory][] = [
   [/パン屋/, 'bakery'],
 ];
 const CANCEL = /買わなく|やめ|中止|キャンセル|行かない/;
+/** 買い物を用事の前・後に寄るという指定（文のどこかにあれば、すべての立寄りに付ける） */
+const timingOf = (text: string) =>
+  /その前に|行く前に|行きに/.test(text)
+    ? ('before' as const)
+    : /そのあと|その後|終わったら|帰りに/.test(text)
+      ? ('after' as const)
+      : null;
 
 const pad = (n: number) => String(n).padStart(2, '0');
 /** 文の中の時刻。「N時まで」は end、それ以外の最初の時刻が start。end が無ければ、開始の1時間後にする */
@@ -82,6 +89,7 @@ function stopsOf(text: string, memos: string[] = []) {
     category,
     chain: null,
     perishable: category === 'supermarket',
+    timing: timingOf(text),
     items: list,
   }));
 }
@@ -151,7 +159,7 @@ function revise({ text, current }: InterpretInput) {
       if (text.includes(STORE_LABEL[stop.category]) || (items.length > 0 && left.length === 0)) {
         removedIds.push(stop.id);
       } else if (left.length < items.length) {
-        stops.push({ ...stop, items: left });
+        stops.push({ timing: null, ...stop, items: left });
       }
     }
     if (removedIds.length === 0 && stops.length === 0 && text.includes('買')) {
@@ -167,6 +175,7 @@ function revise({ text, current }: InterpretInput) {
         category: 'drugstore',
         chain: null,
         perishable: false,
+        timing: timingOf(text),
         items: ['買い物'],
       });
     }

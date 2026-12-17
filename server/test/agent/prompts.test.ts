@@ -23,6 +23,19 @@ describe('Interpretation（読み取りの出力）', () => {
     expect(Interpretation.parse(interpretation)).toEqual(interpretation);
   });
 
+  it('立寄りの前後の指定（timing）は、before・after・null だけを受け入れる（項目は必須）', () => {
+    const withTiming = (timing: unknown) => ({
+      ...interpretation,
+      stops: [{ ...SUPERMARKET, timing }],
+    });
+    for (const timing of ['before', 'after', null]) {
+      expect(Interpretation.parse(withTiming(timing)).stops[0]?.timing).toBe(timing);
+    }
+    for (const timing of ['later', '', 'その前に', undefined]) {
+      expect(Interpretation.safeParse(withTiming(timing)).success, String(timing)).toBe(false);
+    }
+  });
+
   it('上限を超えた件数・文字数は、切り詰めて受け入れる', () => {
     const parsed = Interpretation.parse({
       ...interpretation,
@@ -170,6 +183,7 @@ describe('AI の呼び出しの定義', () => {
     expect(errandOf?.endTime?.description).toBeUndefined();
     const stopOf = schema(0).properties?.stops?.items?.properties;
     expect(stopOf?.category?.description).toMatch(/日用品.*drugstore.*コンビニ/);
+    expect(stopOf?.timing?.description).toMatch(/before.*after.*書かれていなければ null/);
     // 差分の読み取りも、同じ説明を使う
     const patchOf = schema(1).properties;
     expect(patchOf?.placeIsSpecific?.description).toBe(errandOf?.placeIsSpecific?.description);
@@ -182,6 +196,15 @@ describe('AI の呼び出しの定義', () => {
     expect(interpret).toMatch(/家を出る時刻なので、startTime には入れず null/);
     expect(interpret).toMatch(/日用品・洗剤・ティッシュ・薬は drugstore/);
     expect(patch).toMatch(/place は null、startTime は 18:00/);
+  });
+
+  it('前後の指定（timing）を、読み取りの指示で読ませ、判断の指示でそのとおりに置かせる', () => {
+    const [interpret, , decide] = calls.map((c) => c.system);
+    expect(interpret).toMatch(/timing：.*before（「その前に」.*after（「そのあと」.*「帰りに」/);
+    expect(interpret).toMatch(/件名・場所・時刻・店の種類・timing/);
+    expect(decide).toMatch(
+      /timing が before の買い物は最初の用事の前に、after の買い物は最後の用事の後/,
+    );
   });
 
   it('判断の指示は、テンプレートの全スロットを順番どおりに挙げる', () => {

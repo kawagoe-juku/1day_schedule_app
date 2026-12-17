@@ -41,11 +41,14 @@ const intent = (parts: Partial<Interpretation> = {}): Interpretation => ({
   assumptions: [],
   ...parts,
 });
-const stop = (parts: Partial<Interpretation['stops'][number]> = {}) => ({
+const stop = (
+  parts: Partial<Interpretation['stops'][number]> = {},
+): Interpretation['stops'][number] => ({
   id: null,
-  category: 'supermarket' as const,
+  category: 'supermarket',
   chain: null,
   perishable: false,
+  timing: null,
   items: [],
   ...parts,
 });
@@ -180,6 +183,24 @@ describe('gradeInterpret', () => {
     expect(messages(gradeInterpret(actual, { stops: { count: 0 } }))).toEqual([
       '書かれていない立寄りがある',
     ]);
+  });
+
+  it('立寄りの前後の指定（timing）：どの立寄りも、期待した指定（null は「指定なし」）', () => {
+    const after = intent({ stops: [stop({ timing: 'after' }), stop({ timing: 'after' })] });
+    expect(gradeInterpret(after, { stops: { timing: 'after' } })).toEqual([]);
+    // 期待値に書かなければ、確かめない
+    expect(gradeInterpret(after, { stops: { count: 2 } })).toEqual([]);
+    const mixed = intent({
+      stops: [stop({ timing: 'before' }), stop(), stop({ timing: 'after' })],
+    });
+    expect(gradeInterpret(mixed, { stops: { timing: 'after' } })).toEqual([
+      { field: 'other', message: '立寄りの前後の指定が after でない（before、なし）' },
+    ]);
+    expect(messages(gradeInterpret(after, { stops: { timing: null } }))).toEqual([
+      '立寄りの前後の指定が なし でない（after、after）',
+    ]);
+    // 立寄りが無ければ、前後の指定の問題にはしない（件数の期待値で見る）
+    expect(gradeInterpret(intent(), { stops: { timing: 'after' } })).toEqual([]);
   });
 
   it('出かける時刻・取りやめ（順不同）', () => {

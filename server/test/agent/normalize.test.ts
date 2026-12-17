@@ -92,7 +92,16 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
           endTime: null,
         }),
       ],
-      stops: [{ id: null, category: 'drugstore', chain: null, perishable: false, items: ['薬'] }],
+      stops: [
+        {
+          id: null,
+          category: 'drugstore',
+          chain: null,
+          perishable: false,
+          timing: 'after',
+          items: ['薬'],
+        },
+      ],
       removedIds: [],
       shoppingTime: null,
       assumptions: [],

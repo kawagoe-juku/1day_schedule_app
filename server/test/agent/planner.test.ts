@@ -838,6 +838,35 @@ describe('revisePlan（修正）', () => {
     ]);
   });
 
+  it('立寄りの前後の指定（timing）を、判断（AI②）と、修正の読み取り（いまの計画）に渡す', async () => {
+    const { deps, calls } = setup({
+      interpret: intent({
+        stops: [
+          { ...SUPERMARKET, perishable: false, timing: 'after' },
+          { ...SUPERMARKET, category: 'drugstore', perishable: false },
+        ],
+      }),
+      revise: intent({ errands: [], stops: [] }),
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.draft.stops.map((s) => s.timing)).toEqual(['after', undefined]);
+    const timings = (operation: string) =>
+      calls.findLast((c) => c.operation === operation)?.data as {
+        stops?: { id: string; timing: unknown }[];
+        current?: { stops: { id: string; timing: unknown }[] };
+      };
+    const expected = [
+      { id: 's2', timing: 'after' },
+      { id: 's3', timing: null },
+    ];
+    expect(timings('decide')?.stops).toMatchObject(expected);
+    await revisePlan(deps, context(), saved(first), { instruction: '少し早めに出たい' });
+    expect(timings('revise')?.current?.stops).toMatchObject(expected);
+    // 修正のあとの判断にも、同じ指定が渡る
+    expect(timings('decide')?.stops).toMatchObject(expected);
+    expect(calls.map((c) => c.operation)).toEqual(['interpret', 'decide', 'revise', 'decide']);
+  });
+
   it('返されなかった用事・立寄りは、そのまま残す。対象日の変更は受け付けず、注意に入れる', async () => {
     const { outcome } = await revise({ date: 'tomorrow', errands: [], stops: [] });
     expect(outcome.draft.date).toBe('2026-11-25');

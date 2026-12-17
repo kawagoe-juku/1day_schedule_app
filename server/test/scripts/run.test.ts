@@ -499,7 +499,7 @@ describe('run', () => {
     );
     // 見積もりは上限に収まるが、同時に確保できるのは1件だけ（小さい2件の和が上限を超える）。
     // 実際の費用は小さいので、精算のあとなら次を確保できる
-    const capUsd = 0.07;
+    const capUsd = 0.08;
     const [smallest, second] = [...reservations].sort((a, b) => a - b);
     expect(smallest! + second!).toBeGreaterThan(capUsd);
     const { send, requests } = fakeSend((input) =>
@@ -679,7 +679,14 @@ describe('run', () => {
         };
         Object.assign(value.errands[0]!, { place: '駅前の内科', startTime: '10:00' });
         value.stops = [
-          { id: null, category: 'drugstore', chain: null, perishable: false, items: ['薬'] },
+          {
+            id: null,
+            category: 'drugstore',
+            chain: null,
+            perishable: false,
+            timing: 'after',
+            items: ['薬'],
+          },
         ];
         return reply(value);
       }

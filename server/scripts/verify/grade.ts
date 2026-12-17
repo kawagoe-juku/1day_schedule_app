@@ -112,6 +112,15 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
     if (stops.perishable !== undefined && perishable !== stops.perishable) {
       add('other', stops.perishable ? '生鮮品の印が無い' : '生鮮品の印がある');
     }
+    if (stops.timing !== undefined) {
+      const others = actual.stops.map((s) => s.timing).filter((t) => t !== stops.timing);
+      if (others.length > 0) {
+        add(
+          'other',
+          `立寄りの前後の指定が ${shown(stops.timing)} でない（${others.map(shown).join('、')}）`,
+        );
+      }
+    }
     const items = actual.stops.flatMap((s) => s.items);
     for (const group of stops.itemsInclude ?? []) {
       if (!items.some((item) => group.some((part) => item.includes(part)))) {
