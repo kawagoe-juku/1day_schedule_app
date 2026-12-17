@@ -11,7 +11,15 @@ import 'json_nulls.dart';
 typedef AccessTokenGetter = Future<String?> Function();
 
 /// サーバにつながるまでの待ち時間の上限。
+///
+/// ブラウザでは、応答のヘッダが届くまでの上限として働く（接続だけの時間は測れないため）。
 const apiConnectTimeout = Duration(seconds: 10);
+
+/// 連携の解除・退会の応答が始まるまで待つ時間の上限。
+///
+/// サーバが連携先の許可の取り消しを最大 10 秒待つので、[apiConnectTimeout] より延ばす
+/// （CloudFront の時間切れ 30 秒よりは短くする）。
+const apiRevokeConnectTimeout = Duration(seconds: 25);
 
 /// 応答を待つ時間の上限。行動計画の生成のように長くかかる API は、呼び出し側で個別に延ばす。
 const apiReceiveTimeout = Duration(seconds: 30);

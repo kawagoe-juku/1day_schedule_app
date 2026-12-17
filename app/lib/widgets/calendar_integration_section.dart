@@ -1,3 +1,4 @@
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -98,7 +99,10 @@ class _CalendarIntegrationSectionState
       await ref
           .read(apiProvider)
           .calendar
-          .deleteIntegration(provider: provider);
+          .deleteIntegration(
+            provider: provider,
+            options: Options(connectTimeout: apiRevokeConnectTimeout),
+          );
     } on Object catch (error) {
       return _failed(provider, error);
     }
