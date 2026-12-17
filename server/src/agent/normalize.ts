@@ -86,3 +86,75 @@ export function normalizePatch(errand: PatchTarget, patch: ErrandPatch): ErrandP
     endTime: fresh(patch.endTime, errand.endTime),
   };
 }
+
+/** 立寄りの候補のうち、前後を決めるのに使う項目（本番の StoreCandidate も、モデル比較の候補も、この形を持つ） */
+export interface StopoverOption {
+  /** 候補の番号（c1, c2…） */
+  candidate: string;
+  /** 置く場所（home、または用事の ID） */
+  anchor: string;
+  /** その候補で選べる置き方（その時刻に営業しているもの） */
+  when: readonly ('before' | 'after')[];
+}
+
+export interface SettledStopover<C extends StopoverOption> {
+  picked: C;
+  when: 'before' | 'after';
+  /**
+   * 守れなかった決まり（呼び出し側が、注意の文にする）。
+   * perishable＝生鮮品なのに、最後の用事の後に寄れる候補が無い／timing＝書かれた前後に寄れる候補が無い
+   */
+  unmet?: 'perishable' | 'timing';
+}
+
+/**
+ * 判断（AI②）が選んだ立寄りの候補と前後を、プログラムの決まりで確かめて決める。
+ * - 候補に無い番号・選ばれなかった立寄りは、最初の候補にする。その候補で寄れない前後は、寄れるほうにする
+ * - 生鮮品は、帰宅に近いところ（最後の用事の後、または帰宅の前）に替える
+ * - 入力文に前後の指定（timing）があれば、その前後で寄れる候補にする：before は「最初の用事の前（または出発してすぐ）」、
+ *   after は「最後の用事の後（または帰宅の前）」。AI が選んだ候補で寄れればそれ、だめなら同じ立寄りの別の候補
+ * - 生鮮品の決まりは、前後の指定より優先する（どちらを優先するかは未決。docs/pending-decisions.md）
+ * - 決まりを守れる候補が無ければ、AI の選択のままにして unmet を返す
+ * 指定が無い（timing が null）生鮮品でない立寄りは、AI の選択をそのまま使う。
+ * candidates は、その立寄りの候補だけを渡す。候補が無ければ null
+ */
+export function settleStopover<C extends StopoverOption>(args: {
+  stop: { perishable: boolean; timing?: 'before' | 'after' | null };
+  /** AI の選択（その立寄りを選んでいなければ undefined） */
+  choice?: { candidate: string; when: 'before' | 'after' };
+  candidates: readonly C[];
+  /** 場所へ行く用事のうち、最初と最後の ID（無ければ undefined） */
+  firstId?: string;
+  lastId?: string;
+}): SettledStopover<C> | null {
+  const { stop, choice, candidates, firstId, lastId } = args;
+  let picked = candidates.find((c) => c.candidate === choice?.candidate) ?? candidates[0];
+  if (!picked) return null;
+  let when =
+    choice && picked.when.includes(choice.when) ? choice.when : (picked.when.at(-1) ?? 'after');
+
+  /** 帰宅に近い置き方ができる候補（最後の用事の後、または帰宅の前） */
+  const late = (c: C) => (c.anchor === 'home' || c.anchor === lastId) && c.when.includes('after');
+  /** 用事の前に寄れる候補（最初の用事の前、または出発してすぐ） */
+  const early = (c: C) =>
+    (c.anchor === 'home' || c.anchor === firstId) && c.when.includes('before');
+  /** 決まった前後で寄れる候補に替える。無ければ、そのまま（false を返す） */
+  const moveTo = (wanted: 'before' | 'after') => {
+    const fits = wanted === 'after' ? late : early;
+    if (fits(picked!) && when === wanted) return true;
+    const other = fits(picked!) ? picked : candidates.find(fits);
+    if (!other) return false;
+    picked = other;
+    when = wanted;
+    return true;
+  };
+
+  let unmet: SettledStopover<C>['unmet'];
+  // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
+  if (stop.perishable && lastId !== undefined) {
+    if (!moveTo('after')) unmet = 'perishable';
+  } else if (stop.timing) {
+    if (!moveTo(stop.timing)) unmet = 'timing';
+  }
+  return { picked, when, ...(unmet && { unmet }) };
+}

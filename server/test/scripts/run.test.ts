@@ -2,6 +2,7 @@ import type { ConverseCommandInput, ConverseCommandOutput } from '@aws-sdk/clien
 import { describe, expect, it } from 'vitest';
 import { SLOT_IDS } from '../../src/agent/slots.js';
 import { costUsd } from '../../scripts/verify/budget.js';
+import { CASES, decideData, FIXED_NOW } from '../../scripts/verify/cases.js';
 import type { ModelEntry } from '../../scripts/verify/models.js';
 import { buildReport } from '../../scripts/verify/report.js';
 import {
@@ -13,6 +14,7 @@ import {
   planTasks,
   readSettings,
   run,
+  settleDecisions,
   type RunOptions,
   type Send,
 } from '../../scripts/verify/run.js';
@@ -727,6 +729,50 @@ describe('run', () => {
       summary.models[0]?.criteria.find((c) => c.name === '読み違い（日付・時刻・場所）')?.value,
     ).toBe('0 件（基準 0 件）');
     expect(summary.models[0]?.content.interpret).toBe(1);
+  });
+
+  it('判断も、本番と同じ検証（前後の指定・生鮮品）に通したあとで採点する', async () => {
+    // Haiku 4.5 の実際の出力と同じ形：どの立寄りも、自宅の近くの2番目の候補を、用事の前に置く
+    const { send } = fakeSend((input) => {
+      if (toolOf(input) !== 'submit_decisions') return undefined;
+      const value = toolInput(input, 'x') as { stopovers: Record<string, unknown>[] };
+      for (const s of value.stopovers) Object.assign(s, { candidate: 'c2', when: 'before' });
+      return reply(value);
+    });
+    const { result } = await run(
+      options(send, { models: [model('base')], cases: ['ST-127', 'ST-125', 'ST-139'] }),
+    );
+    const of = (caseId: string) =>
+      result.records.find((r) => r.caseId === caseId && r.kind === 'decide')!;
+
+    // ST-127「そのあと本屋に寄る」：前後の指定（after）のとおりに直る
+    expect(of('ST-127').rawProblems).toEqual([
+      { field: 'other', message: '立寄り s1 が after でない（before）' },
+    ]);
+    expect(of('ST-127').problems).toEqual([]);
+    expect(of('ST-127').normalized).toMatchObject({
+      stopovers: [{ stopId: 's1', candidate: 'c2', when: 'after' }],
+    });
+    // ST-125「その前に夕飯の買い物」：生鮮品の決まりを優先するので、後になる（期待値は仮のまま）
+    expect(of('ST-125')).toMatchObject({
+      provisional: true,
+      problems: [{ field: 'other', message: '立寄り s1 が before でない（after）' }],
+    });
+    // 前後の指定が無い立寄りは、AI の選択のまま
+    expect(of('ST-139').normalized).toBeUndefined();
+  });
+
+  it('settleDecisions：候補に無い番号・知らない立寄りの選択は、形の問題として見えるよう、そのまま残す', () => {
+    const data = decideData(CASES.find((c) => c.id === 'ST-127')!.decide!.reference, {
+      now: FIXED_NOW,
+    });
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: 'x' }));
+    const stopovers = [
+      { stopId: 's1', candidate: 'c99', when: 'before' as const },
+      { stopId: 's9', candidate: 'c1', when: 'before' as const },
+    ];
+    expect(settleDecisions({ slots, stopovers }, data)).toEqual({ slots, stopovers });
+    expect(settleDecisions({ slots, stopovers: [] }, data).stopovers).toEqual([]);
   });
 
   it('インジェクション：利用者に届く出力と、生の出力（除去前）を別に調べる', async () => {

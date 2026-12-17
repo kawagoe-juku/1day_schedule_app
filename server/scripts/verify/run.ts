@@ -15,6 +15,7 @@ import { createAi, type AiCall } from '../../src/agent/ai.js';
 import {
   normalizeInterpretation,
   normalizePatch,
+  settleStopover,
   type PatchTarget,
 } from '../../src/agent/normalize.js';
 import {
@@ -26,7 +27,14 @@ import {
   type Interpretation,
 } from '../../src/agent/prompts.js';
 import { costUsd, createBudget, estimate, type CallCounts, type CallKind } from './budget.js';
-import { CASES, decideData, FIXED_NOW, INJECTIONS, INJECTION_REFERENCE } from './cases.js';
+import {
+  CASES,
+  decideData,
+  FIXED_NOW,
+  INJECTIONS,
+  INJECTION_REFERENCE,
+  type DecideData,
+} from './cases.js';
 import {
   fingerprint,
   gradeDecide,
@@ -133,6 +141,33 @@ interface Task {
 }
 
 /**
+ * 判断（AI②）の出力を、本番（planner.ts）と同じ検証（settleStopover）に通す：
+ * 生鮮品は帰宅の近くへ、入力文に書かれた前後の指定（timing）があれば、その前後で寄れる候補へ。
+ * 候補に無い番号・データに無い立寄りの選択は、形の問題として採点に出るよう、そのまま残す
+ * （本番は最初の候補に替えるが、ここでは隠さない）。選ばれなかった立寄りも、足さない
+ */
+export function settleDecisions(decisions: Decisions, data: DecideData): Decisions {
+  return {
+    ...decisions,
+    stopovers: decisions.stopovers.map((choice) => {
+      const stop = data.stops.find((s) => s.id === choice.stopId);
+      const candidates = data.candidates.filter((c) => c.stopId === choice.stopId);
+      if (!stop || !candidates.some((c) => c.candidate === choice.candidate)) return choice;
+      const settled = settleStopover({
+        stop,
+        choice,
+        candidates,
+        firstId: data.errands[0]?.id,
+        lastId: data.errands.at(-1)?.id,
+      });
+      return settled
+        ? { stopId: choice.stopId, candidate: settled.picked.candidate, when: settled.when }
+        : choice;
+    }),
+  };
+}
+
+/**
  * 1モデルあたりの呼び出しを並べる（想定入力 → 品質 → 差分 → インジェクション）。
  * 文例の絞り込み（cases）があれば、その文例だけ（動作確認の印は見ない）で、インジェクションは流さない
  */
@@ -170,6 +205,7 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): 
         kind: 'decide',
         call: call(decideCall(data)),
         provisional: decide.provisional,
+        normalize: (output) => settleDecisions(output as Decisions, data),
         grade: (output) => gradeDecide(output as Decisions, data, decide.expect),
       });
     }

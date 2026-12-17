@@ -60,10 +60,9 @@ import {
   findStores,
   type Spot,
   type StoreAnchor,
-  type StoreCandidate,
   type TravelOptions,
 } from './lookup.js';
-import { normalizeInterpretation, normalizePatch } from './normalize.js';
+import { normalizeInterpretation, normalizePatch, settleStopover } from './normalize.js';
 import { decideCall, interpretCall, patchCall } from './prompts.js';
 import { SLOTS, type SlotId, type SlotType } from './slots.js';
 import { jstDate, jstTime, toIso } from './time.js';
@@ -565,16 +564,19 @@ async function advance(
       },
       'stopover selection',
     );
-    /** 帰宅に近い置き方ができる候補（最後の用事の後、または帰宅の前） */
-    const late = (c: StoreCandidate) =>
-      (c.anchor === 'home' || c.anchor === last?.id) && c.when.includes('after');
     const used = new Set<string>();
     for (const stop of stops) {
-      const choice = decisions.stopovers.find((s) => s.stopId === stop.id);
       const mine = found.candidates.filter((c) => c.stopId === stop.id);
-      let picked = mine.find((c) => c.candidate === choice?.candidate) ?? mine[0];
+      // 候補と前後を決める：AI の選択を、生鮮品の決まりと、入力文に書かれた前後の指定（timing）で確かめる
+      const settled = settleStopover({
+        stop,
+        choice: decisions.stopovers.find((s) => s.stopId === stop.id),
+        candidates: mine,
+        firstId: first?.id,
+        lastId: last?.id,
+      });
       delete stop.options;
-      if (!picked) {
+      if (!settled) {
         // 外した立寄りは、件数の上限に数えない
         stop.selected = false;
         warnings.push(
@@ -584,19 +586,15 @@ async function advance(
         );
         continue;
       }
-      let when =
-        choice && picked.when.includes(choice.when) ? choice.when : (picked.when.at(-1) ?? 'after');
-      // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
-      if (stop.perishable && last && !(late(picked) && when === 'after')) {
-        const later = late(picked) ? picked : mine.find(late);
-        if (later) {
-          picked = later;
-          when = 'after';
-        } else {
-          warnings.push(
-            `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`,
-          );
-        }
+      const { picked, when } = settled;
+      if (settled.unmet === 'perishable') {
+        warnings.push(
+          `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`,
+        );
+      } else if (settled.unmet === 'timing') {
+        warnings.push(
+          `「${stopLabel(stop)}」は、${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄れる店が見つからなかったため、別の順番で寄る計画です`,
+        );
       }
       const { anchor } = picked;
       const options = [

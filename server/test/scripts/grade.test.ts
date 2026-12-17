@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Decisions, Interpretation } from '../../src/agent/prompts.js';
 import { SLOT_IDS } from '../../src/agent/slots.js';
+import { settleDecisions } from '../../scripts/verify/run.js';
 import {
   CASES,
   decideData,
@@ -452,6 +453,30 @@ describe('評価データ（cases.ts）', () => {
         expect(mine.some((x) => x.when.includes(when))).toBe(true);
       }
     }
+  });
+
+  it('前後の指定がある立寄り（仮でない期待値）は、AI がどの候補・どの前後を選んでも、検証のあとは期待どおりになる', () => {
+    const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
+    const checked: string[] = [];
+    for (const c of CASES) {
+      if (!c.decide?.expect.when || c.decide.provisional) continue;
+      const data = decideData(c.decide.reference, { now: FIXED_NOW });
+      checked.push(c.id);
+      for (const candidate of data.candidates) {
+        for (const when of ['before', 'after'] as const) {
+          const output = {
+            slots,
+            stopovers: [{ stopId: candidate.stopId, candidate: candidate.candidate, when }],
+          };
+          const settled = settleDecisions(output, data);
+          expect(
+            gradeDecide(settled, data, c.decide.expect),
+            `${c.id} ${candidate.candidate}`,
+          ).toEqual([]);
+        }
+      }
+    }
+    expect(checked).toEqual(['ST-124', 'ST-127']);
   });
 
   it('判断の期待値が指す立寄りは、reference から作ったデータにある', () => {

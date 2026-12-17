@@ -547,6 +547,80 @@ describe('整合性チェック', () => {
     expect(kept.warnings).toContain(caution);
   });
 
+  it('入力文に前後の指定（timing）がある立寄りは、AI が逆に置いても、指定のとおりに寄る', async () => {
+    const plan = (timing: 'before' | 'after', chosen: 'before' | 'after') =>
+      startPlan(
+        setup({
+          interpret: intent({ stops: [{ ...SUPERMARKET, perishable: false, timing }] }),
+          decide: (data) => ({
+            ...decide(data),
+            stopovers: [{ stopId: 's2', candidate: 'c1', when: chosen }],
+          }),
+        }).deps,
+        context(),
+        INPUT,
+      );
+    const order = (outcome: Outcome) =>
+      outcome.composed?.items
+        .filter((i) => i.itemType !== 'move')
+        .map((i) => (i.itemType === 'stopover' ? '立寄り' : i.title));
+
+    // 「そのあと」と書いたのに、AI が用事の前に置いた（Haiku 4.5 の ST-127 と同じ形）
+    const after = await plan('after', 'before');
+    expect(after.status).toBe('completed');
+    expect(after.draft.stops[0]).toMatchObject({ timing: 'after', when: 'after' });
+    expect(order(after)).toEqual(['自宅を出発', '待ち合わせ', '立寄り', '帰宅']);
+    expect(after.warnings).toEqual([]);
+
+    // 「その前に」と書いたのに、AI が用事の後に置いた
+    const before = await plan('before', 'after');
+    expect(before.draft.stops[0]).toMatchObject({ timing: 'before', when: 'before' });
+    expect(order(before)).toEqual(['自宅を出発', '立寄り', '待ち合わせ', '帰宅']);
+    expect(before.warnings).toEqual([]);
+  });
+
+  it('指定の前後で寄れる店が無ければ、AI の選択のままにして、注意を出す', async () => {
+    const morning = [{ open: at('08:00'), close: at('13:30') }];
+    const { deps } = setup(
+      {
+        interpret: intent({ stops: [{ ...SUPERMARKET, perishable: false, timing: 'after' }] }),
+        decide: (data) => ({
+          ...decide(data),
+          stopovers: [{ stopId: 's2', candidate: 'c1', when: 'before' }],
+        }),
+      },
+      {
+        stores: ({ near = HOME }) => [
+          {
+            placeId: near === HOME ? 'home' : 'station',
+            name: '店',
+            location: { lat: near.lat + 0.001, lng: near.lng },
+            openingPeriods: morning,
+          },
+        ],
+      },
+    );
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'before' });
+    expect(outcome.warnings).toEqual([
+      '「スーパー」は、用事の後に寄れる店が見つからなかったため、別の順番で寄る計画です',
+    ]);
+  });
+
+  it('生鮮品は、「その前に」と書かれていても、いままでどおり最後の用事の後に寄る（どちらを優先するかは未決）', async () => {
+    const { deps } = setup({
+      interpret: intent({ stops: [{ ...SUPERMARKET, perishable: true, timing: 'before' }] }),
+      decide: (data) => ({
+        ...decide(data),
+        stopovers: [{ stopId: 's2', candidate: 'c1', when: 'before' }],
+      }),
+    });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.draft.stops[0]).toMatchObject({ timing: 'before', when: 'after' });
+    expect(outcome.warnings).toEqual([]);
+  });
+
   it('2件の立寄りが同じ店になったら、2件目は、まだ使っていない店を先頭の候補にする', async () => {
     const { deps } = setup(
       { interpret: intent({ stops: [SUPERMARKET, { ...SUPERMARKET, category: 'drugstore' }] }) },
