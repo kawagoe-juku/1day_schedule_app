@@ -5,7 +5,12 @@ import { Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../lib/build-app.js';
 import { toRetentionDays } from '../lib/common.js';
-import { STAGES, getStageConfig } from '../lib/config.js';
+import {
+  BEDROCK_DECIDE_MODEL_ID,
+  BEDROCK_MODEL_ID,
+  STAGES,
+  getStageConfig,
+} from '../lib/config.js';
 import { externalSecretName } from '../lib/secrets.js';
 
 const build = (stage: string) => {
@@ -52,6 +57,13 @@ describe('環境設定', () => {
     expect(externalSecretName('stg', 'googleMapsBrowser')).toBe(
       'ai-schedule-app/stg/google-maps-api-key_web',
     );
+  });
+
+  it('AI のモデルは、どちらも国内処理（jp.anthropic.）の推論プロファイル（タスクロールが許可している範囲）', () => {
+    // 範囲の外の ID にすると、デプロイはできても、呼び出しが権限のエラーになる
+    for (const modelId of [BEDROCK_MODEL_ID, BEDROCK_DECIDE_MODEL_ID]) {
+      expect(modelId).toMatch(/^jp\.anthropic\.[a-z0-9.:-]+$/);
+    }
   });
 
   it('ログ保持日数は 30・90 日のみ対応', () => {

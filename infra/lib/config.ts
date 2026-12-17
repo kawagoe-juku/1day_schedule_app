@@ -62,6 +62,12 @@ export const PROJECT = 'schedule-app';
 
 /** 計画生成に使う Bedrock のモデル（国内で処理する推論プロファイル。選定は暫定） */
 export const BEDROCK_MODEL_ID = 'jp.anthropic.claude-sonnet-4-6';
+/**
+ * 判断（AI②。立寄りの店と前後の選択・スロットの評価）だけに使う Bedrock のモデル。
+ * 読み取り・修正・差分の読み取りは BEDROCK_MODEL_ID のまま。根拠は logs/verify-models-final.md（npm run verify:models）。
+ * タスクロールが許可しているのは jp.anthropic. の推論プロファイルだけ（app-stack.ts）
+ */
+export const BEDROCK_DECIDE_MODEL_ID = 'jp.anthropic.claude-haiku-4-5-20251001-v1:0';
 
 /** 自動デプロイが取得するリポジトリ（GitHub の owner/name） */
 export const GITHUB_REPO = 'kawagoe-juku/1day_schedule_app';

@@ -34,7 +34,7 @@ import type { IBucket } from 'aws-cdk-lib/aws-s3';
 import { Secret, type ISecret } from 'aws-cdk-lib/aws-secretsmanager';
 import type { Construct } from 'constructs';
 import { API_PATHS, REPO_ROOT, lookupZone, removalPolicyOf, toRetentionDays } from './common.js';
-import { BEDROCK_MODEL_ID, PROJECT, type StageConfig } from './config.js';
+import { BEDROCK_DECIDE_MODEL_ID, BEDROCK_MODEL_ID, PROJECT, type StageConfig } from './config.js';
 import { DATABASE_NAME } from './data-stack.js';
 import { APP_PORT } from './network-stack.js';
 import {
@@ -141,6 +141,8 @@ export class AppStack extends Stack {
       COGNITO_USER_POOL_ID: props.userPool.userPoolId,
       COGNITO_WEB_CLIENT_ID: props.webClient.userPoolClientId,
       BEDROCK_MODEL_ID,
+      // 判断（AI②）だけ別のモデル。読み取りは BEDROCK_MODEL_ID
+      BEDROCK_DECIDE_MODEL_ID,
       // DB 名は秘密ではないので通常の環境変数で渡す（ホスト・ユーザー・パスワードはシークレットから。ポートは既定の 5432）
       DB_NAME: DATABASE_NAME,
     };

@@ -5,7 +5,12 @@ import { describe, expect, it } from 'vitest';
 import { AppStack } from '../lib/app-stack.js';
 import { AuthStack } from '../lib/auth-stack.js';
 import { CertificateStack } from '../lib/certificate-stack.js';
-import { STAGES, type StageConfig } from '../lib/config.js';
+import {
+  BEDROCK_DECIDE_MODEL_ID,
+  BEDROCK_MODEL_ID,
+  STAGES,
+  type StageConfig,
+} from '../lib/config.js';
 import { DataStack } from '../lib/data-stack.js';
 import { NetworkStack } from '../lib/network-stack.js';
 
@@ -99,10 +104,15 @@ describe('AppStack', () => {
         'COGNITO_USER_POOL_ID',
         'COGNITO_WEB_CLIENT_ID',
         'BEDROCK_MODEL_ID',
+        'BEDROCK_DECIDE_MODEL_ID',
         'DB_NAME',
         'DB_MIGRATE_ON_START',
       ]),
     );
+    // AI のモデル：読み取りと、判断（AI②）で別のモデルを渡す。値は config の定数と同じ
+    const envValue = (name: string) => c.Environment.find((e) => e.Name === name)?.Value;
+    expect(envValue('BEDROCK_MODEL_ID')).toBe(BEDROCK_MODEL_ID);
+    expect(envValue('BEDROCK_DECIDE_MODEL_ID')).toBe(BEDROCK_DECIDE_MODEL_ID);
     // 起動時にマイグレーションを適用する（'true' 以外だと、取り込んでもテーブルが作られない）
     expect(c.Environment.find((e) => e.Name === 'DB_MIGRATE_ON_START')?.Value).toBe('true');
     // パスワードなどの値を環境変数に直接書いていない
