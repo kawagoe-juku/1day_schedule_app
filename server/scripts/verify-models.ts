@@ -7,9 +7,10 @@
  *   VERIFY_MODE=full   本計測。上限 10 USD
  *
  * 実行：AWS_PROFILE=schedule-app-dev VERIFY_MODE=full npm run verify:models（リポジトリのルートで）
- * 結果：logs/verify-models.md・logs/verify-models.json
+ * 結果：logs/verify-models.md・logs/verify-models.json（VERIFY_OUT=名前 で logs/verify-models-名前.md・.json）
  * 絞り込み・追加・回数・上限は、VERIFY_MODELS・VERIFY_EXTRA_MODELS・VERIFY_RUNS・VERIFY_QUALITY_RUNS・
  * VERIFY_INJECTION_RUNS・VERIFY_CONCURRENCY・VERIFY_MAX_USD で変えられる。
+ * VERIFY_CASES=ST-124,PT-1 で、文例を絞り込める（インジェクションは流さず、合否は出さない）。
  * server/.env は読まない（モデルは一覧から。リージョンは ap-northeast-1 に固定。単価表が東京のため）。
  */
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
@@ -19,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { estimate } from './verify/budget.js';
 import { REGION, selectModels } from './verify/models.js';
 import { buildReport } from './verify/report.js';
-import { countCalls, DEFAULTS, readSettings, run, type Send } from './verify/run.js';
+import { countCalls, DEFAULTS, outputFiles, readSettings, run, type Send } from './verify/run.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const print = (line: string) => void process.stdout.write(`${line}\n`);
@@ -38,7 +39,7 @@ try {
 
   /** そのモードで流したときの、呼び出し数と見積もりを表示する。上限を超えるなら true */
   const showEstimate = (mode: 'smoke' | 'full', runs: typeof settings.runs, capUsd: number) => {
-    const counts = countCalls({ mode, runs });
+    const counts = countCalls({ mode, runs, cases: settings.cases });
     const estimated = estimate(models, counts);
     print(
       `${mode}：1モデルあたり 読み取り ${counts.interpret} 回・判断 ${counts.decide} 回・差分 ${counts.patch} 回` +
@@ -56,8 +57,15 @@ try {
     return over;
   };
 
+  const files = outputFiles(settings.out);
+  if (settings.cases) {
+    print(
+      `文例の絞り込み：${settings.cases.join('、')}（インジェクションは流さない。合否は出さない）`,
+    );
+  }
   if (settings.mode === 'plan') {
     print(`モデルの比較（plan：何も呼ばない）。リージョン：${REGION}`);
+    print(`結果のファイル（流したとき）：${files.markdown}・${files.json}`);
     for (const m of models) {
       print(
         `- ${m.id}（${m.label}・${m.role}）：入力 ${m.price.input}／出力 ${m.price.output} USD（100万トークン）`,
@@ -88,9 +96,9 @@ try {
     });
     const { markdown, summary } = buildReport(result);
     mkdirSync(resolve(ROOT, 'logs'), { recursive: true });
-    writeFileSync(resolve(ROOT, 'logs/verify-models.md'), markdown);
+    writeFileSync(resolve(ROOT, files.markdown), markdown);
     writeFileSync(
-      resolve(ROOT, 'logs/verify-models.json'),
+      resolve(ROOT, files.json),
       JSON.stringify({ summary, records: result.records }, null, 2),
     );
     print(markdown);

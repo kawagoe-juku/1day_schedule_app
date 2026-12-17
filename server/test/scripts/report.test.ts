@@ -486,4 +486,14 @@ describe('レポート', () => {
     expect(summary.cheapest).toBeNull();
     expect(markdown).toContain('動作確認（回数が少ないので、合否は出さない）');
   });
+
+  it('絞り込んだ実行では、本計測でも合否と結論を出さない', () => {
+    // 絞り込みが無ければ、合格のモデルがある記録
+    expect(buildReport(result()).summary.cheapest).toBe('cheap');
+    const { markdown, summary } = buildReport(result({ cases: ['P1'] }));
+    expect(summary.cheapest).toBeNull();
+    expect(summary.models.map((m) => m.overall)).toEqual(['reference', 'reference', 'reference']);
+    expect(markdown).toContain('- 絞り込み（合否は出さない）：P1');
+    expect(markdown).not.toContain('合格なし');
+  });
 });

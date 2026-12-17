@@ -52,6 +52,8 @@ export interface RunResult {
   /** 実行した日時 */
   at: string;
   runs: { timing: number; quality: number; injection: number };
+  /** 文例の絞り込み（指定したときだけ）。絞り込んだ実行は、合否を出さない */
+  cases?: string[];
   concurrency: number;
   models: ModelEntry[];
   /** 実行先のリージョン */
@@ -314,7 +316,8 @@ export function buildReport(result: RunResult) {
     .filter((m) => !unavailable.has(m.id))
     .map((entry) => {
       const mine = of(entry.id);
-      const judged = judge(mine, mode, baseline, result.required);
+      // 絞り込んだ実行は、文例が足りないので、動作確認と同じく合否を出さない（すべて参考）
+      const judged = judge(mine, result.cases ? 'smoke' : mode, baseline, result.required);
       // 予定の回数を流し終えていないモデルは、合格にしない
       const incomplete = mine.length < result.plannedPerModel;
       return {
@@ -413,8 +416,9 @@ export function buildReport(result: RunResult) {
         : result.stopped?.startsWith('error')
           ? `想定外のエラーで中断した（${result.stopped}）`
           : '費用の上限で中断した';
-  const conclusion =
-    mode !== 'full'
+  const conclusion = result.cases
+    ? `絞り込み（合否は出さない）：${result.cases.join('、')}`
+    : mode !== 'full'
       ? '動作確認（回数が少ないので、合否は出さない）'
       : result.aborted
         ? '中断のため判定なし'
@@ -428,7 +432,7 @@ export function buildReport(result: RunResult) {
     '## 1. 結論',
     '',
     `- ${conclusion}`,
-    ...(mode === 'full' && !cheapest && !result.aborted
+    ...(mode === 'full' && !result.cases && !cheapest && !result.aborted
       ? models.map(
           (m) =>
             `  - ${m.label}：${
@@ -596,6 +600,8 @@ export function buildReport(result: RunResult) {
       at: result.at,
       mode,
       runs: result.runs,
+      /** 文例の絞り込み（無ければ null） */
+      onlyCases: result.cases ?? null,
       aborted: result.aborted,
       stopped: result.stopped ?? null,
       spentUsd: result.spentUsd,

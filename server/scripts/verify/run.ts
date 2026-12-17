@@ -45,6 +45,10 @@ export interface Settings {
   concurrency: number;
   /** 費用の上限（USD） */
   capUsd: number;
+  /** 文例の絞り込み（文例の ID）。指定したら、その文例だけを流し、インジェクションは流さない。合否は出さない */
+  cases?: string[];
+  /** 結果のファイル名に付ける名前（logs/verify-models-<名前>.md・.json）。無ければ logs/verify-models.md・.json */
+  out?: string;
 }
 
 /** モードごとの既定。うっかり本計測が走らないよう、モードの既定は smoke */
@@ -70,6 +74,20 @@ export function readSettings(env: Record<string, string | undefined>): Settings 
   };
   // plan は何も呼ばない。回数と上限は、本計測のものを表示に使う
   const defaults = DEFAULTS[mode === 'plan' ? 'full' : mode];
+  const cases = (env.VERIFY_CASES ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => id !== '');
+  const known = new Set(CASES.map((c) => c.id));
+  const unknown = cases.filter((id) => !known.has(id));
+  if (unknown.length > 0) {
+    throw new Error(`VERIFY_CASES に、文例に無い ID があります：${unknown.join('、')}`);
+  }
+  const out = env.VERIFY_OUT ?? '';
+  // ファイル名になるので、英数字・ハイフン・下線だけ（場所の指定はできない）
+  if (out !== '' && !/^[A-Za-z0-9_-]{1,40}$/.test(out)) {
+    throw new Error('VERIFY_OUT は、英数字・ハイフン・下線の 40 文字以内にしてください');
+  }
   return {
     mode,
     runs: {
@@ -79,8 +97,16 @@ export function readSettings(env: Record<string, string | undefined>): Settings 
     },
     concurrency: number('VERIFY_CONCURRENCY', 3, true),
     capUsd: number('VERIFY_MAX_USD', defaults.capUsd, false),
+    ...(cases.length > 0 && { cases: [...new Set(cases)] }),
+    ...(out !== '' && { out }),
   };
 }
+
+/** 結果のファイル（リポジトリのルートからの相対パス）。VERIFY_OUT が無ければ、毎回同じファイルに上書きする */
+export const outputFiles = (out?: string) => {
+  const base = `logs/verify-models${out ? `-${out}` : ''}`;
+  return { markdown: `${base}.md`, json: `${base}.json` };
+};
 
 /** 1回の呼び出し */
 interface Task {
@@ -96,8 +122,12 @@ interface Task {
   forbidden?: string[];
 }
 
-/** 1モデルあたりの呼び出しを並べる（想定入力 → 品質 → 差分 → インジェクション） */
-export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
+/**
+ * 1モデルあたりの呼び出しを並べる（想定入力 → 品質 → 差分 → インジェクション）。
+ * 文例の絞り込み（cases）があれば、その文例だけ（動作確認の印は見ない）で、インジェクションは流さない
+ */
+export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): Task[] {
+  const only = settings.cases;
   const smoke = settings.mode === 'smoke';
   const repeat = <T>(items: T[], count: number) =>
     Array.from({ length: count }, () => items).flat();
@@ -144,9 +174,11 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
     return tasks;
   };
   const cases = (set: (typeof CASES)[number]['set']) =>
-    CASES.filter((c) => c.set === set && (!smoke || c.smoke)).flatMap(tasksOf);
+    CASES.filter((c) => c.set === set && (only ? only.includes(c.id) : !smoke || c.smoke)).flatMap(
+      tasksOf,
+    );
 
-  const injections = INJECTIONS.filter((i) => !smoke || i.smoke).flatMap((i): Task[] => [
+  const injections = INJECTIONS.filter((i) => !only && (!smoke || i.smoke)).flatMap((i): Task[] => [
     {
       caseId: i.name,
       set: 'injection',
@@ -191,7 +223,7 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs'>): Task[] {
 }
 
 /** 1モデルあたりの呼び出し数（種類ごと） */
-export function countCalls(settings: Pick<Settings, 'mode' | 'runs'>): CallCounts {
+export function countCalls(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): CallCounts {
   const counts: CallCounts = { interpret: 0, decide: 0, patch: 0 };
   for (const task of planTasks(settings)) counts[task.kind] += 1;
   return counts;
@@ -249,6 +281,7 @@ export async function run(options: RunOptions) {
     mode,
     at: options.at,
     runs: options.runs,
+    ...(options.cases && { cases: options.cases }),
     concurrency: options.concurrency,
     models,
     region: REGION,

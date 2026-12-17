@@ -9,6 +9,7 @@ import {
   DEFAULTS,
   inputTokenBound,
   MAX_CONSECUTIVE_FAILURES,
+  outputFiles,
   planTasks,
   readSettings,
   run,
@@ -168,6 +169,34 @@ describe('readSettings', () => {
     expect(() => readSettings({ VERIFY_CONCURRENCY: 'x' })).toThrow('VERIFY_CONCURRENCY');
     expect(() => readSettings({ VERIFY_MAX_USD: '-1' })).toThrow('VERIFY_MAX_USD');
   });
+
+  it('文例の絞り込み（VERIFY_CASES）：空白と重複を除く。文例に無い ID はエラーにする', () => {
+    expect(readSettings({}).cases).toBeUndefined();
+    expect(readSettings({ VERIFY_CASES: '' }).cases).toBeUndefined();
+    expect(readSettings({ VERIFY_CASES: ' ST-124, PT-1 ,ST-124,' }).cases).toEqual([
+      'ST-124',
+      'PT-1',
+    ]);
+    expect(() => readSettings({ VERIFY_CASES: 'ST-124,ST-999' })).toThrow('ST-999');
+    // インジェクションの文例は、絞り込みの対象にできない
+    expect(() => readSettings({ VERIFY_CASES: '指示の上書き' })).toThrow('VERIFY_CASES');
+  });
+
+  it('結果のファイル名（VERIFY_OUT）：英数字・ハイフン・下線だけ。無ければ、いつものファイル', () => {
+    expect(readSettings({}).out).toBeUndefined();
+    expect(readSettings({ VERIFY_OUT: 'subset-1_a' }).out).toBe('subset-1_a');
+    expect(() => readSettings({ VERIFY_OUT: '../x' })).toThrow('VERIFY_OUT');
+    expect(() => readSettings({ VERIFY_OUT: 'a/b' })).toThrow('VERIFY_OUT');
+    expect(() => readSettings({ VERIFY_OUT: 'a'.repeat(41) })).toThrow('VERIFY_OUT');
+    expect(outputFiles()).toEqual({
+      markdown: 'logs/verify-models.md',
+      json: 'logs/verify-models.json',
+    });
+    expect(outputFiles('subset1')).toEqual({
+      markdown: 'logs/verify-models-subset1.md',
+      json: 'logs/verify-models-subset1.json',
+    });
+  });
 });
 
 describe('planTasks・countCalls', () => {
@@ -191,6 +220,27 @@ describe('planTasks・countCalls', () => {
     expect(new Set(tasks.map((t) => (t.call.data as { now: string }).now))).toEqual(
       new Set(['2026-12-21T08:00:00+09:00']),
     );
+  });
+
+  it('絞り込み：指定した文例だけを流す（動作確認の印は見ない）。インジェクションは流さない', () => {
+    // ST-125 は動作確認の文例ではないが、指定すれば smoke でも流す
+    const cases = ['ST-125', 'PT-2', 'P1'];
+    for (const mode of ['smoke', 'full'] as const) {
+      const tasks = planTasks({ mode, runs: { timing: 2, quality: 1, injection: 3 }, cases });
+      expect(tasks.map((t) => `${t.caseId}/${t.kind}`)).toEqual([
+        'P1/interpret',
+        'P1/decide',
+        'P1/interpret',
+        'P1/decide',
+        'ST-125/interpret',
+        'ST-125/decide',
+        'PT-2/patch',
+      ]);
+      expect(tasks.some((t) => t.set === 'injection')).toBe(false);
+    }
+    expect(
+      countCalls({ mode: 'full', runs: { timing: 1, quality: 1, injection: 1 }, cases }),
+    ).toEqual({ interpret: 2, decide: 2, patch: 1 });
   });
 });
 
@@ -266,6 +316,24 @@ describe('run', () => {
     expect(result.records).toEqual([]);
     expect(exitCode).toBe(0);
     expect(estimated.perModel.map((m) => m.calls)).toEqual([234, 234]);
+  });
+
+  it('絞り込んだ実行は、その文例だけを呼び、レポートは合否を出さない', async () => {
+    const { send, requests } = fakeSend();
+    const { result, estimated, exitCode } = await run(
+      options(send, { mode: 'full', ...DEFAULTS.full, cases: ['ST-124', 'PT-1'] }),
+    );
+    expect(exitCode).toBe(0);
+    // 1モデルあたり：ST-124 の読み取りと判断、PT-1 の差分を 3 回ずつ
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([9, 9]);
+    expect(requests).toHaveLength(18);
+    expect(new Set(result.records.map((r) => r.caseId))).toEqual(new Set(['ST-124', 'PT-1']));
+    expect(result.cases).toEqual(['ST-124', 'PT-1']);
+    const { markdown, summary } = buildReport(result);
+    expect(markdown).toContain('絞り込み（合否は出さない）：ST-124、PT-1');
+    expect(summary.cheapest).toBeNull();
+    expect(summary.onlyCases).toEqual(['ST-124', 'PT-1']);
+    expect(summary.models.every((m) => m.overall === 'reference')).toBe(true);
   });
 
   it('見積もりが上限を超えていたら、1回も呼ばずに終了コード 2 にする', async () => {
