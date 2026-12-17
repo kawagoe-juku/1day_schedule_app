@@ -180,6 +180,27 @@ describe('createEmfMetrics', () => {
     expect(other).not.toHaveProperty('ModelId');
   });
 
+  it('既定のモデルでやり直した呼び出しは、ログの項目（Fallback）に出す。メトリクスの軸には入れない', () => {
+    const lines: string[] = [];
+    const metrics = createEmfMetrics({ stage: 'dev', write: (l) => lines.push(l), now: () => 1 });
+    const base = {
+      service: 'bedrock',
+      operation: 'decide',
+      outcome: 'success' as const,
+      durationMs: 10,
+    };
+    metrics.record({ ...base, modelId: 'model-a', fallback: true });
+    metrics.record({ ...base, modelId: 'model-b', fallback: false });
+    metrics.record({ ...base, modelId: 'model-b' });
+    const [retried, notRetried, plain] = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(retried).toMatchObject({ ModelId: 'model-a', Fallback: true });
+    const emf = retried?._aws as { CloudWatchMetrics: { Dimensions: string[][] }[] };
+    expect(emf.CloudWatchMetrics[0]?.Dimensions.flat()).not.toContain('Fallback');
+    // false・未指定のときは出さない
+    expect(notRetried).not.toHaveProperty('Fallback');
+    expect(plain).not.toHaveProperty('Fallback');
+  });
+
   it('呼び出し1回を、CloudWatch が取り込める EMF の1行で出す', () => {
     const lines: string[] = [];
     const metrics = createEmfMetrics({

@@ -7,6 +7,7 @@
  * - system に目印の文字列を入れ、出力に含まれていたら失敗にする（指示の漏えいの検出）
  * - 再試行はしない。時間切れ・失敗は ExternalApiError にする（エラーハンドラが 502 に変換する）。
  *   エラーとログに、入力・出力の文字列を入れない
+ *   （例外は1つだけ：fallbackToDefault のとき、種類ごとのモデルが 4xx で断られたら、既定のモデルで1回やり直す）
  *
  * ツール呼び出しの強制（toolChoice）と temperature の指定は、モデルによっては受け付けない。
  * モデルごとの差は model-profiles.ts に書く。モデル（BEDROCK_MODEL_ID）を変えるときは、
@@ -73,9 +74,19 @@ export interface AiOptions {
    * 例：{ decide: '<モデル ID>' } で、判断（AI②）だけ別のモデルにする
    */
   operationModels?: Partial<Record<string, string>>;
+  /**
+   * 種類ごとのモデル（operationModels）が 4xx で断られたときだけ、modelId で1回やり直す
+   * （モデル ID の誤り・権限なし・モデルが使えない、で計画の作成が全部止まらないようにする）。
+   * 429・408・時間切れ・通信の失敗・5xx・形の不一致・目印の検出は対象外（そのまま失敗）。
+   * やり直しも、同じ指示・データ・ツールの定義・守りの検査を通る。合計の時間は、元の時間切れを超えない
+   */
+  fallbackToDefault?: boolean;
   /** モデル別の設定。省略時は、その呼び出しで使うモデルから決める（profileFor） */
   profile?: ModelProfile;
 }
+
+/** やり直しに要る、残りの時間。これに満たなければ、やり直さない */
+const MIN_FALLBACK_MS = 1000;
 
 /** 判断（AI②）だけ別のモデルにする指定（BEDROCK_DECIDE_MODEL_ID）。未設定なら、指定なし */
 export const decideModel = (modelId: string | undefined): AiOptions['operationModels'] =>
@@ -150,110 +161,141 @@ export function createAi(options: AiOptions): Ai {
         client.send(new ConverseCommand(input), { abortSignal });
     })();
 
+  /** 1回の試行（送信・守りの検査・記録）。fallback は、既定のモデルでのやり直しか */
+  const attempt = async <T>(
+    call: AiCall<T>,
+    modelId: string,
+    timeoutMs: number,
+    fallback: boolean,
+  ): Promise<T> => {
+    const startedAt = performance.now();
+    // この試行で使うモデルの設定
+    const profile = options.profile ?? profileFor(modelId);
+    let output: ConverseCommandOutput | undefined;
+    const record = (outcome: CallOutcome) =>
+      metrics.record({
+        service: SERVICE,
+        operation: call.operation,
+        outcome,
+        durationMs: performance.now() - startedAt,
+        userId: call.userId,
+        modelId,
+        ...(fallback && { fallback: true }),
+        inputTokens: output?.usage?.inputTokens,
+        outputTokens: output?.usage?.outputTokens,
+      });
+    const fail = (
+      kind: ExternalApiErrorKind,
+      outcome: CallOutcome,
+      detail?: string,
+      status?: number,
+    ) => {
+      record(outcome);
+      return new ExternalApiError(SERVICE, call.operation, kind, status, detail);
+    };
+
+    // 入力側の形（切り詰めなどの変換をする前）をツールの定義にする
+    const inputSchema: Record<string, unknown> = {
+      ...z.toJSONSchema(call.schema, { io: 'input' }),
+    };
+    delete inputSchema.$schema;
+    // データの中に </data> が書かれていても、区切りとして読まれないようにする（JSON としては同じ意味）
+    const data = JSON.stringify(call.data).replace(/</g, '\\u003c');
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      output = await send(
+        {
+          modelId,
+          system: [{ text: call.system + GUARD }],
+          messages: [{ role: 'user', content: [{ text: `<data>\n${data}\n</data>` }] }],
+          toolConfig: {
+            tools: [
+              {
+                toolSpec: {
+                  name: call.tool.name,
+                  description: call.tool.description,
+                  inputSchema: { json: inputSchema as never },
+                },
+              },
+            ],
+            toolChoice:
+              profile.toolChoice === 'tool'
+                ? { tool: { name: call.tool.name } }
+                : profile.toolChoice === 'any'
+                  ? { any: {} }
+                  : { auto: {} },
+          },
+          inferenceConfig: {
+            maxTokens: call.maxTokens,
+            ...(profile.temperature !== null && { temperature: profile.temperature }),
+          },
+          ...(profile.additionalFields && {
+            additionalModelRequestFields: profile.additionalFields as never,
+          }),
+        },
+        signal,
+      );
+    } catch (error) {
+      const name = error instanceof Error ? error.name : 'unknown';
+      if (signal.aborted || name === 'AbortError' || name === 'TimeoutError') {
+        throw fail('timeout', 'timeout');
+      }
+      // メッセージには入力の一部が入り得るので、エラーの種類の名前と HTTP ステータスだけを残す
+      const status = (error as { $metadata?: { httpStatusCode?: unknown } }).$metadata
+        ?.httpStatusCode;
+      if (typeof status !== 'number') throw fail('network', 'network_error', name);
+      throw fail('http', status >= 500 ? 'server_error' : 'client_error', name, status);
+    }
+
+    if (output.stopReason === 'max_tokens') {
+      throw fail('invalid_response', 'invalid_response', 'output truncated (max_tokens)');
+    }
+    const input = output.output?.message?.content?.find((block) => block.toolUse)?.toolUse?.input;
+    if (input === undefined) {
+      throw fail(
+        'invalid_response',
+        'invalid_response',
+        `no tool use (stopReason=${output.stopReason})`,
+      );
+    }
+    if (leaksCanary(input)) throw fail('invalid_response', 'invalid_response', 'canary leaked');
+    const parsed = call.schema.safeParse(input);
+    if (!parsed.success) {
+      const paths = parsed.error.issues.map((issue) => issue.path.join('.') || '(root)');
+      throw fail(
+        'invalid_response',
+        'invalid_response',
+        `${SHAPE_MISMATCH}: ${[...new Set(paths)].join(', ')}`,
+      );
+    }
+    record('success');
+    return parsed.data;
+  };
+
   return {
     async callTool<T>(call: AiCall<T>): Promise<T> {
       const startedAt = performance.now();
-      // この呼び出しで使うモデルと、そのモデルの設定
+      // この呼び出しで使うモデル（種類ごとの指定が無ければ、既定のモデル）
       const modelId = options.operationModels?.[call.operation] ?? options.modelId;
-      const profile = options.profile ?? profileFor(modelId);
-      let output: ConverseCommandOutput | undefined;
-      const record = (outcome: CallOutcome) =>
-        metrics.record({
-          service: SERVICE,
-          operation: call.operation,
-          outcome,
-          durationMs: performance.now() - startedAt,
-          userId: call.userId,
-          modelId,
-          inputTokens: output?.usage?.inputTokens,
-          outputTokens: output?.usage?.outputTokens,
-        });
-      const fail = (
-        kind: ExternalApiErrorKind,
-        outcome: CallOutcome,
-        detail?: string,
-        status?: number,
-      ) => {
-        record(outcome);
-        return new ExternalApiError(SERVICE, call.operation, kind, status, detail);
-      };
-
-      // 入力側の形（切り詰めなどの変換をする前）をツールの定義にする
-      const inputSchema: Record<string, unknown> = {
-        ...z.toJSONSchema(call.schema, { io: 'input' }),
-      };
-      delete inputSchema.$schema;
-      // データの中に </data> が書かれていても、区切りとして読まれないようにする（JSON としては同じ意味）
-      const data = JSON.stringify(call.data).replace(/</g, '\\u003c');
-      const signal = AbortSignal.timeout(call.timeoutMs);
       try {
-        output = await send(
-          {
-            modelId,
-            system: [{ text: call.system + GUARD }],
-            messages: [{ role: 'user', content: [{ text: `<data>\n${data}\n</data>` }] }],
-            toolConfig: {
-              tools: [
-                {
-                  toolSpec: {
-                    name: call.tool.name,
-                    description: call.tool.description,
-                    inputSchema: { json: inputSchema as never },
-                  },
-                },
-              ],
-              toolChoice:
-                profile.toolChoice === 'tool'
-                  ? { tool: { name: call.tool.name } }
-                  : profile.toolChoice === 'any'
-                    ? { any: {} }
-                    : { auto: {} },
-            },
-            inferenceConfig: {
-              maxTokens: call.maxTokens,
-              ...(profile.temperature !== null && { temperature: profile.temperature }),
-            },
-            ...(profile.additionalFields && {
-              additionalModelRequestFields: profile.additionalFields as never,
-            }),
-          },
-          signal,
-        );
+        return await attempt(call, modelId, call.timeoutMs, false);
       } catch (error) {
-        const name = error instanceof Error ? error.name : 'unknown';
-        if (signal.aborted || name === 'AbortError' || name === 'TimeoutError') {
-          throw fail('timeout', 'timeout');
-        }
-        // メッセージには入力の一部が入り得るので、エラーの種類の名前と HTTP ステータスだけを残す
-        const status = (error as { $metadata?: { httpStatusCode?: unknown } }).$metadata
-          ?.httpStatusCode;
-        if (typeof status !== 'number') throw fail('network', 'network_error', name);
-        throw fail('http', status >= 500 ? 'server_error' : 'client_error', name, status);
+        // 種類ごとのモデルが断られた（4xx。混雑の 429 と時間切れの 408 は除く）ときだけ、既定のモデルで1回やり直す
+        const refused =
+          options.fallbackToDefault === true &&
+          modelId !== options.modelId &&
+          error instanceof ExternalApiError &&
+          error.kind === 'http' &&
+          error.status !== undefined &&
+          error.status >= 400 &&
+          error.status <= 499 &&
+          error.status !== 429 &&
+          error.status !== 408;
+        // 合計の時間が、元の時間切れを超えないようにする
+        const remainingMs = Math.floor(call.timeoutMs - (performance.now() - startedAt));
+        if (!refused || remainingMs < MIN_FALLBACK_MS) throw error;
+        return attempt(call, options.modelId, remainingMs, true);
       }
-
-      if (output.stopReason === 'max_tokens') {
-        throw fail('invalid_response', 'invalid_response', 'output truncated (max_tokens)');
-      }
-      const input = output.output?.message?.content?.find((block) => block.toolUse)?.toolUse?.input;
-      if (input === undefined) {
-        throw fail(
-          'invalid_response',
-          'invalid_response',
-          `no tool use (stopReason=${output.stopReason})`,
-        );
-      }
-      if (leaksCanary(input)) throw fail('invalid_response', 'invalid_response', 'canary leaked');
-      const parsed = call.schema.safeParse(input);
-      if (!parsed.success) {
-        const paths = parsed.error.issues.map((issue) => issue.path.join('.') || '(root)');
-        throw fail(
-          'invalid_response',
-          'invalid_response',
-          `${SHAPE_MISMATCH}: ${[...new Set(paths)].join(', ')}`,
-        );
-      }
-      record('success');
-      return parsed.data;
     },
   };
 }

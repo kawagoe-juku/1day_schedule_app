@@ -42,6 +42,8 @@ const app = await buildApp({
             modelId: config.BEDROCK_MODEL_ID,
             // 判断（AI②）だけ別のモデルにする指定（未設定なら、判断も同じモデル）
             operationModels: decideModel(config.BEDROCK_DECIDE_MODEL_ID),
+            // 判断用のモデルが断られた（ID の誤り・権限なしなど）ときは、既定のモデルで1回やり直す
+            fallbackToDefault: true,
             region: config.AWS_REGION,
             metrics,
           })
