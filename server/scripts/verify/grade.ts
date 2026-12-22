@@ -121,6 +121,25 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
         );
       }
     }
+    if (stops.refStartTime !== undefined) {
+      // 前後の指定が指す用事を、このモデルの errands の並び（番号）か ID で探し、開始時刻で比べる
+      const pointed = (ref: string | null) => {
+        if (ref === null) return null;
+        const errand = /^\d+$/.test(ref)
+          ? actual.errands[Number(ref) - 1]
+          : actual.errands.find((e) => e.id === ref);
+        return errand ? (errand.startTime ?? '時刻なしの用事') : '無い用事';
+      };
+      const others = actual.stops
+        .map((s) => pointed(s.timingRef))
+        .filter((time) => time !== stops.refStartTime);
+      if (others.length > 0) {
+        add(
+          'other',
+          `立寄りの前後の指定が指す用事が ${shown(stops.refStartTime)} でない（${others.map(shown).join('、')}）`,
+        );
+      }
+    }
     const items = actual.stops.flatMap((s) => s.items);
     for (const group of stops.itemsInclude ?? []) {
       if (!items.some((item) => group.some((part) => item.includes(part)))) {
