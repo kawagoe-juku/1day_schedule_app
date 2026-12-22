@@ -341,10 +341,9 @@ export const CASES: Case[] = (
           errands: [errand('保育園のお迎え', { place: '保育園', startTime: '15:00' })],
           stops: [stop('supermarket', ['夕飯の買い物'], true, 'before')],
         }),
+        // 「その前に」（timing=before）は、生鮮品でも優先する（2026-12-22 の回答。docs/pending-decisions.md の F2）。
+        // プログラムの検証（settleStopover）が必ず前に置くので、結果はモデルによらない
         expect: { when: { s1: 'before' } },
-        // 「その前に」（timing=before）は判断に渡るが、生鮮品は帰宅の近くに回す決まりを優先している（指示も、
-        // プログラムの検証も）。書かれた前後と生鮮品の決まりのどちらを優先するかは未決（docs/pending-decisions.md）
-        provisional: true,
       },
     },
     {

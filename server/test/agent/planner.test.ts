@@ -633,16 +633,45 @@ describe('整合性チェック', () => {
     ]);
   });
 
-  it('生鮮品は、「その前に」と書かれていても、いままでどおり最後の用事の後に寄る（どちらを優先するかは未決）', async () => {
+  it('生鮮品でも、「その前に」と書かれていれば、用事の前に寄り、生鮮品の注意を出す', async () => {
+    const plan = (chosen: 'before' | 'after') =>
+      startPlan(
+        setup({
+          interpret: intent({ stops: [{ ...SUPERMARKET, perishable: true, timing: 'before' }] }),
+          decide: (data) => ({
+            ...decide(data),
+            stopovers: [{ stopId: 's2', candidate: 'c1', when: chosen }],
+          }),
+        }).deps,
+        context(),
+        INPUT,
+      );
+    // AI が前に置いても、（生鮮品だからと）後に置いても、前になる
+    for (const chosen of ['before', 'after'] as const) {
+      const outcome = await plan(chosen);
+      expect(outcome.status).toBe('completed');
+      expect(outcome.draft.stops[0]).toMatchObject({ timing: 'before', when: 'before' });
+      expect(
+        outcome.composed?.items
+          .filter((i) => i.itemType !== 'move')
+          .map((i) => (i.itemType === 'stopover' ? '立寄り' : i.title)),
+      ).toEqual(['自宅を出発', '立寄り', '待ち合わせ', '帰宅']);
+      expect(outcome.warnings).toEqual([
+        '「スーパー」は、ご指定のとおり用事の前に寄る計画です（生鮮品にご注意ください）',
+      ]);
+    }
+  });
+
+  it('生鮮品で「帰りに」と書かれていれば、帰宅の近くに寄る（指定も生鮮品の決まりも守れるので、注意は出ない）', async () => {
     const { deps } = setup({
-      interpret: intent({ stops: [{ ...SUPERMARKET, perishable: true, timing: 'before' }] }),
+      interpret: intent({ stops: [{ ...SUPERMARKET, perishable: true, timing: 'after' }] }),
       decide: (data) => ({
         ...decide(data),
         stopovers: [{ stopId: 's2', candidate: 'c1', when: 'before' }],
       }),
     });
     const outcome = await startPlan(deps, context(), INPUT);
-    expect(outcome.draft.stops[0]).toMatchObject({ timing: 'before', when: 'after' });
+    expect(outcome.draft.stops[0]).toMatchObject({ timing: 'after', when: 'after' });
     expect(outcome.warnings).toEqual([]);
   });
 

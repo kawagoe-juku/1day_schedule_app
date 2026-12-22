@@ -206,8 +206,8 @@ ${SLOTS.map((slot, index) => `${index + 1}. ${slot.id}（${slot.name}）：${slo
 # stopovers
 - stops の1件ごとに、candidates からその stop の候補を1つ選び、番号（c1 など）を candidate に入れます。候補が無い stop は入れません。
 - when：候補の場所（anchor）の用事の前に寄るなら before、後なら after。anchor が home のときは、出発してすぐが before、帰宅の直前が after。
-- perishable が true の買い物は、できるだけ帰宅に近いところで寄ります。
-- timing が before の買い物は when を before に、after の買い物は when を after にします（利用者が書いた前後の指定です）。どの用事の前後かは、用事の並びと時間の余裕から選びます。perishable が true のときは、帰宅に近いところを優先します。
+- timing が無く perishable が true の買い物は、できるだけ帰宅に近いところで寄ります。
+- timing が before の買い物は when を before に、after の買い物は when を after にします（利用者が書いた前後の指定です）。どの用事の前後かは、用事の並びと時間の余裕から選びます。perishable が true でも、timing を優先します。
 - priority が points のときは、ポイントの対象（point がある候補）を選びます。save_money のときは近い店、on_time のときは用事に遅れない位置を選びます。`;
 
 /** 読み取り・修正（AI①） */

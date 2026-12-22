@@ -260,6 +260,12 @@ describe('AI の呼び出しの定義', () => {
     // どの用事の前後かは、決めつけない（用事が2件以上のとき、最初・最後の用事に寄せない）
     expect(decide).toMatch(/どの用事の前後かは、用事の並びと時間の余裕から選びます/);
     expect(decide).not.toMatch(/最初の用事の前に、after の買い物は最後の用事の後/);
+    // 生鮮品でも、書かれた前後の指定を優先する（2026-12-22 の回答）。帰宅の近くに寄せるのは、指定が無いときだけ
+    expect(decide).toContain(
+      '- timing が無く perishable が true の買い物は、できるだけ帰宅に近いところで寄ります。',
+    );
+    expect(decide).toContain('perishable が true でも、timing を優先します。');
+    expect(decide).not.toContain('帰宅に近いところを優先します');
   });
 
   it('判断の指示は、テンプレートの全スロットを順番どおりに挙げる', () => {

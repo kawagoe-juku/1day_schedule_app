@@ -567,7 +567,7 @@ async function advance(
     const used = new Set<string>();
     for (const stop of stops) {
       const mine = found.candidates.filter((c) => c.stopId === stop.id);
-      // 候補と前後を決める：AI の選択を、生鮮品の決まりと、入力文に書かれた前後の指定（timing）で確かめる
+      // 候補と前後を決める：AI の選択を、入力文に書かれた前後の指定（timing）と、生鮮品の決まりで確かめる
       const settled = settleStopover({
         stop,
         choice: decisions.stopovers.find((s) => s.stopId === stop.id),
@@ -593,7 +593,12 @@ async function advance(
         );
       } else if (settled.unmet === 'timing') {
         warnings.push(
-          `「${stopLabel(stop)}」は、${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄れる店が見つからなかったため、別の順番で寄る計画です`,
+          `「${stopLabel(stop)}」は、${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄れる店が見つからなかったため、別の順番で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
+        );
+      } else if (settled.caution === 'perishable') {
+        // 生鮮品でも、書かれた前後の指定を優先した（帰宅の近くではないところで買う）
+        warnings.push(
+          `「${stopLabel(stop)}」は、ご指定のとおり${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄る計画です（生鮮品にご注意ください）`,
         );
       }
       const { anchor } = picked;

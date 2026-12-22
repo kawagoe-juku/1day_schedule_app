@@ -834,11 +834,11 @@ describe('run', () => {
     expect(of('ST-127').normalized).toMatchObject({
       stopovers: [{ stopId: 's1', candidate: 'c2', when: 'after' }],
     });
-    // ST-125「その前に夕飯の買い物」：生鮮品の決まりを優先するので、後になる（期待値は仮のまま）
-    expect(of('ST-125')).toMatchObject({
-      provisional: true,
-      problems: [{ field: 'other', message: '立寄り s1 が before でない（after）' }],
-    });
+    // ST-125「その前に夕飯の買い物」：生鮮品でも、書かれた前後の指定を優先するので、前のまま（期待値は仮でない）
+    expect(of('ST-125').provisional).toBeUndefined();
+    expect(of('ST-125').problems).toEqual([]);
+    expect(of('ST-125').normalized).toBeUndefined();
+    expect(result.required).toContain('ST-125/decide');
     // 前後の指定が無い立寄りは、AI の選択のまま
     expect(of('ST-139').normalized).toBeUndefined();
   });
