@@ -640,9 +640,10 @@ async function advance(
           `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`,
         );
       } else if (missedTargets.has(stop.id)) {
-        // 指す用事のすぐ前後に寄れる店が無かった（このあとは、前後の向きだけを見ている）
+        // 指す用事のすぐ前後に寄れる店が無かった（このあとは、前後の向きだけを見ている）。
+        // 向きも守れなかったときは「別の順番で」、向きは守れたときは「別の場所で」
         warnings.push(
-          `「${stopLabel(stop)}」は、「${targets.get(stop.id)?.title ?? '用事'}」の${stop.timing === 'before' ? '前' : '後'}に寄れる店が見つからなかったため、別の場所で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
+          `「${stopLabel(stop)}」は、「${targets.get(stop.id)?.title ?? '用事'}」の${stop.timing === 'before' ? '前' : '後'}に寄れる店が見つからなかったため、別の${settled.unmet === 'timing' ? '順番' : '場所'}で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
         );
       } else if (settled.unmet === 'timing') {
         warnings.push(

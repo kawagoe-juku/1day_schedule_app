@@ -1058,6 +1058,28 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
     ]);
   });
 
+  it('指す用事の近くに店が無く、前後の向きも守れなかったときは、注意を「別の順番で」にする', async () => {
+    // どの店も、歯医者が終わる前（11:30）に閉まる：歯医者の後には、どこにも寄れない
+    const { outcome } = await plan(
+      { interpret: intent({ errands: [dentist, party], stops: [drugstore('after', '1')] }) },
+      {
+        stores: ({ near = HOME }) => [
+          {
+            placeId: `store-${near.lat}`,
+            name: '店',
+            location: { lat: near.lat + 0.001, lng: near.lng },
+            openingPeriods: [{ open: at('08:00'), close: at('11:30') }],
+          },
+        ],
+      },
+    );
+    expect(outcome.status).toBe('completed');
+    expect(outcome.draft.stops[0]).toMatchObject({ when: 'before' });
+    expect(outcome.warnings).toEqual([
+      '「ドラッグストア」は、「歯医者」の後に寄れる店が見つからなかったため、別の順番で寄る計画です',
+    ]);
+  });
+
   it('生鮮品＋「歯医者のあと」：歯医者の後に置き、生鮮品の注意を出す', async () => {
     const { outcome, order } = await plan({
       interpret: intent({
