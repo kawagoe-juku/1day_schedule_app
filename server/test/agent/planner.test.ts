@@ -1130,6 +1130,34 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
     });
   });
 
+  it('修正で、前後の向きだけを変える（「帰りに寄る」）：前に指していた用事は消え、候補を絞らない', async () => {
+    const { outcome, deps, calls } = await plan({
+      interpret: intent({ errands: [dentist, meeting, party], stops: [drugstore('before', '2')] }),
+      // 向きだけが返る（どの用事かは返らない）
+      revise: intent({
+        errands: [],
+        stops: [{ ...drugstore('after', null), id: 's4', items: [] }],
+      }),
+    });
+    expect(outcome.draft.stops[0]).toMatchObject({
+      timing: 'before',
+      timingErrandId: 'e2',
+      anchor: 'e2',
+      when: 'before',
+    });
+    const revised = await revisePlan(deps, context(), saved(outcome), {
+      instruction: 'ドラッグストアは帰りに寄る',
+    });
+    expect(revised.status).toBe('completed');
+    expect(revised.draft.stops[0]).toMatchObject({ timing: 'after', when: 'after' });
+    expect(revised.draft.stops[0]).not.toHaveProperty('timingErrandId');
+    // 判断に渡る候補は絞られない。打ち合わせ（e2）の後ではなく、最後の用事の後（帰宅の前）に置く
+    const sent = calls.findLast((c) => c.operation === 'decide')?.data as Sent;
+    expect(anchorsOf(sent, 's4')).toEqual(['home', 'e1', 'e3']);
+    expect(['home', 'e3']).toContain(revised.draft.stops[0]?.anchor);
+    expect(revised.warnings).toEqual([]);
+  });
+
   it('立寄りの削除（店と判断をそのまま使う）では、置き場所は変わらない', async () => {
     const { outcome, deps, calls } = await plan({
       interpret: intent({

@@ -774,6 +774,54 @@ describe('applyRevision（修正の反映）', () => {
     ]);
   });
 
+  it('どの用事の前後か：修正で前後の向きが変わり、指す用事が返らなければ、前に指していた用事を消す', () => {
+    const make = () =>
+      draftOf(
+        intent({
+          errands: [
+            errand({ startTime: '11:00' }),
+            errand({ startTime: '14:00' }),
+            errand({ startTime: '19:00' }),
+          ],
+          stops: [{ ...stop('drugstore'), timing: 'before', timingRef: '2' }],
+        }),
+      );
+    const revise = (
+      timing: 'before' | 'after' | null,
+      timingRef: string | null,
+      errands: unknown[] = [],
+    ) => {
+      const draft = make();
+      const { id } = draft.stops[0]!;
+      expect(draft.stops[0]).toMatchObject({ timing: 'before', timingErrandId: 'e2' });
+      applyRevision(
+        draft,
+        intent({ errands, stops: [{ ...stop('drugstore'), id, timing, timingRef }] }),
+      );
+      const added = draft.errands.find((e) => e.title === '銀行')?.id;
+      return { now: [draft.stops[0]!.timing, draft.stops[0]!.timingErrandId], added };
+    };
+    // 「帰りに寄る」：向きが変わり、どの用事かは返らない → 向きだけが残る
+    expect(revise('after', null).now).toEqual(['after', undefined]);
+    // 向きが同じ・向きが返らないときは、前の値のまま（null は「変えない」）
+    expect(revise('before', null).now).toEqual(['before', 'e2']);
+    expect(revise(null, null).now).toEqual(['before', 'e2']);
+    // 向きが変わり、用事の ID が返れば、その用事
+    expect(revise('after', 'e3').now).toEqual(['after', 'e3']);
+    // 知らない ID は、返らなかったのと同じ
+    expect(revise('after', 'e9').now).toEqual(['after', undefined]);
+
+    // 番号：既存の用事（id あり）を番号で指しても、使わない（修正で返るのは、変える用事だけ）
+    const kept = [errand({ id: 'e3', startTime: '19:00' })];
+    expect(revise('before', '1', kept).now).toEqual(['before', 'e2']);
+    expect(revise('after', '1', kept).now).toEqual(['after', undefined]);
+    // 番号：この修正で新しく足した用事（id が null）は、番号で指せる
+    const bank = errand({ title: '銀行', startTime: '16:00' });
+    const second = revise('after', '2', [...kept, bank]);
+    expect(second.added).toBeDefined();
+    expect(second.now).toEqual(['after', second.added]);
+  });
+
   it('指す用事を取りやめたら（修正・項目の削除）、「どの用事の前後か」は消え、前後の向きだけが残る', () => {
     const make = () =>
       draftOf(

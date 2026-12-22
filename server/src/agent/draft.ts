@@ -170,7 +170,7 @@ export const eventPlace = (place?: string) =>
 
 /**
  * 読み取りの timingRef（どの用事の前後か）を、用事の ID にする。分からなければ undefined。
- * 番号（"1"、"2"…）は ids（読み取りの errands と同じ並びの ID。取りやめたものは空文字）から、
+ * 番号（"1"、"2"…）は ids（読み取りの errands と同じ並びの ID。使わないものは空文字）から、
  * ID の形（"e1" など）は known（下書きにある用事の ID）にあるものだけを使う
  */
 export function refToErrandId(
@@ -412,11 +412,13 @@ export function applyRevision(
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
   removeFromDraft(draft, removed);
-  // intent.errands と同じ並びの、反映後の用事の ID（取りやめたものは空文字）。立寄りの timingRef の番号を、これで ID にする
-  const errandIds: string[] = [];
+  // intent.errands と同じ並びで、今回新しく足した用事の ID（既存の用事・取りやめたものは空文字）。
+  // 立寄りの timingRef の番号は、新しく足した用事を指すときだけ使う。修正で返ってくるのは変える用事だけなので、
+  // 既存の用事を番号で指されても、どの用事か決められない（既存の用事は、ID（e2 など）で指す）
+  const addedIds: string[] = [];
   for (const e of intent.errands) {
     if (e.id && removed.has(e.id)) {
-      errandIds.push('');
+      addedIds.push('');
       continue;
     }
     const existing = draft.errands.find((x) => x.selected && x.id === e.id);
@@ -424,10 +426,10 @@ export function applyRevision(
       // 予定（カレンダー・ルーティン）の件名は、利用者が登録したものを保つ
       if (existing.source === 'input') Object.assign(existing, { title: e.title, kind: e.kind });
       applyPatch(draft, existing.id, e);
-      errandIds.push(existing.id);
+      addedIds.push('');
     } else {
       const id = `e${draft.nextId++}`;
-      errandIds.push(id);
+      addedIds.push(id);
       draft.errands.push({
         id,
         source: 'input',
@@ -443,8 +445,10 @@ export function applyRevision(
   const known = new Set(draft.errands.map((e) => e.id));
   const stopIds = intent.stops.map((s) => {
     if (s.id && removed.has(s.id)) return '';
-    // 前後の指定と、それが指す用事は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）
-    const timingErrandId = refToErrandId(s.timingRef, errandIds, known);
+    // 前後の指定と、それが指す用事は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）。
+    // 例外：前後の向きが変わったのに、指す用事が返らなかった（用事に直せなかった）ときは、前に指していた用事を消す
+    // （「打ち合わせの前に」→「帰りに寄る」で、打ち合わせの後に置かない。向きだけが残る）
+    const timingErrandId = refToErrandId(s.timingRef, addedIds, known);
     const values = {
       category: s.category,
       chain: s.chain ?? undefined,
@@ -453,6 +457,9 @@ export function applyRevision(
       ...(timingErrandId && { timingErrandId }),
     };
     const existing = draft.stops.find((x) => x.selected && x.id === s.id);
+    const turned =
+      existing?.timing !== undefined && s.timing !== null && s.timing !== existing.timing;
+    if (existing && turned && !timingErrandId) delete existing.timingErrandId;
     const stop: DraftStop = existing
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
