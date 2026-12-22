@@ -907,3 +907,175 @@ describe('composePlan：出発の確認', () => {
     expect(plan.warnings).toEqual(['自宅を出る時刻（11:08）に、約22分間に合いません']);
   });
 });
+
+describe('composePlan：家を出る時刻を固定する（出発から順に組む）', () => {
+  /** 開始が決まっていない用事（仮の開始 09:20・長さ 60 分）と、家を出る時刻 09:00 */
+  const floating = errand('e1', '09:20', '10:20', { floating: true });
+  const leaving = (overrides: Partial<ComposeInput> = {}) =>
+    input({ errands: [floating], fixedDeparture: at('09:00'), ...overrides });
+  const itemOf = (items: ComposedItem[], sourceId: string) =>
+    items.find((i) => i.sourceId === sourceId)!;
+
+  it('指定の時刻ちょうどに出て、到着を用事の開始にする。終了は、開始＋元の長さ', async () => {
+    const { travel, requests } = fakeTravel();
+    const plan = await composePlan(leaving(), travel);
+    // 乗換案内は 09:03 発・09:33 着の便を返すが、計画の出発は 09:00（待ちは移動に含める）
+    expect(lines(plan.items)).toEqual([
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 電車で東京駅へ',
+      '09:33 errand MAIN 用事e1',
+      '10:36 move RETURN 電車で自宅へ',
+      '11:06 return RETURN 帰宅',
+    ]);
+    expect(plan.departure).toEqual(at('09:00'));
+    expect(plan.items[1]).toMatchObject({ start: at('09:00'), end: at('09:33') });
+    expect(itemOf(plan.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('10:33') });
+    expect(plan.items[0]?.description).toBe('準備開始の目安 08:30');
+    expect(plan.warnings).toEqual([]);
+    expect(plan.assumptions).toEqual([]);
+    // 最初の移動は、出発の指定で探す（到着の指定＝逆算はしない）。同じ移動は1回だけ取得する
+    const outbound = requests.filter((r) => r.to === TOKYO);
+    expect(outbound).toEqual([{ from: HOME, to: TOKYO, mode: 'train', departAt: at('09:00') }]);
+    // 渡した入力は書き換えない
+    expect(floating.start).toEqual(at('09:20'));
+  });
+
+  it('用事の前に立寄りがあると、出発は指定のまま、用事の開始が後ろにずれる', async () => {
+    const { travel } = fakeTravel();
+    const nearHome = await composePlan(
+      leaving({ stops: [stop('s1', 'home', 'before', [store('店A', HOME)])] }),
+      travel,
+    );
+    expect(lines(nearHome.items).slice(0, 5)).toEqual([
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 徒歩で店Aへ',
+      '09:10 stopover OUTBOUND 店A',
+      // 09:40 に店を出て、09:43 発・10:13 着
+      '09:43 move OUTBOUND 電車で東京駅へ',
+      '10:13 errand MAIN 用事e1',
+    ]);
+    expect(itemOf(nearHome.items, 'e1').end).toEqual(at('11:13'));
+    expect(nearHome.departure).toEqual(at('09:00'));
+
+    const nearErrand = await composePlan(
+      leaving({ stops: [stop('s1', 'e1', 'before', [store('店B', TOKYO)])] }),
+      travel,
+    );
+    expect(lines(nearErrand.items).slice(0, 6)).toEqual([
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 電車で店Bへ',
+      '09:33 stopover OUTBOUND 店B',
+      '10:03 move OUTBOUND 徒歩で東京駅へ',
+      '10:13 errand MAIN 用事e1',
+      // 11:13 に用事が終わり、11:16 発の便
+      '11:16 move RETURN 電車で自宅へ',
+    ]);
+  });
+
+  it('立寄りを外す・後に回す取り直しのあとも、用事の開始は、取り直した到着に合う', async () => {
+    const { travel } = fakeTravel();
+    // 朝は閉まっている店：替えの候補が無いので、後（帰宅の前）に回す
+    const later = await composePlan(
+      leaving({
+        stops: [stop('s1', 'home', 'before', [store('店A', HOME, 0.001, ['10:00', '20:00'])])],
+      }),
+      travel,
+    );
+    expect(lines(later.items).slice(0, 3)).toEqual([
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 電車で東京駅へ',
+      '09:33 errand MAIN 用事e1',
+    ]);
+    expect(itemOf(later.items, 'e1').end).toEqual(at('10:33'));
+    expect(itemOf(later.items, 's1').start.getTime()).toBeGreaterThan(at('10:33').getTime());
+    expect(later.warnings).toEqual([
+      '「店A」は、用事の前には営業していないため、後に寄る計画にしました',
+    ]);
+
+    // 一日じゅう開いていない店：外す
+    const dropped = await composePlan(
+      leaving({
+        stops: [stop('s1', 'home', 'before', [store('店A', HOME, 0.001, ['05:00', '06:00'])])],
+      }),
+      travel,
+    );
+    expect(dropped.droppedStopIds).toEqual(['s1']);
+    expect(itemOf(dropped.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('10:33') });
+    expect(dropped.departure).toEqual(at('09:00'));
+  });
+
+  it('次の用事（開始が決まっている）への区間は、いままでどおり逆算する', async () => {
+    const { travel, requests } = fakeTravel();
+    const plan = await composePlan(
+      leaving({ errands: [floating, errand('e2', '16:00', '17:00')] }),
+      travel,
+    );
+    expect(lines(plan.items)).toEqual([
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 電車で東京駅へ',
+      '09:33 errand MAIN 用事e1',
+      // 10 分前（15:50）に着く便：15:48 着・15:18 発
+      '15:18 move MAIN 電車で新宿駅へ',
+      '16:00 errand MAIN 用事e2',
+      '17:03 move RETURN 電車で自宅へ',
+      '17:33 return RETURN 帰宅',
+    ]);
+    expect(requests.find((r) => r.to === SHINJUKU)).toMatchObject({ arriveBy: at('15:50') });
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it('到着が次の用事の開始より後になっても、最初に回る用事のまま組み、重なり・遅れの注意で知らせる', async () => {
+    const { travel } = fakeTravel();
+    const plan = await composePlan(
+      leaving({ errands: [floating, errand('e2', '09:25', '10:00')] }),
+      travel,
+    );
+    expect(plan.departure).toEqual(at('09:00'));
+    expect(itemOf(plan.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('10:33') });
+    expect(plan.warnings).toEqual(
+      expect.arrayContaining([
+        '「用事e2」と「用事e1」の時間が重なっています',
+        expect.stringMatching(/^「用事e2」に、約\d+分遅れる見込みです$/),
+      ]),
+    );
+  });
+
+  it('残り時間が無く、取り直しが概算になっても、用事の開始は移動の到着に合う', async () => {
+    const { travel } = fakeTravel();
+    const plan = await composePlan(
+      leaving({
+        stops: [stop('s1', 'home', 'before', [store('店A', HOME, 0.001, ['05:00', '06:00'])])],
+        retryMs: () => 0,
+      }),
+      travel,
+    );
+    const move = plan.items.find((i) => i.itemType === 'move')!;
+    // 概算（20 分）：09:00 発・09:20 着
+    expect(move).toMatchObject({ start: at('09:00'), end: at('09:20') });
+    expect(itemOf(plan.items, 'e1')).toMatchObject({ start: at('09:20'), end: at('10:20') });
+    expect(plan.warnings).toEqual(
+      expect.arrayContaining(['自宅から東京駅までの経路を取得できませんでした（概算の時刻です）']),
+    );
+  });
+
+  it('出発の時刻まで準備時間より短ければ、注意を出す（出発は遅らせない）', async () => {
+    const { travel } = fakeTravel();
+    const plan = await composePlan(leaving({ now: at('08:45') }), travel);
+    expect(plan.departure).toEqual(at('09:00'));
+    expect(plan.warnings).toEqual(['出発まで約15分です。準備の時間が足りない可能性があります']);
+  });
+
+  it('出発の指定だけ・印だけでは、いままでどおり逆算する（どちらも揃ったときだけ効く）', async () => {
+    const normal = await composePlan(input(), fakeTravel().travel);
+    // 出発の指定があっても、出発から決める用事が無ければ使わない
+    const unused = await composePlan(input({ fixedDeparture: at('09:00') }), fakeTravel().travel);
+    expect(lines(unused.items)).toEqual(lines(normal.items));
+    // 印だけ（出発の指定なし）：仮の開始に間に合うよう逆算する
+    const marked = await composePlan(input({ errands: [floating] }), fakeTravel().travel);
+    expect(lines(marked.items).slice(0, 3)).toEqual([
+      '08:38 departure DEPARTURE 自宅を出発',
+      '08:38 move OUTBOUND 電車で東京駅へ',
+      '09:20 errand MAIN 用事e1',
+    ]);
+  });
+});

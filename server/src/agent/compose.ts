@@ -5,6 +5,8 @@
  * - 外部 API は直接呼ばない。移動は、渡された travel（lookup.ts の createTravel）で取得する
  * - 外出＝自宅を出てから自宅に戻るまで。区間＝外出の中の1つの移動（自宅→用事、用事→用事、用事→自宅）
  * - 区間の中は「出発地 →（出発地側の立寄り）→ 主な移動 →（到着地側の立寄り）→ 到着地」
+ * - ふつうは、用事の開始に間に合うよう、到着から逆算する。家を出る時刻が決まっていて、最初の用事の開始が
+ *   決まっていないとき（fixedDeparture と floating）だけ、最初の区間を出発から順に組み、到着をその用事の開始にする
  * - うまくいかない区間（出発が過去・時間が足りない・店が営業時間外など）の取り直しは、全体で1巡だけ
  */
 import {
@@ -89,6 +91,11 @@ export interface ComposeErrand {
   location?: LatLng;
   start: Date;
   end: Date;
+  /**
+   * 開始を、家を出る時刻（ComposeInput.fixedDeparture）から決める用事。start・end は仮の値で、
+   * 組み立てが「開始＝到着、終了＝開始＋元の長さ」に置き直す（結果は、行動項目の時刻に出る）。1件まで
+   */
+  floating?: boolean;
 }
 
 export interface ComposeStop {
@@ -113,6 +120,8 @@ export interface ComposeInput {
   homeBetween: string[];
   /** 買い物だけのときの、出かける時刻（HH:mm） */
   shoppingTime?: string;
+  /** 家を出る時刻を固定する（floating の用事が、最初の外出の最初の用事のときだけ効く） */
+  fixedDeparture?: Date;
   preparationMinutes: number;
   priority: Priority;
   /** 取り直しに使える時間（ミリ秒）。この間に終わらなければ、取り直しは概算で行う */
@@ -198,6 +207,8 @@ interface Segment {
   main: number;
   arriveBy?: Date;
   departAt?: Date;
+  /** 出発を departAt ちょうどに固定する（家を出る時刻の指定。乗換の発車までの待ちは、移動に含める） */
+  pinned?: true;
   /** 出発地・到着地の用事（自宅なら undefined） */
   source?: Visit;
   target?: Visit;
@@ -241,7 +252,10 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
     if (current.length > 0) outings.push(current);
     current = [];
   };
-  for (const errand of [...input.errands].sort(byStart)) {
+  // 出発から開始を決める用事は、仮の開始がほかの用事より後になっても、最初に回る用事のままにする
+  const order = (a: ComposeErrand, b: ComposeErrand) =>
+    Number(b.floating ?? false) - Number(a.floating ?? false) || byStart(a, b);
+  for (const errand of [...input.errands].sort(order)) {
     const previous = current.at(-1);
     if (errand.at === 'place' && errand.location) {
       if (previous?.ids.some((id) => state.homeBetween.has(id))) close();
@@ -307,11 +321,15 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
           ).reverse();
     const point = (v?: Visit): Point =>
       v ? { id: v.errand.id, ...places.get(v.errand.id)!, dwell: 0 } : home;
-    const time: Pick<Segment, 'arriveBy' | 'departAt'> = hurry
-      ? { departAt: from ? from.end : add(input.now, input.preparationMinutes) }
-      : to
-        ? { arriveBy: add(to.errand.start, -marginOf(input)) }
-        : { departAt: from ? from.end : shoppingStart };
+    // 家を出る時刻が決まっている：自宅から最初の用事へは、逆算せず、その時刻に出る
+    const pinned = !from && first && to?.errand.floating === true && input.fixedDeparture;
+    const time: Pick<Segment, 'arriveBy' | 'departAt' | 'pinned'> = pinned
+      ? { departAt: pinned, pinned: true }
+      : hurry
+        ? { departAt: from ? from.end : add(input.now, input.preparationMinutes) }
+        : to
+          ? { arriveBy: add(to.errand.start, -marginOf(input)) }
+          : { departAt: from ? from.end : shoppingStart };
     const points = [point(from), ...near, ...far, point(to)];
     segments.push({
       base,
@@ -366,7 +384,8 @@ async function route(seg: Segment, mode: Mode, travel: Travel): Promise<Routed> 
     let cursor = seg.departAt;
     for (let i = 0; i < count; i++) {
       const leg = (legs[i] = await (pending[i] ?? request(i, { departAt: cursor })));
-      dep[i] = leg.departure ?? cursor;
+      // 出発を固定した区間の最初の移動は、便の発車時刻ではなく、指定の時刻に出る（待ちは移動に含める）
+      dep[i] = seg.pinned && i === 0 ? cursor : (leg.departure ?? cursor);
       arr[i] = leg.arrival ?? add(dep[i]!, leg.minutes);
       cursor = add(arr[i]!, points[i + 1]!.dwell);
     }
@@ -618,7 +637,9 @@ async function within<T extends object>(
   }
 }
 
-export async function composePlan(input: ComposeInput, travel: Travel): Promise<Composed> {
+export async function composePlan(given: ComposeInput, travel: Travel): Promise<Composed> {
+  // 出発から開始を決める用事があるときは、その用事の時刻を置き直した入力に替わる（build）
+  let input = given;
   const state: State = {
     homeBetween: new Set(input.homeBetween),
     dropped: new Set(input.stops.filter((s) => s.options.length === 0).map((s) => s.id)),
@@ -643,21 +664,51 @@ export async function composePlan(input: ComposeInput, travel: Travel): Promise<
   /** 取得済みの移動はそのまま使い、残りは外部 API を呼ばずに概算で置く */
   const rough: Travel = async (request) =>
     got.get(JSON.stringify(request)) ?? travel({ ...request, offline: true });
-  const routeAll = (by: Travel) => Promise.all(plan.segments.map((s) => route(s, input.mode, by)));
+  /**
+   * 区間に分けて、すべての移動を取得する。出発を固定した区間（pinned）があれば、先にその区間だけを取得して、
+   * 到着をその用事の開始に、終了を「開始＋元の長さ」に置き直してから、区間を分け直す
+   * （同じ移動は once が1回しか取得しないので、外部 API の回数は増えない）。
+   * 共有の変数は書き換えず、結果を返す（時間切れで概算に切り替えたとき、遅れて終わったほうの結果が混ざらない）
+   */
+  const build = async (base: ComposeInput, by: Travel) => {
+    let current = base;
+    let plan = outline(current, state, shoppingStart);
+    const pinned = plan.segments.find((s) => s.pinned);
+    if (pinned?.target) {
+      const targetId = pinned.target.errand.id;
+      const arrival = (await route(pinned, current.mode, by)).end;
+      current = {
+        ...base,
+        errands: base.errands.map((e) =>
+          e.id === targetId
+            ? {
+                ...e,
+                start: arrival,
+                end: new Date(arrival.getTime() + (e.end.getTime() - e.start.getTime())),
+              }
+            : e,
+        ),
+      };
+      plan = outline(current, state, shoppingStart);
+    }
+    const routed = await Promise.all(plan.segments.map((s) => route(s, current.mode, by)));
+    return { input: current, plan, routed };
+  };
 
-  let plan = outline(input, state, shoppingStart);
-  let routed = await routeAll(once);
-  let result = review(routed, input, state, true);
+  let built = await build(input, once);
+  let result = review(built.routed, built.input, state, true);
   if (result.changed) {
     // 取り直しは1巡だけ。残り時間のうちに終わらなければ、概算に切り替える
-    plan = outline(input, state, shoppingStart);
-    routed = await within(
+    const base = built.input;
+    built = await within(
       input.retryMs?.() ?? Infinity,
-      () => routeAll(once),
-      () => routeAll(rough),
+      () => build(base, once),
+      () => build(base, rough),
     );
-    result = review(routed, input, state, false);
+    result = review(built.routed, built.input, state, false);
   }
+  input = built.input;
+  const { plan, routed } = built;
 
   // 用事どうしの重なり（それまでで最も遅く終わる用事と比べる）
   let latest: ComposeErrand | undefined;
