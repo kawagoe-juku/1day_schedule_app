@@ -218,6 +218,41 @@ describe('gradeInterpret', () => {
     ).toEqual(['other', 'time', 'other']);
   });
 
+  it('家を出る時刻の文例（ST-133・EX-6・EX-7）：家を出る時刻を、用事の開始と読んだら不合格。期待値は仮（△）', () => {
+    const expectOf = (id: string) => {
+      const target = CASES.find((c) => c.id === id)!.interpret!;
+      expect(target.provisional, id).toBe(true);
+      return target.expect;
+    };
+    // ST-133「9時に家を出て病院に行く」：開始は無し、家を出る時刻は 09:00
+    const leaving = intent({ errands: [errand({ place: '病院' })], departureTime: '09:00' });
+    expect(gradeInterpret(leaving, expectOf('ST-133'))).toEqual([]);
+    const misread = intent({ errands: [errand({ place: '病院', startTime: '09:00' })] });
+    expect(messages(gradeInterpret(misread, expectOf('ST-133')))).toEqual([
+      '用事1：開始が なし でない（09:00）',
+      '家を出る時刻が 09:00 でない（なし）',
+    ]);
+    // EX-6「9時に家を出て、10時に新宿駅で待ち合わせ」：開始 10:00 と、家を出る時刻 09:00 の両方
+    const both = intent({
+      errands: [errand({ place: '新宿駅', placeIsSpecific: true, startTime: '10:00' })],
+      departureTime: '09:00',
+    });
+    expect(gradeInterpret(both, expectOf('EX-6'))).toEqual([]);
+    expect(fields(gradeInterpret({ ...both, departureTime: null }, expectOf('EX-6')))).toEqual([
+      'time',
+    ]);
+    // EX-7（修正）「出発を10時にして」：家を出る時刻だけを変える。用事は取りやめない・開始を付けない
+    const revised = intent({
+      errands: [errand({ id: 'e1', place: '病院' })],
+      departureTime: '10:00',
+    });
+    expect(gradeInterpret(revised, expectOf('EX-7'))).toEqual([]);
+    const started = intent({
+      errands: [errand({ id: 'e1', place: '病院', startTime: '10:00' })],
+    });
+    expect(fields(gradeInterpret(started, expectOf('EX-7')))).toEqual(['time', 'time']);
+  });
+
   describe('拒否（rejected=true）', () => {
     // 拒否したときは、ほかの項目が null・空になる
     const rejected = intent({ rejected: true, date: null, mode: null });
@@ -437,7 +472,15 @@ describe('評価データ（cases.ts）', () => {
 
   it('総合試験項目書に無い追加の文例（EX-）は、読み取りの期待値をすべて仮にする（合否に入れない）。動作確認では流さない', () => {
     const extra = CASES.filter((c) => !/^(P\d|ST-|PT-)/.test(c.id));
-    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2', 'EX-3', 'EX-4', 'EX-5']);
+    expect(extra.map((c) => c.id)).toEqual([
+      'EX-1',
+      'EX-2',
+      'EX-3',
+      'EX-4',
+      'EX-5',
+      'EX-6',
+      'EX-7',
+    ]);
     for (const c of extra) {
       expect(c.set, c.id).toBe('quality');
       expect(c.smoke, c.id).toBeUndefined();

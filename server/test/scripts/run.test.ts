@@ -265,7 +265,7 @@ describe('分けた構成（VERIFY_SPLIT）', () => {
       options(planned.send, { mode: 'plan', ...DEFAULTS.full, split: { decide: 'cheap' } }),
     );
     expect(planned.requests).toHaveLength(0);
-    expect(plan.estimated.perModel.map((m) => m.calls)).toEqual([258, 258]);
+    expect(plan.estimated.perModel.map((m) => m.calls)).toEqual([264, 264]);
   });
 
   it('run → レポート：分けた構成の行が出る（動作確認では合否を出さない）', async () => {
@@ -296,8 +296,8 @@ describe('planTasks・countCalls', () => {
     const count = (set: string, kind: string) =>
       tasks.filter((t) => t.set === set && t.kind === kind).length;
     expect([count('timing', 'interpret'), count('timing', 'decide')]).toEqual([60, 60]);
-    // 品質：読み取り 24 文例・判断 7 文例（EX-5 を足した）
-    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([72, 21]);
+    // 品質：読み取り 26 文例（EX-6・EX-7 を足した）・判断 7 文例
+    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([78, 21]);
     expect(count('patch', 'patch')).toBe(9);
     expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([33, 3]);
     // 現在の日時は固定（実行日によって結果が変わらない）
@@ -399,7 +399,7 @@ describe('run', () => {
     expect(requests).toHaveLength(0);
     expect(result.records).toEqual([]);
     expect(exitCode).toBe(0);
-    expect(estimated.perModel.map((m) => m.calls)).toEqual([258, 258]);
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([264, 264]);
   });
 
   it('絞り込んだ実行は、その文例だけを呼び、レポートは合否を出さない', async () => {
