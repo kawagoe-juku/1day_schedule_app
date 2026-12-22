@@ -646,6 +646,7 @@ async function advance(
         lastId: last?.id,
       });
       delete stop.options;
+      delete stop.placementNote;
       if (!settled) {
         // 外した立寄りは、件数の上限に数えない
         stop.selected = false;
@@ -657,26 +658,21 @@ async function advance(
         continue;
       }
       const { picked, when } = settled;
+      // 置き方についての注意。下書きにも持ち、店と判断をそのまま使う作り直し（reuse）でも出す
+      let note: string | undefined;
       if (settled.unmet === 'perishable') {
-        warnings.push(
-          `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`,
-        );
+        note = `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`;
       } else if (missedTargets.has(stop.id)) {
         // 指す用事のすぐ前後に寄れる店が無かった（このあとは、前後の向きだけを見ている）。
         // 向きも守れなかったときは「別の順番で」、向きは守れたときは「別の場所で」
-        warnings.push(
-          `「${stopLabel(stop)}」は、「${targets.get(stop.id)?.title ?? '用事'}」の${stop.timing === 'before' ? '前' : '後'}に寄れる店が見つからなかったため、別の${settled.unmet === 'timing' ? '順番' : '場所'}で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
-        );
+        note = `「${stopLabel(stop)}」は、「${targets.get(stop.id)?.title ?? '用事'}」の${stop.timing === 'before' ? '前' : '後'}に寄れる店が見つからなかったため、別の${settled.unmet === 'timing' ? '順番' : '場所'}で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`;
       } else if (settled.unmet === 'timing') {
-        warnings.push(
-          `「${stopLabel(stop)}」は、${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄れる店が見つからなかったため、別の順番で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
-        );
+        note = `「${stopLabel(stop)}」は、${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄れる店が見つからなかったため、別の順番で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`;
       } else if (settled.caution === 'perishable') {
         // 生鮮品でも、書かれた前後の指定を優先した（帰宅の近くではないところで買う）
-        warnings.push(
-          `「${stopLabel(stop)}」は、ご指定のとおり${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄る計画です（生鮮品にご注意ください）`,
-        );
+        note = `「${stopLabel(stop)}」は、ご指定のとおり${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄る計画です（生鮮品にご注意ください）`;
       }
+      if (note) warnings.push(note);
       const { anchor } = picked;
       const options = [
         picked,
@@ -685,10 +681,21 @@ async function advance(
       // ほかの立寄りと同じ店になったら、別の候補があれば、そちらを先にする
       options.sort((a, b) => Number(used.has(a.placeId)) - Number(used.has(b.placeId)));
       used.add(options[0]!.placeId);
-      Object.assign(stop, { anchor, when, options, hoursUnknown: picked.hoursUnknown });
+      Object.assign(stop, {
+        anchor,
+        when,
+        options,
+        hoursUnknown: picked.hoursUnknown,
+        ...(note && { placementNote: note }),
+      });
     }
     slots = decisions.slots;
     candidateCount = shown.length;
+  } else {
+    // 店と判断をそのまま使う：残った立寄りの、置き方についての注意も、そのまま出す
+    for (const stop of stops) {
+      if (stop.options?.[0] && stop.placementNote) warnings.push(stop.placementNote);
+    }
   }
 
   // 経路の取得と組み立て。件名の「◯◯駅」が入力文にも確定した場所名にも無ければ、場所名に置き換える

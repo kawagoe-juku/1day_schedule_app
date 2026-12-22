@@ -1488,6 +1488,54 @@ describe('revisePlan（修正）', () => {
   });
 });
 
+describe('removeItem（項目の削除）：残った立寄りの注意', () => {
+  const CAUTION = '「スーパー」は、ご指定のとおり用事の前に寄る計画です（生鮮品にご注意ください）';
+  const drugstore = { ...SUPERMARKET, category: 'drugstore', perishable: false, items: ['洗剤'] };
+
+  it('ほかの立寄りを削除しても（店と判断をそのまま使う）、残った立寄りの置き方の注意は、そのまま出す', async () => {
+    const { deps, calls, searches } = setup({
+      // 生鮮品を、書かれたとおり用事の前に寄る → 生鮮品の注意
+      interpret: intent({ stops: [{ ...SUPERMARKET, timing: 'before' }, drugstore] }),
+    });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.warnings).toEqual([CAUTION]);
+    expect(outcome.draft.stops[0]).toMatchObject({ id: 's2', placementNote: CAUTION });
+    expect(outcome.draft.stops[1]).not.toHaveProperty('placementNote');
+
+    const before = { calls: calls.length, searches: searches.length };
+    const removed = await removeItem(deps, context(), saved(outcome), 's3');
+    // AI も店の検索も呼ばない（reuse）
+    expect([calls.length, searches.length]).toEqual([before.calls, before.searches]);
+    expect(removed.status).toBe('completed');
+    expect(removed.warnings).toEqual([CAUTION]);
+    expect(removed.draft.stops[0]).toMatchObject({ when: 'before', placementNote: CAUTION });
+
+    // 注意のある立寄りのほうを削除したら、注意は出ない
+    const other = await removeItem(deps, context(), saved(outcome), 's2');
+    expect(other.warnings).toEqual([]);
+  });
+
+  it('作り直して置き方が変わったら（修正）、前の注意は残らない', async () => {
+    const { deps } = setup({
+      interpret: intent({ stops: [{ ...SUPERMARKET, timing: 'before' }] }),
+      // 「帰りに寄る」：生鮮品を、帰宅の近くで買う → 注意は要らない
+      revise: intent({
+        errands: [],
+        stops: [{ ...SUPERMARKET, id: 's2', timing: 'after', items: [] }],
+      }),
+    });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.warnings).toEqual([CAUTION]);
+    const revised = await revisePlan(deps, context(), saved(outcome), {
+      instruction: 'スーパーは帰りに寄る',
+    });
+    expect(revised.warnings).toEqual([]);
+    expect(revised.draft.stops[0]).toMatchObject({ when: 'after' });
+    expect(revised.draft.stops[0]).not.toHaveProperty('placementNote');
+  });
+});
+
 describe('removeItem（項目の削除）', () => {
   async function completed(answers: Parameters<typeof fakeAi>[0] = {}) {
     const { deps, calls, searches } = setup(answers);

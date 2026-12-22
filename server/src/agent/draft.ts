@@ -96,6 +96,11 @@ export interface DraftStop {
   when?: 'before' | 'after';
   /** 選んだ店の営業時間を確かめられなかった（計画に入れたら、注意で確認を促す） */
   hoursUnknown?: boolean;
+  /**
+   * 置き方についての注意の文（生鮮品の注意、指定の前後・指す用事の前後に置けなかった注意）。
+   * 店と判断をそのまま使う作り直し（ほかの立寄りの削除）でも、同じ注意を出すために持つ
+   */
+  placementNote?: string;
 }
 
 export interface Pending {
