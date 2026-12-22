@@ -544,7 +544,7 @@ export function setSpot(errand: DraftErrand, spot: Spot, home: LatLng): void {
 /**
  * 出発の時刻から開始を決める用事（無ければ undefined）：家を出る時刻の指定（shoppingTime）があり、
  * 場所へ行く用事のうち「開始が無い、または前回も出発から決めた（fromDeparture）」ものがちょうど1件で、
- * ほかの選ばれた用事が、すべて出発の時刻より後に始まる。
+ * ほかの選ばれた用事が、すべて出発の時刻より後に始まる（仮定で置いた開始は、数えない）。
  * 当てはまらなければ、いままでどおり（開始の無い用事は質問し、開始のある用事へは逆算する）
  */
 export function floatingErrand(draft: Draft): DraftErrand | undefined {
@@ -554,7 +554,10 @@ export function floatingErrand(draft: Draft): DraftErrand | undefined {
   const [floating] = open;
   if (!floating || open.length !== 1) return undefined;
   const departure = Date.parse(atTime(draft.date, draft.shoppingTime));
-  const later = (e: DraftErrand) => e.start !== undefined && Date.parse(e.start) > departure;
+  // ほかの用事の開始は、利用者が決めた時刻で、出発より後。仮定で置いた開始が残っている間は、出発を固定しない
+  // （時刻の無い用事を足して固定をやめた計画が、次の作り直しで、その仮定の開始によって固定に戻らないように）
+  const later = (e: DraftErrand) =>
+    e.start !== undefined && Date.parse(e.start) > departure && !e.assumed.includes('start');
   return errands.every((e) => e === floating || later(e)) ? floating : undefined;
 }
 

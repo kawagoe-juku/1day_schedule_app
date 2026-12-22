@@ -306,6 +306,13 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(floatingErrand(early)).toBeUndefined();
     early.errands.find((e) => e.ref === 'c1')!.selected = false;
     expect(floatingErrand(early)?.id).toBe('e1');
+    // ほかの用事の開始が、仮定で置いたものの間は、当てはまらない。開始を指定されたら、当てはまる
+    const assumed = leaving({ errands: [hospital, errand({ title: '銀行', startTime: '11:00' })] });
+    expect(floatingErrand(assumed)?.id).toBe('e1');
+    assumed.errands[1]!.assumed = ['start', 'end'];
+    expect(floatingErrand(assumed)).toBeUndefined();
+    assumed.errands[1]!.assumed = ['end'];
+    expect(floatingErrand(assumed)?.id).toBe('e1');
     // 自宅で迎える用事・選んでいない用事は、対象にしない
     const atHome = leaving();
     atHome.errands[0]!.at = 'home';

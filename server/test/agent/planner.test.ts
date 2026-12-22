@@ -1823,6 +1823,49 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     expect(outcome.warnings).toContain('「病院」と「銀行」の時間が重なっています');
   });
 
+  it('出発の固定をやめた計画を、もう一度作り直しても（立寄りだけの修正・立寄りの削除）、固定に戻らない', async () => {
+    const { deps } = setup({ interpret: leaving() });
+    const first = await startPlan(deps, context(), INPUT);
+    const withBank = await revisePlan(
+      {
+        ...deps,
+        ai: fakeAi({
+          revise: intent({ errands: [hospital({ title: '銀行', place: '東京銀行' })], stops: [] }),
+        }).ai,
+      },
+      context(),
+      saved(first),
+      { instruction: '銀行にも行く' },
+    );
+    expect(withBank.composed?.departure).toEqual(new Date(at('09:50')));
+    // 立寄りだけを足す修正：銀行の開始は仮定のまま残っているので、出発は 09:50 のまま（10:00 に戻らない）
+    const again = await revisePlan(
+      {
+        ...deps,
+        ai: fakeAi({
+          revise: intent({ errands: [], stops: [{ ...SUPERMARKET, perishable: false }] }),
+        }).ai,
+      },
+      context(),
+      saved(withBank),
+      { instruction: '帰りにスーパーに寄る' },
+    );
+    expect(again.status).toBe('completed');
+    expect(again.composed?.departure).toEqual(new Date(at('09:50')));
+    expect(itemOf(again, 'e1')?.start).toEqual(new Date(at('10:30')));
+    expect(again.warnings).toContain(UNUSED);
+    // その立寄りを削除しても同じ
+    const stopId = again.draft.stops.find((s) => s.selected)!.id;
+    const removed = await removeItem(deps, context(), saved(again), stopId);
+    expect(removed.composed?.departure).toEqual(new Date(at('09:50')));
+    expect(removed.warnings).toContain(UNUSED);
+    // 銀行を取りやめたら、出発の固定に戻る
+    const bankId = again.draft.errands.find((e) => e.title === '銀行')!.id;
+    const back = await removeItem(deps, context(), saved(again), bankId);
+    expect(back.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(back.warnings).not.toContain(UNUSED);
+  });
+
   it('開始の時刻と家を出る時刻の両方が書かれていれば、開始を優先して逆算し、注意を出す', async () => {
     const { deps } = setup({ interpret: leaving({ errands: [errand()] }) });
     const outcome = await startPlan(deps, context(), INPUT);
