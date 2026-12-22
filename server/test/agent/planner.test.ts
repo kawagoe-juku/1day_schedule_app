@@ -1526,7 +1526,7 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     intent({ errands: [hospital()], stops: [], departureTime: '10:00', ...overrides });
   const itemOf = (outcome: Outcome, sourceId: string) =>
     outcome.composed?.items.find((i) => i.sourceId === sourceId);
-  const UNUSED = '家を出る時刻（10:00）は、用事の開始の時刻が決まっているため、使っていません';
+  const UNUSED = '家を出る時刻（10:00）は使わず、用事の開始の時刻から逆算しました';
   const ASSUMED = '「病院」の所要時間を 60 分と仮定しました';
   /** 完成した計画を作り、修正する */
   async function revise(answer: Record<string, unknown>, now = NOW, first = leaving()) {
@@ -1691,6 +1691,31 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     // 遅刻厳禁：10 分前に着くよう、12:20 に出る
     expect(outcome.composed?.departure).toEqual(new Date(at('12:20')));
     expect(outcome.warnings).toEqual([UNUSED]);
+  });
+
+  it('修正で時刻の無い用事を足すと、出発の固定をやめる。前の用事は前回の開始のまま、足した用事は仮定の開始で、注意を出す', async () => {
+    const { outcome } = await revise({
+      errands: [hospital({ title: '銀行', place: '東京銀行' })],
+      stops: [],
+    });
+    expect(outcome.status).toBe('completed');
+    // 病院は、前回の計画の開始（10:30）のまま、ふつうの用事として逆算する
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(outcome.composed?.departure).toEqual(new Date(at('09:50')));
+    // 銀行は、仮定の開始（現在の2時間後より後で、前の用事が終わってから）
+    const bank = outcome.draft.errands.find((e) => e.title === '銀行')!;
+    expect(bank.assumed).toEqual(['start', 'end']);
+    expect(outcome.assumptions).toEqual([
+      ASSUMED,
+      `「銀行」の開始を ${bank.start?.slice(11, 16)} と仮定しました`,
+      '「銀行」の所要時間を 60 分と仮定しました',
+    ]);
+    // 仮定の開始は、ほかの用事を見ずに置くので（いままでどおり）、重なりの注意も出る
+    expect(outcome.warnings).toContain(UNUSED);
+    expect(outcome.warnings).toContain('「病院」と「銀行」の時間が重なっています');
   });
 
   it('開始の時刻と家を出る時刻の両方が書かれていれば、開始を優先して逆算し、注意を出す', async () => {

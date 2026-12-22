@@ -457,6 +457,8 @@ async function advance(
   );
 
   // 確認（2回まで）。上限に達したら、残りは仮定で埋める
+  // 出発から開始を決める用事は、確認・仮定の前に決める（仮定で開始を置いた結果、あとから対象になることはない）
+  const floatingAtFirst = floatingErrand(draft);
   const pending = nextPending(draft, candidates, now);
   if (pending && mode === 'ask' && asked < MAX_QUESTIONS) {
     draft.pending = pending;
@@ -477,7 +479,9 @@ async function advance(
   });
   // 家を出る時刻から開始を決める用事（「9時に家を出て病院に行く」）：その時刻に出るとして、仮の開始・終了を置く。
   // 店の営業時間の判定と判断（AI②）は、この仮の時刻で行い、組み立てが、実際の到着で置き直す
-  const floating = floatingErrand(draft);
+  // ほかの用事の開始を仮定で置いたとき（質問の上限のあと、修正で時刻の無い用事を足したとき）は、出発を固定しない
+  const settled = floatingErrand(draft);
+  const floating = settled === floatingAtFirst ? settled : undefined;
   let fixedDeparture: Date | undefined;
   const departureNotes: string[] = [];
   if (floating?.spot && draft.shoppingTime) {
@@ -510,10 +514,11 @@ async function advance(
     return outcome('error');
   }
 
-  // 家を出る時刻が書かれていても、用事の開始が決まっていれば、開始を優先する（いままでどおり逆算）
+  // 家を出る時刻が書かれていても、出発を固定しなかったとき（用事の開始が決まっている、開始の無い用事が2件以上ある、
+  // 出発より前に始まる用事がある、開始を仮定で置いた）は、いままでどおり開始から逆算する。理由は1つではないので、文では限定しない
   if (draft.shoppingTime && !fixedDeparture && errands.some((e) => e.at === 'place' && e.spot)) {
     warnings.push(
-      `家を出る時刻（${draft.shoppingTime}）は、用事の開始の時刻が決まっているため、使っていません`,
+      `家を出る時刻（${draft.shoppingTime}）は使わず、用事の開始の時刻から逆算しました`,
     );
   }
   let slots = draft.slots ?? [];
