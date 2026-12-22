@@ -1719,7 +1719,7 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('書かれた終了（「12時まで」）は、概算と実際の移動時間が違っても、立寄りを足しても、動かさない', async () => {
-    const { deps } = setup({
+    const { deps, calls } = setup({
       interpret: leaving({ errands: [hospital({ endTime: '12:00' })] }),
       revise: intent({
         errands: [],
@@ -1753,6 +1753,10 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     // 修正で、用事の前に立寄りを足す：開始は後ろにずれ、終了は 12:00 のまま
     const revised = await revisePlan(uneven, context(), saved(outcome), {
       instruction: '行きにスーパーに寄る',
+    });
+    // 修正の読み取りには、書かれた終了（12:00）を渡す。計算した開始は渡さない
+    expect(calls.find((c) => c.operation === 'revise')?.data).toMatchObject({
+      current: { errands: [{ id: 'e1', startTime: null, endTime: '12:00' }] },
     });
     expect(revised.status).toBe('completed');
     const visit = itemOf(revised, 'e1')!;

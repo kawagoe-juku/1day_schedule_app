@@ -294,7 +294,8 @@ export async function revisePlan(
             place: e.place ?? null,
             placeIsSpecific: e.specific,
             startTime: e === floating ? null : timeOf(e.start),
-            endTime: e === floating ? null : timeOf(e.end),
+            // 利用者が書いた終了（endFixed）は、いまの値として渡す。隠すのは、計算した終了だけ
+            endTime: e === floating && !e.endFixed ? null : timeOf(e.end),
           })),
           stops: stops.map(({ id, category, chain, perishable, timing, timingErrandId }) => ({
             id,
