@@ -568,9 +568,14 @@ export const defaultMinutes = (kind: DraftErrand['kind']): number => DURATION[ki
  * 出発の時刻から決める用事に、開始（＝到着の見込み）と終了を入れる。
  * - 終了の時刻が書かれている（開始が無く終了がある／endFixed）：着くのがそれより前なら、終了はそのまま。
  *   着くのが終了以後なら、書かれた終了は使えないので、既定の長さにして、仮定に出す
+ *   （provisional＝概算の到着で置くときは、仮の終了を置くだけで、印と仮定は変えない）
  * - それ以外：前の開始・終了の長さを保つ。無ければ既定の長さ（食事・飲み会のほかは、仮定に出す）
  */
-export function placeFloating(errand: DraftErrand, start: Date): void {
+export function placeFloating(
+  errand: DraftErrand,
+  start: Date,
+  options: { provisional?: boolean } = {},
+): void {
   const assumeEnd = () => {
     errand.assumed = [...new Set([...errand.assumed, 'end' as const])];
   };
@@ -580,8 +585,12 @@ export function placeFloating(errand: DraftErrand, start: Date): void {
   if (errand.endFixed && errand.end && Date.parse(errand.end) > start.getTime()) {
     end = Date.parse(errand.end);
   } else if (errand.endFixed) {
-    delete errand.endFixed;
-    assumeEnd();
+    // 概算の到着（provisional）では、書かれた終了を捨てない：仮の終了を置くだけにして、
+    // 既定の長さに切り替えるかどうかは、実際の到着で決める（呼び出し側が、書かれた終了を戻してから置き直す）
+    if (!options.provisional) {
+      delete errand.endFixed;
+      assumeEnd();
+    }
     end = start.getTime() + defaultMinutes(errand.kind) * MINUTE;
   } else if (errand.start && errand.end) {
     end = start.getTime() + (Date.parse(errand.end) - Date.parse(errand.start));

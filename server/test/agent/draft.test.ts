@@ -455,6 +455,23 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(target).not.toHaveProperty('endFixed');
   });
 
+  it('placeFloating（概算の到着）：着くのが書かれた終了以後でも、印と仮定は変えず、仮の終了を置くだけにする', () => {
+    const target = leaving({ errands: [errand({ startTime: null, endTime: '10:25' })] })
+      .errands[0]!;
+    placeFloating(target, new Date(at('10:30')), { provisional: true });
+    expect(target).toMatchObject({
+      start: at('10:30'),
+      end: at('11:30'),
+      endFixed: true,
+      assumed: [],
+    });
+    // 実際の到着（10:20）で置き直す前に、書かれた終了を戻す（planner がする）
+    target.end = at('10:25');
+    placeFloating(target, new Date(at('10:20')));
+    expect(target).toMatchObject({ start: at('10:20'), end: at('10:25'), endFixed: true });
+    expect(target.assumed).toEqual([]);
+  });
+
   it('計算してあった終了と同じ時刻を指定されても、その終了を固定し、仮定から外す', () => {
     const draft = leaving();
     const target = draft.errands[0]!;

@@ -1766,6 +1766,55 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     expect(revised.assumptions).toEqual([]);
   });
 
+  it('概算の到着が、書かれた終了より後でも、実際の到着が間に合えば、書かれた終了を保つ', async () => {
+    // 概算（外部 API を呼ばない）は 30 分、実際は 20 分。「10:25 まで」
+    const fast = (base: PlannerDeps): PlannerDeps => ({
+      ...base,
+      travel: () => async (request) => ({
+        ...(await travel(request)),
+        ...(!request.offline && request.mode === 'train' && { minutes: 20 }),
+      }),
+    });
+    const { deps } = setup({
+      interpret: leaving({ errands: [hospital({ endTime: '10:25' })] }),
+      revise: intent({ errands: [], stops: [], departureTime: '10:05' }),
+    });
+    const outcome = await startPlan(fast(deps), context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:20')),
+      end: new Date(at('10:25')),
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({
+      start: at('10:20'),
+      end: at('10:25'),
+      endFixed: true,
+      assumed: [],
+    });
+    expect(outcome.assumptions).toEqual([]);
+    // 保存した計画を作り直しても同じ（立寄りの削除ではないので、削除の代わりに、同じ内容の修正）
+    const same = await revisePlan(
+      { ...fast(deps), ai: fakeAi({ revise: intent({ errands: [], stops: [] }) }).ai },
+      context(),
+      saved(outcome),
+      { instruction: 'そのままで' },
+    );
+    expect(itemOf(same, 'e1')).toMatchObject({
+      start: new Date(at('10:20')),
+      end: new Date(at('10:25')),
+    });
+    // 実際の到着も、書かれた終了以後（10:05 に出て 10:25 着）：既定の長さにして、仮定に出す
+    const late = await revisePlan(fast(deps), context(), saved(outcome), {
+      instruction: '出発を10時5分にして',
+    });
+    expect(itemOf(late, 'e1')).toMatchObject({
+      start: new Date(at('10:25')),
+      end: new Date(at('11:25')),
+    });
+    expect(late.draft.errands[0]).not.toHaveProperty('endFixed');
+    expect(late.assumptions).toEqual([ASSUMED]);
+  });
+
   it('修正で家を出る時刻を変えると、用事の開始・終了を計算し直す（所要時間は保つ）。計算した時刻は、読み取りに渡さない', async () => {
     const { outcome, calls } = await revise({
       errands: [hospital({ id: 'e1' })],

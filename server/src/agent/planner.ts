@@ -485,6 +485,8 @@ async function advance(
   const settled = floatingErrand(draft);
   const floating = settled === floatingAtFirst ? settled : undefined;
   let fixedDeparture: Date | undefined;
+  // 利用者が書いた終了（「12時まで」）。概算の到着では捨てず、実際の到着で、使えるかどうかを決める
+  let writtenEnd: string | undefined;
   const departureNotes: string[] = [];
   if (floating?.spot && draft.shoppingTime) {
     // 指定の時刻が過ぎていれば、今日は「現在＋準備時間」に出る（買い物だけの外出と同じ決め方）
@@ -506,7 +508,12 @@ async function advance(
       departAt: fixedDeparture,
       offline: true,
     });
-    placeFloating(floating, new Date(fixedDeparture.getTime() + rough.minutes * 60_000));
+    if (floating.endFixed || !floating.start) writtenEnd = floating.end;
+    placeFloating(floating, new Date(fixedDeparture.getTime() + rough.minutes * 60_000), {
+      provisional: true,
+    });
+    // 概算の到着が、書かれた終了以後だった（仮の終了を置いた）：実際の到着で決めるまで、書かれた終了を覚えておく
+    if (floating.end === writtenEnd) writtenEnd = undefined;
   }
 
   const errands = selectedErrands(draft);
@@ -775,7 +782,8 @@ async function advance(
                 name: e.spot?.name,
                 location: e.spot?.location,
                 start: new Date(e.start),
-                end: new Date(e.end),
+                // 概算の到着で仮の終了を置いた用事は、書かれた終了を渡す（組み立てが、実際の到着で決める）
+                end: new Date((e === floating && writtenEnd) || e.end),
                 ...(fixedDeparture &&
                   e === floating && {
                     floating: true,
@@ -803,7 +811,10 @@ async function advance(
   );
   // 出発から決めた用事の開始・終了を、組み立てた結果（実際の到着）で下書きに書き戻す
   const placed = composed.items.find((i) => i.sourceId === floating?.id);
-  if (floating && fixedDeparture && placed) placeFloating(floating, placed.start);
+  if (floating && fixedDeparture && placed) {
+    if (writtenEnd) floating.end = writtenEnd;
+    placeFloating(floating, placed.start);
+  }
   for (const stop of stops) {
     if (composed.droppedStopIds.includes(stop.id))
       Object.assign(stop, { options: undefined, selected: false });
