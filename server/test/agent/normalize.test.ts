@@ -123,7 +123,7 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
         },
       ],
       removedIds: [],
-      shoppingTime: null,
+      departureTime: null,
       assumptions: [],
     });
     const { expect: want } = caseOf('ST-124').interpret!;

@@ -58,7 +58,8 @@ export interface InterpretExpect {
     itemsInclude?: string[][];
     itemsMin?: number;
   };
-  shoppingTime?: string | null;
+  /** 家を出る時刻（null は「書かれていない」） */
+  departureTime?: string | null;
   /** 修正のとき（順不同で一致） */
   removedIds?: string[];
 }
@@ -121,7 +122,7 @@ const reference = (parts: Partial<Interpretation>): Interpretation => ({
   errands: [],
   stops: [],
   removedIds: [],
-  shoppingTime: null,
+  departureTime: null,
   assumptions: [],
   ...parts,
 });
@@ -488,8 +489,9 @@ export const CASES: Case[] = (
       set: 'quality',
       interpret: {
         input: { text: '9時に家を出て病院に行く', events: [] },
-        // 出発時刻の固定は、読み取りの項目に無い。到着時刻と読み違えないことだけを見る
-        expect: { errands: [{ startTimeNot: '09:00' }] },
+        // 9:00 は家を出る時刻（departureTime）。用事の開始には入れない（開始は、プログラムが到着の時刻から決める）。
+        // 仮（△）は、基準のモデルで通ることを確かめるまで残す（pending-decisions の F1）
+        expect: { errands: [{ startTime: null }], departureTime: '09:00' },
         provisional: true,
       },
     },
@@ -737,6 +739,53 @@ export const CASES: Case[] = (
         }),
         // 候補は、打ち合わせ（e2）の近くだけに絞られる（プログラムで決まるので、仮にしない）
         expect: { when: { s1: 'after' }, anchor: { s1: 'e2' } },
+      },
+    },
+    {
+      id: 'EX-6',
+      name: '家を出る時刻と、用事の開始の両方',
+      set: 'quality',
+      interpret: {
+        input: { text: '9時に家を出て、10時に新宿駅で待ち合わせ', events: [] },
+        // 開始が書かれているので、計画は開始から逆算する。家を出る時刻も、読めていること
+        expect: {
+          errands: [{ startTime: '10:00', placeIncludes: ['新宿'] }],
+          departureTime: '09:00',
+        },
+        provisional: true,
+      },
+    },
+    {
+      id: 'EX-7',
+      name: '修正：家を出る時刻を変える',
+      set: 'quality',
+      interpret: {
+        input: {
+          text: '出発を10時にして',
+          events: [],
+          // 家を出る時刻から開始を決めている用事（開始・終了は、読み取りに渡さない）
+          current: {
+            date: 'today',
+            mode: 'train',
+            errands: [
+              {
+                id: 'e1',
+                title: '病院',
+                kind: 'other',
+                place: '病院',
+                placeIsSpecific: false,
+                startTime: null,
+                endTime: null,
+              },
+            ],
+            stops: [],
+            purchaseItems: {},
+          },
+        },
+        // 修正では、変える用事だけを返す（指示）。用事は変えないので、用事の件数・中身は見ない
+        // （返さない出力も、current を写して返した出力も、不一致にしない）
+        expect: { departureTime: '10:00', removedIds: [] },
+        provisional: true,
       },
     },
 

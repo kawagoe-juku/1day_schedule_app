@@ -115,6 +115,20 @@ describe('Interpretation（読み取りの出力）', () => {
     expect(stop?.properties?.timingRef?.anyOf?.map((t) => t.type)).toEqual(['string', 'null']);
   });
 
+  it('家を出る時刻（departureTime）：HH:mm に直せるものだけを受け入れる（利用者の文を通さない）', () => {
+    const withTime = (departureTime: unknown) => ({ ...interpretation, departureTime });
+    expect(Interpretation.parse(withTime('9:00')).departureTime).toBe('09:00');
+    expect(Interpretation.parse(withTime('09:30')).departureTime).toBe('09:30');
+    expect(Interpretation.parse(withTime(null)).departureTime).toBeNull();
+    expect(Interpretation.parse(withTime('')).departureTime).toBeNull();
+    for (const value of ['9時', '朝', 'PWNED', '25:00', '09:00 に出発']) {
+      expect(Interpretation.safeParse(withTime(value)).success, value).toBe(false);
+    }
+    // 以前の名前（shoppingTime）は、項目として受けない
+    expect(Object.keys(Interpretation.shape)).toContain('departureTime');
+    expect(Object.keys(Interpretation.shape)).not.toContain('shoppingTime');
+  });
+
   it('上限を超えた件数・文字数は、切り詰めて受け入れる', () => {
     const parsed = Interpretation.parse({
       ...interpretation,
@@ -261,7 +275,15 @@ describe('AI の呼び出しの定義', () => {
   it('指示に、読み違いやすい場合の例がある（位置の言葉＋一般名詞・家を出る時刻・店の種類・値を写さない）', () => {
     const [interpret, patch] = calls.map((c) => c.system);
     expect(interpret).toMatch(/placeIsSpecific：.*false（歯医者、駅前の皮膚科/);
-    expect(interpret).toMatch(/家を出る時刻なので、startTime は null/);
+    // 家を出る時刻は、用事の開始にせず、departureTime に入れる（買い物だけの外出に限らない）
+    expect(interpret).toContain(
+      '- startTime：用事が始まる時刻。「8時に家を出る」は家を出る時刻なので、startTime は null にし、departureTime に入れます。',
+    );
+    expect(interpret).toContain(
+      '- departureTime：家を出る（出かける）時刻が書かれているときだけ入れます。',
+    );
+    expect(interpret).toContain('departureTime は、指示で出かける時刻を変えるときだけ入れます。');
+    expect(interpret).not.toContain('shoppingTime');
     expect(interpret).toMatch(
       /日用品・薬は drugstore.*convenience は「コンビニ」と書かれたときだけ/,
     );

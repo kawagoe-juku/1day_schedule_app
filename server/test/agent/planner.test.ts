@@ -1619,3 +1619,379 @@ describe('removeItem（項目の削除）', () => {
     }
   });
 });
+
+describe('家を出る時刻を固定する（「10時に家を出て病院に行く」）', () => {
+  const hospital = (overrides: Record<string, unknown> = {}) =>
+    errand({ title: '病院', place: '東京病院', startTime: null, endTime: null, ...overrides });
+  const leaving = (overrides: Record<string, unknown> = {}) =>
+    intent({ errands: [hospital()], stops: [], departureTime: '10:00', ...overrides });
+  const itemOf = (outcome: Outcome, sourceId: string) =>
+    outcome.composed?.items.find((i) => i.sourceId === sourceId);
+  const UNUSED = '家を出る時刻（10:00）は使わず、用事の開始の時刻から逆算しました';
+  const ASSUMED = '「病院」の所要時間を 60 分と仮定しました';
+  /** 完成した計画を作り、修正する */
+  async function revise(answer: Record<string, unknown>, now = NOW, first = leaving()) {
+    const { deps, calls } = setup({ interpret: first, revise: intent(answer) });
+    const before = await startPlan(deps, context(), INPUT);
+    const outcome = await revisePlan({ ...deps, now: () => now }, context(), saved(before), {
+      instruction: '修正',
+    });
+    return { before, outcome, calls };
+  }
+
+  it('開始の時刻を質問せず、指定の時刻に出て、到着を用事の開始にする。所要時間は 60 分と仮定する', async () => {
+    const { deps, calls } = setup({ interpret: leaving() });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.questions).toBe(0);
+    expect(calls.map((c) => c.operation)).toEqual(['interpret', 'decide']);
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(titles(outcome)).toEqual([
+      '自宅を出発',
+      '電車で東京病院へ',
+      '病院',
+      '電車で自宅へ',
+      '帰宅',
+    ]);
+    // 電車 30 分：10:30 に着き、そこから 60 分
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(outcome.assumptions).toEqual([ASSUMED]);
+    expect(outcome.warnings).toEqual([]);
+    // 下書きには、組み立てた結果の開始・終了と、出発から決めた印が残る
+    expect(outcome.draft.shoppingTime).toBe('10:00');
+    expect(outcome.draft.errands[0]).toMatchObject({
+      start: at('10:30'),
+      end: at('11:30'),
+      fromDeparture: true,
+      assumed: ['end'],
+    });
+  });
+
+  it('場所が1か所に決まらないときは、場所だけを確認する（ST-133 の流れ）。確認は1回で、計画ができる', async () => {
+    const candidate = { placeId: 'p-1', name: 'さくら病院', address: '世田谷区', location: TOKYO };
+    const { deps } = setup(
+      { interpret: leaving({ errands: [hospital({ place: '病院', placeIsSpecific: false })] }) },
+      { places: { 病院: [candidate, { ...candidate, placeId: 'p-2', name: 'みどり病院' }] } },
+    );
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.status).toBe('clarifying');
+    expect(first.draft.pending).toMatchObject({
+      kind: 'place',
+      question: '「病院」の場所はどちらですか？',
+    });
+    expect(first.draft.errands[0]?.start).toBeUndefined();
+    const outcome = await answerPlan(deps, context(), saved(first), { selectedIds: ['p2'] });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.questions).toBe(1);
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(titles(outcome)).toContain('電車でみどり病院へ');
+    expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('10:30')));
+    expect(outcome.assumptions).toEqual([ASSUMED]);
+  });
+
+  it('用事の前に立寄りがあると、出発はそのまま、用事の開始が後ろにずれる。立寄りを消すと、計算し直す（AI は呼ばない）', async () => {
+    const pharmacy = { ...SUPERMARKET, perishable: false, timing: 'before' };
+    const { deps, calls } = setup({ interpret: leaving({ stops: [pharmacy] }) });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    const stopover = itemOf(outcome, 's2')!;
+    const visit = itemOf(outcome, 'e1')!;
+    expect(stopover.end.getTime()).toBeLessThanOrEqual(visit.start.getTime());
+    expect(visit.start.getTime()).toBeGreaterThan(new Date(at('10:30')).getTime());
+    expect(visit.end.getTime() - visit.start.getTime()).toBe(60 * 60_000);
+    expect(outcome.draft.errands[0]?.start).toBe(
+      at(new Date(visit.start.getTime() + 9 * 3600_000).toISOString().slice(11, 16)),
+    );
+
+    const before = calls.length;
+    const removed = await removeItem(deps, context(), saved(outcome), 's2');
+    expect(calls.length).toBe(before);
+    expect(removed.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(itemOf(removed, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(removed.draft.errands[0]).toMatchObject({ start: at('10:30'), fromDeparture: true });
+  });
+
+  it('書かれた終了（「12時まで」）は、概算と実際の移動時間が違っても、立寄りを足しても、動かさない', async () => {
+    const { deps, calls } = setup({
+      interpret: leaving({ errands: [hospital({ endTime: '12:00' })] }),
+      revise: intent({
+        errands: [],
+        stops: [{ ...SUPERMARKET, perishable: false, timing: 'before' }],
+      }),
+    });
+    // 概算（外部 API を呼ばない）は 20 分、実際は 30 分
+    const uneven: PlannerDeps = {
+      ...deps,
+      travel: () => async (request) => ({
+        ...(await travel(request)),
+        ...(request.offline && request.mode === 'train' && { minutes: 20 }),
+      }),
+    };
+    const outcome = await startPlan(uneven, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('12:00')),
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({
+      start: at('10:30'),
+      end: at('12:00'),
+      endFixed: true,
+      fromDeparture: true,
+      assumed: [],
+    });
+    expect(outcome.assumptions).toEqual([]);
+
+    // 修正で、用事の前に立寄りを足す：開始は後ろにずれ、終了は 12:00 のまま
+    const revised = await revisePlan(uneven, context(), saved(outcome), {
+      instruction: '行きにスーパーに寄る',
+    });
+    // 修正の読み取りには、書かれた終了（12:00）を渡す。計算した開始は渡さない
+    expect(calls.find((c) => c.operation === 'revise')?.data).toMatchObject({
+      current: { errands: [{ id: 'e1', startTime: null, endTime: '12:00' }] },
+    });
+    expect(revised.status).toBe('completed');
+    const visit = itemOf(revised, 'e1')!;
+    expect(visit.start.getTime()).toBeGreaterThan(new Date(at('10:30')).getTime());
+    expect(visit.end).toEqual(new Date(at('12:00')));
+    expect(revised.draft.errands[0]).toMatchObject({ end: at('12:00'), endFixed: true });
+    expect(revised.assumptions).toEqual([]);
+  });
+
+  it('概算の到着が、書かれた終了より後でも、実際の到着が間に合えば、書かれた終了を保つ', async () => {
+    // 概算（外部 API を呼ばない）は 30 分、実際は 20 分。「10:25 まで」
+    const fast = (base: PlannerDeps): PlannerDeps => ({
+      ...base,
+      travel: () => async (request) => ({
+        ...(await travel(request)),
+        ...(!request.offline && request.mode === 'train' && { minutes: 20 }),
+      }),
+    });
+    const { deps } = setup({
+      interpret: leaving({ errands: [hospital({ endTime: '10:25' })] }),
+      revise: intent({ errands: [], stops: [], departureTime: '10:05' }),
+    });
+    const outcome = await startPlan(fast(deps), context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:20')),
+      end: new Date(at('10:25')),
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({
+      start: at('10:20'),
+      end: at('10:25'),
+      endFixed: true,
+      assumed: [],
+    });
+    expect(outcome.assumptions).toEqual([]);
+    // 保存した計画を作り直しても同じ（立寄りの削除ではないので、削除の代わりに、同じ内容の修正）
+    const same = await revisePlan(
+      { ...fast(deps), ai: fakeAi({ revise: intent({ errands: [], stops: [] }) }).ai },
+      context(),
+      saved(outcome),
+      { instruction: 'そのままで' },
+    );
+    expect(itemOf(same, 'e1')).toMatchObject({
+      start: new Date(at('10:20')),
+      end: new Date(at('10:25')),
+    });
+    // 実際の到着も、書かれた終了以後（10:05 に出て 10:25 着）：既定の長さにして、仮定に出す
+    const late = await revisePlan(fast(deps), context(), saved(outcome), {
+      instruction: '出発を10時5分にして',
+    });
+    expect(itemOf(late, 'e1')).toMatchObject({
+      start: new Date(at('10:25')),
+      end: new Date(at('11:25')),
+    });
+    expect(late.draft.errands[0]).not.toHaveProperty('endFixed');
+    expect(late.assumptions).toEqual([ASSUMED]);
+  });
+
+  it('修正で家を出る時刻を変えると、用事の開始・終了を計算し直す（所要時間は保つ）。計算した時刻は、読み取りに渡さない', async () => {
+    const { outcome, calls } = await revise({
+      errands: [hospital({ id: 'e1' })],
+      stops: [],
+      departureTime: '11:00',
+    });
+    expect(calls.find((c) => c.operation === 'revise')?.data).toMatchObject({
+      current: { errands: [{ id: 'e1', startTime: null, endTime: null }] },
+    });
+    expect(outcome.draft.shoppingTime).toBe('11:00');
+    expect(outcome.composed?.departure).toEqual(new Date(at('11:00')));
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('11:30')),
+      end: new Date(at('12:30')),
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({ start: at('11:30'), fromDeparture: true });
+    expect(outcome.assumptions).toEqual([ASSUMED]);
+    expect(outcome.warnings).toEqual([]);
+  });
+
+  it('修正で用事に開始の時刻を付けると、ふつうの用事に戻り、開始から逆算する（家を出る時刻は使わず、注意を出す）', async () => {
+    const { outcome } = await revise({
+      errands: [hospital({ id: 'e1', startTime: '13:00' })],
+      stops: [],
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({ start: at('13:00'), end: at('14:00') });
+    expect(outcome.draft.errands[0]).not.toHaveProperty('fromDeparture');
+    // 遅刻厳禁：10 分前に着くよう、12:20 に出る
+    expect(outcome.composed?.departure).toEqual(new Date(at('12:20')));
+    expect(outcome.warnings).toEqual([UNUSED]);
+  });
+
+  it('修正で時刻の無い用事を足すと、出発の固定をやめる。前の用事は前回の開始のまま、足した用事は仮定の開始で、注意を出す', async () => {
+    const { outcome } = await revise({
+      errands: [hospital({ title: '銀行', place: '東京銀行' })],
+      stops: [],
+    });
+    expect(outcome.status).toBe('completed');
+    // 病院は、前回の計画の開始（10:30）のまま、ふつうの用事として逆算する
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(outcome.composed?.departure).toEqual(new Date(at('09:50')));
+    // 銀行は、仮定の開始（現在の2時間後より後で、前の用事が終わってから）
+    const bank = outcome.draft.errands.find((e) => e.title === '銀行')!;
+    expect(bank.assumed).toEqual(['start', 'end']);
+    expect(outcome.assumptions).toEqual([
+      ASSUMED,
+      `「銀行」の開始を ${bank.start?.slice(11, 16)} と仮定しました`,
+      '「銀行」の所要時間を 60 分と仮定しました',
+    ]);
+    // 仮定の開始は、ほかの用事を見ずに置くので（いままでどおり）、重なりの注意も出る
+    expect(outcome.warnings).toContain(UNUSED);
+    expect(outcome.warnings).toContain('「病院」と「銀行」の時間が重なっています');
+  });
+
+  it('出発の固定をやめた計画を、もう一度作り直しても（立寄りだけの修正・立寄りの削除）、固定に戻らない', async () => {
+    const { deps } = setup({ interpret: leaving() });
+    const first = await startPlan(deps, context(), INPUT);
+    const withBank = await revisePlan(
+      {
+        ...deps,
+        ai: fakeAi({
+          revise: intent({ errands: [hospital({ title: '銀行', place: '東京銀行' })], stops: [] }),
+        }).ai,
+      },
+      context(),
+      saved(first),
+      { instruction: '銀行にも行く' },
+    );
+    expect(withBank.composed?.departure).toEqual(new Date(at('09:50')));
+    // 立寄りだけを足す修正：銀行の開始は仮定のまま残っているので、出発は 09:50 のまま（10:00 に戻らない）
+    const again = await revisePlan(
+      {
+        ...deps,
+        ai: fakeAi({
+          revise: intent({ errands: [], stops: [{ ...SUPERMARKET, perishable: false }] }),
+        }).ai,
+      },
+      context(),
+      saved(withBank),
+      { instruction: '帰りにスーパーに寄る' },
+    );
+    expect(again.status).toBe('completed');
+    expect(again.composed?.departure).toEqual(new Date(at('09:50')));
+    expect(itemOf(again, 'e1')?.start).toEqual(new Date(at('10:30')));
+    expect(again.warnings).toContain(UNUSED);
+    // その立寄りを削除しても同じ
+    const stopId = again.draft.stops.find((s) => s.selected)!.id;
+    const removed = await removeItem(deps, context(), saved(again), stopId);
+    expect(removed.composed?.departure).toEqual(new Date(at('09:50')));
+    expect(removed.warnings).toContain(UNUSED);
+    // 銀行を取りやめたら、出発の固定に戻る
+    const bankId = again.draft.errands.find((e) => e.title === '銀行')!.id;
+    const back = await removeItem(deps, context(), saved(again), bankId);
+    expect(back.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(back.warnings).not.toContain(UNUSED);
+  });
+
+  it('開始の時刻と家を出る時刻の両方が書かれていれば、開始を優先して逆算し、注意を出す', async () => {
+    const { deps } = setup({ interpret: leaving({ errands: [errand()] }) });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('12:20')));
+    expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('13:00')));
+    expect(outcome.warnings).toEqual([UNUSED]);
+    expect(outcome.draft.errands[0]).not.toHaveProperty('fromDeparture');
+  });
+
+  it('あとの用事（開始が決まっている）があっても、最初の用事は出発から決める。あとの用事へは逆算する', async () => {
+    const { deps } = setup({
+      interpret: leaving({
+        errands: [hospital(), errand({ startTime: '15:00', endTime: '16:00' })],
+      }),
+    });
+    // 用事が2件あるので、一覧の確認が出る（開始の時刻は聞かない）
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.draft.pending?.kind).toBe('selection');
+    const outcome = await answerPlan(deps, context(), saved(first), { selectedIds: ['e1', 'e2'] });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('10:30')));
+    expect(itemOf(outcome, 'e2')?.start).toEqual(new Date(at('15:00')));
+    expect(outcome.warnings).toEqual([]);
+  });
+
+  it('開始の無い用事が2件あるとき・出発より前に始まる用事があるときは、出発を固定せず、開始の時刻を質問する', async () => {
+    const bank = hospital({ title: '銀行', place: '東京銀行' });
+    for (const errands of [
+      [hospital(), bank],
+      [hospital(), errand({ startTime: '09:30', endTime: '09:45' })],
+    ]) {
+      const { deps } = setup({ interpret: leaving({ errands }) });
+      const first = await startPlan(deps, context(), INPUT);
+      expect(first.draft.pending?.kind).toBe('selection');
+      const outcome = await answerPlan(deps, context(), saved(first), {
+        selectedIds: ['e1', 'e2'],
+      });
+      expect(outcome.status).toBe('clarifying');
+      expect(outcome.draft.pending).toMatchObject({ kind: 'question', errandId: 'e1' });
+      expect(outcome.draft.pending?.missing).toContain('start');
+    }
+  });
+
+  it('家を出る時刻が過ぎていれば、「現在＋準備時間」に出て、仮定に出す', async () => {
+    const { deps } = setup({ interpret: leaving({ departureTime: '08:00' }) });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('09:30')));
+    expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('10:00')));
+    expect(outcome.assumptions).toEqual([ASSUMED, '出発を 09:30 と仮定しました']);
+    expect(outcome.sessions.at(-1)?.judgmentResult).toBe('注意 0件／仮定 2件');
+  });
+
+  it('買い物だけの外出の出かける時刻は、いままでどおり', async () => {
+    const { deps } = setup({ interpret: leaving({ errands: [], stops: [SUPERMARKET] }) });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(outcome.assumptions).toEqual([]);
+    expect(outcome.warnings).toEqual([]);
+  });
+
+  it('出発から決めた用事が始まったあとの修正は 409（PLAN_EXPIRED）。開始を先の時刻に変える修正はできる', async () => {
+    const later = new Date(at('10:45'));
+    await expect(
+      revise({ errands: [hospital({ id: 'e1' })], stops: [] }, later),
+    ).rejects.toMatchObject({ statusCode: 409, details: [{ field: 'PLAN_EXPIRED' }] });
+    // 家を出る時刻を変えるだけでは、始まった用事が残る
+    await expect(
+      revise({ errands: [hospital({ id: 'e1' })], stops: [], departureTime: '12:00' }, later),
+    ).rejects.toMatchObject({ statusCode: 409, details: [{ field: 'PLAN_EXPIRED' }] });
+    const moved = await revise(
+      { errands: [hospital({ id: 'e1', startTime: '15:00' })], stops: [] },
+      later,
+    );
+    expect(moved.outcome.draft.errands[0]).toMatchObject({ start: at('15:00'), end: at('16:00') });
+  });
+});

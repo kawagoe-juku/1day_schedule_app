@@ -43,6 +43,8 @@ const timingOf = (text: string) =>
       : null;
 
 const pad = (n: number) => String(n).padStart(2, '0');
+/** 「9時に家を出て」「8時半に自宅を出る」：家を出る時刻（用事の開始にしない） */
+const LEAVE = /(\d{1,2})時(?:(半)|(\d{1,2})分)?に(?:家|自宅)を出(?:発して|発し|て|る)?/;
 /** 文の中の時刻。「N時まで」は end、それ以外の最初の時刻が start。end が無ければ、開始の1時間後にする */
 function timesOf(text: string): { start: string | null; end: string | null } {
   const found = { start: null as string | null, end: null as string | null };
@@ -95,8 +97,14 @@ function stopsOf(text: string, memos: string[] = []) {
   }));
 }
 
-function interpret({ text, memos }: InterpretInput) {
+function interpret({ text: whole, memos }: InterpretInput) {
   const assumptions: string[] = [];
+  // 家を出る時刻は、先に取り出して、文から外す（その時刻を、用事の開始と読まない）
+  const leave = LEAVE.exec(whole);
+  const departureTime = leave
+    ? `${pad(Number(leave[1]) % 24)}:${leave[2] ? '30' : pad(Number(leave[3] ?? 0))}`
+    : null;
+  const text = whole.replace(LEAVE, '');
   const errands = text
     .split(/[。\n]/)
     .filter((s) => timesOf(s).start || ERRAND_WORDS.some((w) => s.includes(w)))
@@ -130,7 +138,7 @@ function interpret({ text, memos }: InterpretInput) {
     errands,
     stops,
     removedIds: [],
-    shoppingTime: null,
+    departureTime,
     assumptions,
   };
 }
@@ -189,7 +197,7 @@ function revise({ text, current }: InterpretInput) {
     errands,
     stops,
     removedIds,
-    shoppingTime: null,
+    departureTime: null,
     assumptions: [],
   };
 }

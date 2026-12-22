@@ -8,6 +8,7 @@ import {
 import type { PlanContext } from '../../src/agent/context.js';
 import { createTravel } from '../../src/agent/lookup.js';
 import { createMockAi } from '../../src/agent/mock-ai.js';
+import { interpretCall } from '../../src/agent/prompts.js';
 import {
   answerPlan,
   removeItem,
@@ -161,6 +162,22 @@ describe('モックの AI・地図・乗換で計画を作る', () => {
     for (const outcome of [after, before, none, first, revised]) {
       expect(outcome.draft.stops.some((s) => 'timingErrandId' in s)).toBe(false);
     }
+  });
+
+  it('「9時に家を出て…」は、家を出る時刻として読み、用事の開始にしない', async () => {
+    const ai = createMockAi();
+    const read = (text: string) =>
+      ai.callTool(interpretCall({ now: '2026-11-25T08:00:00+09:00', text, events: [] }));
+    const leaving = await read('明日、9時に家を出て病院に行く');
+    expect(leaving).toMatchObject({
+      departureTime: '09:00',
+      errands: [{ title: '病院', place: '病院', startTime: null }],
+    });
+    expect((await read('8時半に自宅を出る。10時に新宿駅で待ち合わせ')).departureTime).toBe('08:30');
+    const both = await read('8時半に自宅を出る。10時に新宿駅で待ち合わせ');
+    expect(both.errands).toMatchObject([{ place: '新宿駅', startTime: '10:00' }]);
+    // 家を出る時刻が無ければ null
+    expect((await read('東京駅に13時に待ち合わせ')).departureTime).toBeNull();
   });
 
   it('外出と関係のない入力・対象外の日は 400 にする', async () => {

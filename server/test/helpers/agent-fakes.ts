@@ -41,7 +41,7 @@ export const intent = (overrides: Record<string, unknown> = {}) => ({
   errands: [errand()],
   stops: [SUPERMARKET],
   removedIds: [],
-  shoppingTime: null,
+  departureTime: null,
   assumptions: [],
   ...overrides,
 });

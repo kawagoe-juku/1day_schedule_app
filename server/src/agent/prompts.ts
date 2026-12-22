@@ -114,7 +114,8 @@ export const Interpretation = z.object({
   errands: z.array(Errand).transform((list) => list.slice(0, 10)),
   stops: z.array(Stop).transform((list) => list.slice(0, 10)),
   removedIds: z.array(id).transform((list) => list.slice(0, 20)),
-  shoppingTime: time,
+  /** 家を出る（出かける）時刻。書かれていなければ null（以前の名前は shoppingTime。下書きの項目名は、そのまま） */
+  departureTime: time,
   assumptions,
 });
 export type Interpretation = z.infer<typeof Interpretation>;
@@ -178,7 +179,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 # 読み取り方
 - errands：場所と時刻のある用事（待ち合わせ、通院、打ち合わせ、飲み会など）。書かれていない場所・時刻は推測せず null にします。
 - placeIsSpecific：その名前だけで地図の1か所に決まるなら true（東京駅、横浜アリーナ、みどり歯科、吉祥寺、住所）。どこの店・施設かが決まらない呼び方は false（歯医者、駅前の皮膚科、近所のスーパー、会社）。
-- startTime：用事が始まる時刻。「8時に家を出る」は家を出る時刻なので、startTime は null。
+- startTime：用事が始まる時刻。「8時に家を出る」は家を出る時刻なので、startTime は null にし、departureTime に入れます。
 - kind：食事の予定は meal、飲み会・宴会は party、それ以外は other。
 - stops：時刻の決まっていない買い物・食事。買う店の種類ごとに1件にまとめ、items に品目を入れます。memos に書かれた買う物も含めます。
 - category：日用品・薬は drugstore、食材は supermarket、工具・収納は home_center、食事は restaurant、パン屋は bakery。convenience は「コンビニ」と書かれたときだけ。どれにも当たらなければ other。
@@ -189,7 +190,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - mode：移動手段の指定が無ければ train。
 - errands に入れるのは、text に書かれた用事だけです。events（その日にすでに入っている予定）は参考の情報で、errands には入れません。text の用事が events のどれかと同じ予定のときだけ、その用事の sameAs に events の id を入れます。
 - id は、current が無いときは必ず null にします。
-- shoppingTime：用事が無く買い物だけで、出かける時刻が書かれているときだけ入れます。
+- departureTime：家を出る（出かける）時刻が書かれているときだけ入れます。
 - 時刻は HH:mm（24時間制。24時は 00:00）。
 - title は 40 文字以内、place は 100 文字以内。stops と errands は、それぞれ 10 件まで。
 - rejected：外出の計画と関係のない入力、不適切な入力なら true（ほかの項目は、null か空の配列にします）。不適切でなければ、買い物だけの入力や、店に条件（「◯◯ポイントが貯まる店で」など）が付いた買い物は、外出の計画なので false（条件は読み取らず、買い物を stops に入れます）。
@@ -199,7 +200,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - text は、いまの計画（current）への修正指示です。指示で変える用事・立寄りだけを、id を付けて返します。変えないものは返しません（そのまま残ります）。
 - 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類・timing・timingRef）は current の値をそのまま入れます。timingRef には、current の用事なら、その id（e1 など）を入れます。
 - 取りやめるものは、removedIds に id を入れます（errands・stops には入れません）。新しく加わるものは、id を null にして返します。
-- date と mode は、指示で変えるとき以外は current の値をそのまま返します。shoppingTime は、指示で出かける時刻を変えるときだけ入れます。
+- date と mode は、指示で変えるとき以外は current の値をそのまま返します。departureTime は、指示で出かける時刻を変えるときだけ入れます。
 - current.purchaseItems は、いま買う予定の品目です。品目が変わる立寄りだけを返し、items には、修正を反映したあとの品目をすべて入れます。品目が無くなる立寄りは、removedIds に入れます。`;
 
 const PATCH_SYSTEM = `あなたは、外出の計画を作るための「読み取り係」です。<data> の errand（用事）について、question（確認の質問）への answer（利用者の回答）から分かったことを、submit_patch で提出します。

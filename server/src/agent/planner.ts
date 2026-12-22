@@ -40,10 +40,13 @@ import {
   assume,
   assumptionsOf,
   createDraft,
+  defaultMinutes,
   eventPlace,
+  floatingErrand,
   MAX_QUESTIONS,
   needsSelection,
   nextPending,
+  placeFloating,
   reconcile,
   removeFromDraft,
   selectedErrands,
@@ -271,6 +274,9 @@ export async function revisePlan(
   const started = startedErrands(draft, now);
   const kept = (request.purchaseItems ?? []).filter((p) => stops.some((s) => s.id === p.sourceId));
   const current = selectedErrands(draft);
+  // 家を出る時刻から開始を決めている用事。計算した開始・終了は、利用者が決めた時刻ではないので、読み取りに渡さない
+  // （AI が開始を返したら「開始の時刻の指定」として扱い、出発の固定をやめる）
+  const floating = floatingErrand(draft);
   // 予定（カレンダー・ルーティン）は読み直さない
   const intent = normalizeInterpretation(
     await deps.ai.callTool(
@@ -287,8 +293,9 @@ export async function revisePlan(
             kind: e.kind,
             place: e.place ?? null,
             placeIsSpecific: e.specific,
-            startTime: timeOf(e.start),
-            endTime: timeOf(e.end),
+            startTime: e === floating ? null : timeOf(e.start),
+            // 利用者が書いた終了（endFixed）は、いまの値として渡す。隠すのは、計算した終了だけ
+            endTime: e === floating && !e.endFixed ? null : timeOf(e.end),
           })),
           stops: stops.map(({ id, category, chain, perishable, timing, timingErrandId }) => ({
             id,
@@ -452,6 +459,8 @@ async function advance(
   );
 
   // 確認（2回まで）。上限に達したら、残りは仮定で埋める
+  // 出発から開始を決める用事は、確認・仮定の前に決める（仮定で開始を置いた結果、あとから対象になることはない）
+  const floatingAtFirst = floatingErrand(draft);
   const pending = nextPending(draft, candidates, now);
   if (pending && mode === 'ask' && asked < MAX_QUESTIONS) {
     draft.pending = pending;
@@ -465,6 +474,48 @@ async function advance(
   }
   if (pending) warnings.push(...assume(draft, candidates, now, home));
 
+  const priority = ctx.user.priorityCondition as Priority;
+  const travel = deps.travel({
+    walkingSpeed: ctx.user.walkingSpeed as 'slow' | 'normal' | 'fast',
+    priority,
+  });
+  // 家を出る時刻から開始を決める用事（「9時に家を出て病院に行く」）：その時刻に出るとして、仮の開始・終了を置く。
+  // 店の営業時間の判定と判断（AI②）は、この仮の時刻で行い、組み立てが、実際の到着で置き直す
+  // ほかの用事の開始を仮定で置いたとき（質問の上限のあと、修正で時刻の無い用事を足したとき）は、出発を固定しない
+  const settled = floatingErrand(draft);
+  const floating = settled === floatingAtFirst ? settled : undefined;
+  let fixedDeparture: Date | undefined;
+  // 利用者が書いた終了（「12時まで」）。概算の到着では捨てず、実際の到着で、使えるかどうかを決める
+  let writtenEnd: string | undefined;
+  const departureNotes: string[] = [];
+  if (floating?.spot && draft.shoppingTime) {
+    // 指定の時刻が過ぎていれば、今日は「現在＋準備時間」に出る（買い物だけの外出と同じ決め方）
+    fixedDeparture = shoppingStartOf({
+      now,
+      date: draft.date,
+      shoppingTime: draft.shoppingTime,
+      preparationMinutes: ctx.user.preparationTimeMinutes,
+      errands: [],
+    });
+    if (jstTime(fixedDeparture) !== draft.shoppingTime) {
+      departureNotes.push(`出発を ${jstTime(fixedDeparture)} と仮定しました`);
+    }
+    // 移動の時間は、ここでは概算（外部 API は呼ばない）
+    const rough = await travel({
+      from: home,
+      to: floating.spot.location,
+      mode: draft.mode,
+      departAt: fixedDeparture,
+      offline: true,
+    });
+    if (floating.endFixed || !floating.start) writtenEnd = floating.end;
+    placeFloating(floating, new Date(fixedDeparture.getTime() + rough.minutes * 60_000), {
+      provisional: true,
+    });
+    // 概算の到着が、書かれた終了以後だった（仮の終了を置いた）：実際の到着で決めるまで、書かれた終了を覚えておく
+    if (floating.end === writtenEnd) writtenEnd = undefined;
+  }
+
   const errands = selectedErrands(draft);
   const stops = selectedStops(draft);
   if (errands.length + stops.length === 0) {
@@ -472,7 +523,13 @@ async function advance(
     return outcome('error');
   }
 
-  const priority = ctx.user.priorityCondition as Priority;
+  // 家を出る時刻が書かれていても、出発を固定しなかったとき（用事の開始が決まっている、開始の無い用事が2件以上ある、
+  // 出発より前に始まる用事がある、開始を仮定で置いた）は、いままでどおり開始から逆算する。理由は1つではないので、文では限定しない
+  if (draft.shoppingTime && !fixedDeparture && errands.some((e) => e.at === 'place' && e.spot)) {
+    warnings.push(
+      `家を出る時刻（${draft.shoppingTime}）は使わず、用事の開始の時刻から逆算しました`,
+    );
+  }
   let slots = draft.slots ?? [];
   let candidateCount = 0;
   // 項目の削除で用事が変わらないとき（reuse）は、下書きの店と判断をそのまま使う
@@ -725,7 +782,14 @@ async function advance(
                 name: e.spot?.name,
                 location: e.spot?.location,
                 start: new Date(e.start),
-                end: new Date(e.end),
+                // 概算の到着で仮の終了を置いた用事は、書かれた終了を渡す（組み立てが、実際の到着で決める）
+                end: new Date((e === floating && writtenEnd) || e.end),
+                ...(fixedDeparture &&
+                  e === floating && {
+                    floating: true,
+                    fixedEnd: e.endFixed === true,
+                    fallbackMinutes: defaultMinutes(e.kind),
+                  }),
               },
             ]
           : [],
@@ -737,16 +801,20 @@ async function advance(
       ),
       homeBetween: draft.homeBetween,
       shoppingTime: draft.shoppingTime,
+      ...(fixedDeparture && { fixedDeparture }),
       preparationMinutes: ctx.user.preparationTimeMinutes,
       priority,
       // 保存までの余裕（1.5秒）を残す
       retryMs: () => deps.remainingMs() - 1500,
     },
-    deps.travel({
-      walkingSpeed: ctx.user.walkingSpeed as 'slow' | 'normal' | 'fast',
-      priority,
-    }),
+    travel,
   );
+  // 出発から決めた用事の開始・終了を、組み立てた結果（実際の到着）で下書きに書き戻す
+  const placed = composed.items.find((i) => i.sourceId === floating?.id);
+  if (floating && fixedDeparture && placed) {
+    if (writtenEnd) floating.end = writtenEnd;
+    placeFloating(floating, placed.start);
+  }
   for (const stop of stops) {
     if (composed.droppedStopIds.includes(stop.id))
       Object.assign(stop, { options: undefined, selected: false });
@@ -803,12 +871,12 @@ async function advance(
     sessionType: 'compose',
     inputSummary: `用事 ${errands.length}件、立寄り ${stops.length}件、店の候補 ${candidateCount}件`,
     outputSummary: `完成：行動項目 ${composed.items.length}件、立寄り ${stops.filter((s) => s.options).length}件`,
-    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + composed.assumptions.length}件`,
+    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + departureNotes.length + composed.assumptions.length}件`,
   });
   return {
     ...outcome('completed'),
     composed,
-    assumptions: [...assumptionsOf(draft), ...composed.assumptions],
+    assumptions: [...assumptionsOf(draft), ...departureNotes, ...composed.assumptions],
     warnings: [...warnings, ...composed.warnings],
   };
 }

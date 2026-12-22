@@ -155,6 +155,43 @@ describe('POST /agent/plans', () => {
     expect(fetched.purchaseItems).toBeUndefined();
   });
 
+  it('家を出る時刻が書かれ、用事の開始が無いときは、その時刻を出発として保存する（用事の開始は、到着の時刻）', async () => {
+    const { post, get } = await setup({
+      interpret: intent({
+        errands: [errand({ title: '病院', startTime: null, endTime: null })],
+        stops: [],
+        departureTime: '10:00',
+      }),
+    });
+    const response = await post('10時に家を出て東京駅の病院に行く');
+    expect(response.statusCode).toBe(201);
+    const body = response.json();
+    expect(schemaErrors('Plan', body)).toEqual([]);
+    expect(body).toMatchObject({
+      status: 'completed',
+      departureTime: '2026-11-25T10:00:00+09:00',
+      assumptions: ['「病院」の所要時間を 60 分と仮定しました'],
+      warnings: [],
+    });
+    expect(body.items[0]).toMatchObject({
+      itemType: 'departure',
+      startTime: '2026-11-25T10:00:00+09:00',
+    });
+    const visit = body.items.find((i: { sourceId: string | null }) => i.sourceId === 'e1');
+    expect(visit).toMatchObject({
+      startTime: '2026-11-25T10:30:00+09:00',
+      endTime: '2026-11-25T11:30:00+09:00',
+    });
+    // 取得し直しても同じ。下書きには、出発から決めた印と、組み立てた開始が残る（API には出ない）
+    expect((await get(body.id)).json().departureTime).toBe('2026-11-25T10:00:00+09:00');
+    const [row] = await plansOf();
+    expect((row?.draft as { errands: unknown[] }).errands[0]).toMatchObject({
+      start: '2026-11-25T10:30:00+09:00',
+      fromDeparture: true,
+    });
+    expect(JSON.stringify(body)).not.toContain('fromDeparture');
+  });
+
   it('確認で止まるときは、下書きを保存して確認を返す。生成回数は数えない', async () => {
     const { post, get, repos } = await setup({ interpret: NEEDS_QUESTION });
     const response = await post();
