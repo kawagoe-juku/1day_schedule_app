@@ -367,8 +367,8 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
     : (patch.endTime && endAt(draft.date, patch.endTime, start)) || errand.end;
   if (newEnd !== errand.end) changes.end = newEnd;
   Object.assign(errand, changes);
-  // 開始を指定されたら、出発の時刻から決める用事ではなくなる
-  if (changes.start) delete errand.fromDeparture;
+  // 開始を指定されたら（計算した開始と同じ時刻でも）、出発の時刻から決める用事ではなくなる
+  if (patch.startTime) delete errand.fromDeparture;
   if (errand.original) Object.assign(errand.original, changes);
   // 開始が終了より後になったら、終了は聞き直す
   const reversed = errand.start && errand.end && Date.parse(errand.end) <= Date.parse(errand.start);
@@ -597,7 +597,8 @@ const LABEL: Record<Missing, string> = {
 
 /**
  * 次に確認すること（無ければ undefined）。不足のある用事を、開始の早い順に、1回に1件ずつ聞く。
- * candidates は、場所を1つに決められなかった用事の、検索の結果
+ * candidates は、場所を1つに決められなかった用事の、検索の結果。
+ * 家を出る時刻が書かれていて、開始の無い用事が1件だけのとき（floatingErrand）は、その用事の開始・終了を聞かない
  */
 export function nextPending(
   draft: Draft,
@@ -605,8 +606,10 @@ export function nextPending(
   now: Date,
 ): Pending | undefined {
   fillDefaults(draft);
+  // 出発の時刻から開始を決める用事には、開始・終了を聞かない（場所だけ確かめる）
+  const floating = floatingErrand(draft);
   for (const errand of selectedErrands(draft)) {
-    const missing = missingOf(errand, now);
+    const missing = missingOf(errand, now, floating);
     if (missing.length === 0) continue;
     if (missing.includes('place') && errand.place) {
       const options = (candidates.get(errand.id) ?? []).map((s, i) => ({ id: `p${i + 1}`, ...s }));
@@ -648,8 +651,10 @@ export function assume(
   const soon = later.startsWith(draft.date) ? later : atTime(draft.date, '23:30');
   // 仮定で置く開始。時刻の無い用事が複数あれば、前の用事が終わってから始める
   let slot = jstDate(now) === draft.date ? soon : atTime(draft.date, '10:00');
+  // 出発の時刻から開始を決める用事の開始・終了は、ここでは仮定しない（計画の組み立てが決める）
+  const floating = floatingErrand(draft);
   for (const errand of selectedErrands(draft)) {
-    const missing = missingOf(errand, now);
+    const missing = missingOf(errand, now, floating);
     if (missing.includes('place')) {
       const spot = candidates
         .get(errand.id)
@@ -660,6 +665,8 @@ export function assume(
         continue;
       }
       setSpot(errand, spot, home);
+      // 自宅で迎える用事になったら、出発から決める用事ではない：開始・終了を、ほかの用事と同じように仮定する
+      if (errand === floating && errand.at !== 'place') missing.push(...missingOf(errand, now));
     }
     if (missing.includes('start')) {
       errand.start = slot;

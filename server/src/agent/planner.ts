@@ -41,9 +41,11 @@ import {
   assumptionsOf,
   createDraft,
   eventPlace,
+  floatingErrand,
   MAX_QUESTIONS,
   needsSelection,
   nextPending,
+  placeFloating,
   reconcile,
   removeFromDraft,
   selectedErrands,
@@ -270,6 +272,9 @@ export async function revisePlan(
   const started = startedErrands(draft, now);
   const kept = (request.purchaseItems ?? []).filter((p) => stops.some((s) => s.id === p.sourceId));
   const current = selectedErrands(draft);
+  // 家を出る時刻から開始を決めている用事。計算した開始・終了は、利用者が決めた時刻ではないので、読み取りに渡さない
+  // （AI が開始を返したら「開始の時刻の指定」として扱い、出発の固定をやめる）
+  const floating = floatingErrand(draft);
   // 予定（カレンダー・ルーティン）は読み直さない
   const intent = normalizeInterpretation(
     await deps.ai.callTool(
@@ -286,8 +291,8 @@ export async function revisePlan(
             kind: e.kind,
             place: e.place ?? null,
             placeIsSpecific: e.specific,
-            startTime: timeOf(e.start),
-            endTime: timeOf(e.end),
+            startTime: e === floating ? null : timeOf(e.start),
+            endTime: e === floating ? null : timeOf(e.end),
           })),
           stops: stops.map(({ id, category, chain, perishable, timing, timingErrandId }) => ({
             id,
@@ -464,6 +469,39 @@ async function advance(
   }
   if (pending) warnings.push(...assume(draft, candidates, now, home));
 
+  const priority = ctx.user.priorityCondition as Priority;
+  const travel = deps.travel({
+    walkingSpeed: ctx.user.walkingSpeed as 'slow' | 'normal' | 'fast',
+    priority,
+  });
+  // 家を出る時刻から開始を決める用事（「9時に家を出て病院に行く」）：その時刻に出るとして、仮の開始・終了を置く。
+  // 店の営業時間の判定と判断（AI②）は、この仮の時刻で行い、組み立てが、実際の到着で置き直す
+  const floating = floatingErrand(draft);
+  let fixedDeparture: Date | undefined;
+  const departureNotes: string[] = [];
+  if (floating?.spot && draft.shoppingTime) {
+    // 指定の時刻が過ぎていれば、今日は「現在＋準備時間」に出る（買い物だけの外出と同じ決め方）
+    fixedDeparture = shoppingStartOf({
+      now,
+      date: draft.date,
+      shoppingTime: draft.shoppingTime,
+      preparationMinutes: ctx.user.preparationTimeMinutes,
+      errands: [],
+    });
+    if (jstTime(fixedDeparture) !== draft.shoppingTime) {
+      departureNotes.push(`出発を ${jstTime(fixedDeparture)} と仮定しました`);
+    }
+    // 移動の時間は、ここでは概算（外部 API は呼ばない）
+    const rough = await travel({
+      from: home,
+      to: floating.spot.location,
+      mode: draft.mode,
+      departAt: fixedDeparture,
+      offline: true,
+    });
+    placeFloating(floating, new Date(fixedDeparture.getTime() + rough.minutes * 60_000));
+  }
+
   const errands = selectedErrands(draft);
   const stops = selectedStops(draft);
   if (errands.length + stops.length === 0) {
@@ -471,7 +509,12 @@ async function advance(
     return outcome('error');
   }
 
-  const priority = ctx.user.priorityCondition as Priority;
+  // 家を出る時刻が書かれていても、用事の開始が決まっていれば、開始を優先する（いままでどおり逆算）
+  if (draft.shoppingTime && !fixedDeparture && errands.some((e) => e.at === 'place' && e.spot)) {
+    warnings.push(
+      `家を出る時刻（${draft.shoppingTime}）は、用事の開始の時刻が決まっているため、使っていません`,
+    );
+  }
   let slots = draft.slots ?? [];
   let candidateCount = 0;
   // 項目の削除で用事が変わらないとき（reuse）は、下書きの店と判断をそのまま使う
@@ -697,6 +740,7 @@ async function advance(
                 location: e.spot?.location,
                 start: new Date(e.start),
                 end: new Date(e.end),
+                ...(fixedDeparture && e === floating && { floating: true }),
               },
             ]
           : [],
@@ -708,16 +752,17 @@ async function advance(
       ),
       homeBetween: draft.homeBetween,
       shoppingTime: draft.shoppingTime,
+      ...(fixedDeparture && { fixedDeparture }),
       preparationMinutes: ctx.user.preparationTimeMinutes,
       priority,
       // 保存までの余裕（1.5秒）を残す
       retryMs: () => deps.remainingMs() - 1500,
     },
-    deps.travel({
-      walkingSpeed: ctx.user.walkingSpeed as 'slow' | 'normal' | 'fast',
-      priority,
-    }),
+    travel,
   );
+  // 出発から決めた用事の開始・終了を、組み立てた結果（実際の到着）で下書きに書き戻す
+  const placed = composed.items.find((i) => i.sourceId === floating?.id);
+  if (floating && fixedDeparture && placed) placeFloating(floating, placed.start);
   for (const stop of stops) {
     if (composed.droppedStopIds.includes(stop.id))
       Object.assign(stop, { options: undefined, selected: false });
@@ -774,12 +819,12 @@ async function advance(
     sessionType: 'compose',
     inputSummary: `用事 ${errands.length}件、立寄り ${stops.length}件、店の候補 ${candidateCount}件`,
     outputSummary: `完成：行動項目 ${composed.items.length}件、立寄り ${stops.filter((s) => s.options).length}件`,
-    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + composed.assumptions.length}件`,
+    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + departureNotes.length + composed.assumptions.length}件`,
   });
   return {
     ...outcome('completed'),
     composed,
-    assumptions: [...assumptionsOf(draft), ...composed.assumptions],
+    assumptions: [...assumptionsOf(draft), ...departureNotes, ...composed.assumptions],
     warnings: [...warnings, ...composed.warnings],
   };
 }
