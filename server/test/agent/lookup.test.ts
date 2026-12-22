@@ -118,6 +118,51 @@ describe('findStores', () => {
     expect(searches[0]).toMatchObject({ query: 'スーパー', radiusMeters: 1000 });
   });
 
+  it('only の付いた場所は、そこに書かれた立寄りでだけ探す。ほかの立寄りの検索の回数・候補の番号は変わらない', async () => {
+    const MIDDLE = { lat: 35.66, lng: 139.7 };
+    const search = ({ near }: PlaceSearch) => [
+      place(
+        near === HOME ? '自宅前の店' : near === TOKYO ? '駅前の店' : '間の店',
+        north(near!, 50),
+        allDay,
+      ),
+    ];
+    const two = [...stops, { id: 's2', category: 'drugstore' as const, chain: null }];
+    const withMiddle: StoreAnchor[] = [
+      ...anchors,
+      { id: 'e2', location: MIDDLE, before: at('13:00'), after: at('13:30'), only: ['s2'] },
+    ];
+    const { maps, searches } = fakeMaps({ search });
+    const { candidates } = await findStores(maps, two, withMiddle, options);
+    expect(candidates.map((c) => `${c.stopId} ${c.candidate} ${c.anchor} ${c.store.name}`)).toEqual(
+      [
+        's1 c1 home 自宅前の店',
+        's1 c2 e1 駅前の店',
+        's2 c1 home 自宅前の店',
+        's2 c2 e1 駅前の店',
+        's2 c3 e2 間の店',
+      ],
+    );
+    // 検索は、s1 が 2 回、s2 が 3 回（間の用事の近くは、s2 だけ）
+    expect(
+      searches.map((s) => `${s.query} ${s.near === MIDDLE ? 'middle' : 'edge'}`).sort(),
+    ).toEqual([
+      'スーパー edge',
+      'スーパー edge',
+      'ドラッグストア edge',
+      'ドラッグストア edge',
+      'ドラッグストア middle',
+    ]);
+    // only が無いとき（いままで）と、s1 の候補は同じ
+    const before = await findStores(fakeMaps({ search }).maps, two, anchors, options);
+    const own = (list: typeof candidates) => list.filter((c) => c.stopId === 's1');
+    expect(own(candidates)).toEqual(own(before.candidates));
+    // だれも使わない場所（only が空）は、探さない
+    const unused = fakeMaps({ search });
+    await findStores(unused.maps, stops, [{ ...withMiddle[2]!, only: [] }], options);
+    expect(unused.searches).toEqual([]);
+  });
+
   it('営業時間が分からない店・その時刻に営業していない店は、候補にしない', async () => {
     const { maps } = fakeMaps({
       search: ({ near }) =>

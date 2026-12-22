@@ -62,7 +62,12 @@ import {
   type StoreAnchor,
   type TravelOptions,
 } from './lookup.js';
-import { normalizeInterpretation, normalizePatch, settleStopover } from './normalize.js';
+import {
+  normalizeInterpretation,
+  normalizePatch,
+  settleStopover,
+  targetOptions,
+} from './normalize.js';
 import { decideCall, interpretCall, patchCall } from './prompts.js';
 import { SLOTS, type SlotId, type SlotType } from './slots.js';
 import { jstDate, jstTime, toIso } from './time.js';
@@ -471,7 +476,7 @@ async function advance(
   let candidateCount = 0;
   // 項目の削除で用事が変わらないとき（reuse）は、下書きの店と判断をそのまま使う
   if (mode !== 'reuse') {
-    // 店の候補：自宅・最初の用事・最後の用事の周辺
+    // 店の候補：自宅・最初の用事・最後の用事の周辺。前後の指定が間の用事を指す立寄りは、その用事の周辺も
     checkDeadline();
     const visits = errands.filter((e) => e.at === 'place' && e.spot);
     const first = visits[0];
@@ -489,6 +494,18 @@ async function advance(
       e.spot
         ? [{ id: e.id, location: e.spot.location, before: time(e.start), after: time(e.end) }]
         : [];
+    // 前後の指定が指す用事（「歯医者のあと」の歯医者）。場所へ行く用事が2件以上のときだけ使う
+    // （1件なら、前後の向きだけで区間が決まる）。指す用事が選ばれていない・場所へ行かないなら、指定なしと同じ
+    const targets = new Map<string, DraftErrand>();
+    for (const stop of stops) {
+      const target =
+        visits.length >= 2 && stop.timing && stop.timingErrandId
+          ? visits.find((e) => e.id === stop.timingErrandId)
+          : undefined;
+      if (target) targets.set(stop.id, target);
+    }
+    const aimedAt = (errand: DraftErrand) =>
+      stops.filter((s) => targets.get(s.id) === errand).map((s) => s.id);
     const anchors: StoreAnchor[] = [
       {
         id: 'home',
@@ -499,11 +516,36 @@ async function advance(
       },
       ...(first ? anchorOf(first) : []),
       ...(last && last !== first ? anchorOf(last) : []),
+      // 最初でも最後でもない用事は、それを指す立寄りでだけ探す（検索は、指す立寄り1件につき1回増える）
+      ...visits
+        .filter((e) => e !== first && e !== last && aimedAt(e).length > 0)
+        .flatMap((e) => anchorOf(e).map((anchor) => ({ ...anchor, only: aimedAt(e) }))),
     ];
     const found = await findStores(deps.maps, stops, anchors, {
       programs: ctx.programs,
       pointsFirst: priority === 'points',
     });
+    // 立寄りごとの候補。前後の指定が用事を指していれば、その用事のすぐ前後に置ける候補だけに絞る
+    // （AI は、絞った中から店を選ぶだけ）。そこに寄れる店が無ければ、絞らずに、あとで注意を出す
+    const offered = new Map<string, typeof found.candidates>();
+    const missedTargets = new Set<string>();
+    for (const stop of stops) {
+      const all = found.candidates.filter((c) => c.stopId === stop.id);
+      const target = targets.get(stop.id);
+      const near =
+        target && stop.timing
+          ? targetOptions({
+              timing: stop.timing,
+              targetId: target.id,
+              candidates: all,
+              firstId: first?.id,
+              lastId: last?.id,
+            })
+          : [];
+      if (target && near.length === 0 && all.length > 0) missedTargets.add(stop.id);
+      offered.set(stop.id, near.length > 0 ? near : all);
+    }
+    const shown = stops.flatMap((stop) => offered.get(stop.id) ?? []);
 
     // 判断（AI②）。形が合わない出力は、時間が残っていれば1回だけやり直す
     const decide = () =>
@@ -528,7 +570,7 @@ async function advance(
             perishable,
             timing: timing ?? null,
           })),
-          candidates: found.candidates.map((c) => ({
+          candidates: shown.map((c) => ({
             stopId: c.stopId,
             candidate: c.candidate,
             anchor: c.anchor,
@@ -559,6 +601,9 @@ async function advance(
           id: stop.id,
           category: stop.category,
           candidates: found.candidates.filter((c) => c.stopId === stop.id).length,
+          // どの用事の前後かの指定があるか（用事の ID・件名は出さない）と、判断に渡した候補の件数
+          target: targets.has(stop.id),
+          offered: offered.get(stop.id)?.length ?? 0,
           // 候補から落ちた理由の内訳（件数だけ。店名・検索語は出さない）
           ...found.stats[stop.id],
           // AI が番号の代わりに店名などを書いても、ログには出さない
@@ -569,7 +614,7 @@ async function advance(
     );
     const used = new Set<string>();
     for (const stop of stops) {
-      const mine = found.candidates.filter((c) => c.stopId === stop.id);
+      const mine = offered.get(stop.id) ?? [];
       // 候補と前後を決める：AI の選択を、入力文に書かれた前後の指定（timing）と、生鮮品の決まりで確かめる
       const settled = settleStopover({
         stop,
@@ -594,6 +639,11 @@ async function advance(
         warnings.push(
           `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`,
         );
+      } else if (missedTargets.has(stop.id)) {
+        // 指す用事のすぐ前後に寄れる店が無かった（このあとは、前後の向きだけを見ている）
+        warnings.push(
+          `「${stopLabel(stop)}」は、「${targets.get(stop.id)?.title ?? '用事'}」の${stop.timing === 'before' ? '前' : '後'}に寄れる店が見つからなかったため、別の場所で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
+        );
       } else if (settled.unmet === 'timing') {
         warnings.push(
           `「${stopLabel(stop)}」は、${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄れる店が見つからなかったため、別の順番で寄る計画です${settled.caution ? '（生鮮品にご注意ください）' : ''}`,
@@ -615,7 +665,7 @@ async function advance(
       Object.assign(stop, { anchor, when, options, hoursUnknown: picked.hoursUnknown });
     }
     slots = decisions.slots;
-    candidateCount = found.candidates.length;
+    candidateCount = shown.length;
   }
 
   // 経路の取得と組み立て。件名の「◯◯駅」が入力文にも確定した場所名にも無ければ、場所名に置き換える

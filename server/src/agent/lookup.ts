@@ -57,6 +57,11 @@ export interface StoreAnchor {
   location: LatLng;
   before?: Date;
   after?: Date;
+  /**
+   * この場所を使う立寄りの ID（無ければ、すべての立寄り）。
+   * 前後の指定が、最初でも最後でもない用事を指す立寄りのために、その用事の近くを探すときに使う
+   */
+  only?: readonly string[];
 }
 
 export interface StoreCandidate {
@@ -95,6 +100,7 @@ export interface StoreSearchOptions {
 
 /**
  * 立寄りごとに、置ける場所の近く（1km 以内）の店を探す。場所ごとに近い順で3件まで。
+ * only の付いた場所は、そこに書かれた立寄りでだけ探す（ほかの立寄りの検索・候補の番号は変わらない）。
  * その時刻に営業していない店は候補にしない。営業時間が分からない店は、営業を確かめられた店が
  * 1件も無い立寄りでだけ候補にする（hoursUnknown。計画に入れたら、注意で確認を促す）。
  * 検索に失敗した立寄りは failedStopIds に入れる（計画は、立寄りなしで続ける）
@@ -122,8 +128,10 @@ export async function findStores(
       const includedType = STORE_TYPE[stop.category];
       const stat = { returned: 0, far: 0, noHours: 0, closed: 0, chain: !!stop.chain };
       stats[stop.id] = stat;
+      // この立寄りを置ける場所
+      const places = anchors.filter((a) => !a.only || a.only.includes(stop.id));
       const results = await Promise.allSettled(
-        anchors.map((anchor) =>
+        places.map((anchor) =>
           maps.searchPlaces({
             query,
             includedType,
@@ -138,7 +146,7 @@ export async function findStores(
       }
 
       const all = results.flatMap((result, index) => {
-        const anchor = anchors[index]!;
+        const anchor = places[index]!;
         if (result.status === 'rejected') return [];
         stat.returned += result.value.length;
         return result.value.flatMap((place) => {
@@ -182,7 +190,7 @@ export async function findStores(
       const found = open.length > 0 ? open : all;
       const targets = found.filter((c) => c.store.pointProgramCode);
       const pool = options.pointsFirst && targets.length > 0 ? targets : found;
-      return anchors
+      return places
         .flatMap((anchor) =>
           pool
             .filter((c) => c.anchor === anchor.id)

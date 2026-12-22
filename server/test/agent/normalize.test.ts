@@ -4,6 +4,7 @@ import {
   normalizeInterpretation,
   normalizePatch,
   settleStopover,
+  targetOptions,
 } from '../../src/agent/normalize.js';
 import { Interpretation } from '../../src/agent/prompts.js';
 import { CASES } from '../../scripts/verify/cases.js';
@@ -186,6 +187,50 @@ describe('normalizePatch（差分の読み取りの出力）', () => {
       const settled = normalizePatch(input.errand as Parameters<typeof normalizePatch>[0], raw);
       expect(gradePatch(settled, want), id).toEqual([]);
     }
+  });
+});
+
+describe('targetOptions（前後の指定が指す用事の、すぐ前後に置ける候補）', () => {
+  type When = 'before' | 'after';
+  const option = (candidate: string, anchor: string, when: When[] = ['before', 'after']) => ({
+    candidate,
+    anchor,
+    when,
+  });
+  /** 自宅・最初の用事（e1）・最後の用事（e3）・間の用事（e2）の近く */
+  const candidates = [
+    option('c1', 'home'),
+    option('c2', 'e1'),
+    option('c3', 'e3'),
+    option('c4', 'e2'),
+    option('c5', 'e2', ['before']),
+  ];
+  const near = (timing: When, targetId: string, list = candidates) =>
+    targetOptions({ timing, targetId, candidates: list, firstId: 'e1', lastId: 'e3' }).map(
+      (c) => c.candidate,
+    );
+
+  it('その用事の近くで、指定の前後に寄れる候補だけを返す', () => {
+    expect(near('after', 'e2')).toEqual(['c4']);
+    expect(near('before', 'e2')).toEqual(['c4', 'c5']);
+    // 最初の用事の後・最後の用事の前には、自宅の近くの候補を入れない（別の区間）
+    expect(near('after', 'e1')).toEqual(['c2']);
+    expect(near('before', 'e3')).toEqual(['c3']);
+  });
+
+  it('最後の用事の後なら帰宅の前、最初の用事の前なら出発してすぐ（自宅の近く）の候補も入れる', () => {
+    expect(near('after', 'e3')).toEqual(['c1', 'c3']);
+    expect(near('before', 'e1')).toEqual(['c1', 'c2']);
+    // 自宅の近くの候補も、指定の前後で寄れるものだけ
+    const morning = [option('c1', 'home', ['before']), option('c3', 'e3')];
+    expect(near('after', 'e3', morning)).toEqual(['c3']);
+  });
+
+  it('寄れる候補が無ければ空（その用事の近くに店が無い・指定の前後では閉まっている・知らない用事）', () => {
+    expect(near('after', 'e2', [option('c1', 'home'), option('c2', 'e1')])).toEqual([]);
+    expect(near('after', 'e2', [option('c5', 'e2', ['before'])])).toEqual([]);
+    expect(near('after', 'e9')).toEqual([]);
+    expect(near('after', 'e2', [])).toEqual([]);
   });
 });
 

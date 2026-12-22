@@ -101,6 +101,28 @@ export interface StopoverOption {
   when: readonly ('before' | 'after')[];
 }
 
+/**
+ * 前後の指定が指す用事（targetId）の、すぐ前後に置ける候補（「歯医者のあと」なら、歯医者の近くで、後に寄れる店）。無ければ空。
+ * 自宅の近くの候補は、同じ区間のときだけ入れる：最後の用事の後（→ 帰宅の前）、最初の用事の前（→ 出発してすぐ）。
+ * 本番（planner.ts）は、これで絞った候補だけを、判断（AI②）と settleStopover に渡す
+ */
+export function targetOptions<C extends StopoverOption>(args: {
+  timing: 'before' | 'after';
+  targetId: string;
+  candidates: readonly C[];
+  /** 場所へ行く用事のうち、最初と最後の ID */
+  firstId?: string;
+  lastId?: string;
+}): C[] {
+  const { timing, targetId, candidates } = args;
+  const edgeId = timing === 'after' ? args.lastId : args.firstId;
+  return candidates.filter(
+    (c) =>
+      c.when.includes(timing) &&
+      (c.anchor === targetId || (c.anchor === 'home' && targetId === edgeId)),
+  );
+}
+
 export interface SettledStopover<C extends StopoverOption> {
   picked: C;
   when: 'before' | 'after';
