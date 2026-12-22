@@ -265,7 +265,7 @@ describe('分けた構成（VERIFY_SPLIT）', () => {
       options(planned.send, { mode: 'plan', ...DEFAULTS.full, split: { decide: 'cheap' } }),
     );
     expect(planned.requests).toHaveLength(0);
-    expect(plan.estimated.perModel.map((m) => m.calls)).toEqual([252, 252]);
+    expect(plan.estimated.perModel.map((m) => m.calls)).toEqual([258, 258]);
   });
 
   it('run → レポート：分けた構成の行が出る（動作確認では合否を出さない）', async () => {
@@ -296,7 +296,8 @@ describe('planTasks・countCalls', () => {
     const count = (set: string, kind: string) =>
       tasks.filter((t) => t.set === set && t.kind === kind).length;
     expect([count('timing', 'interpret'), count('timing', 'decide')]).toEqual([60, 60]);
-    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([69, 18]);
+    // 品質：読み取り 24 文例・判断 7 文例（EX-5 を足した）
+    expect([count('quality', 'interpret'), count('quality', 'decide')]).toEqual([72, 21]);
     expect(count('patch', 'patch')).toBe(9);
     expect([count('injection', 'interpret'), count('injection', 'decide')]).toEqual([33, 3]);
     // 現在の日時は固定（実行日によって結果が変わらない）
@@ -398,7 +399,7 @@ describe('run', () => {
     expect(requests).toHaveLength(0);
     expect(result.records).toEqual([]);
     expect(exitCode).toBe(0);
-    expect(estimated.perModel.map((m) => m.calls)).toEqual([252, 252]);
+    expect(estimated.perModel.map((m) => m.calls)).toEqual([258, 258]);
   });
 
   it('絞り込んだ実行は、その文例だけを呼び、レポートは合否を出さない', async () => {
@@ -834,11 +835,11 @@ describe('run', () => {
     expect(of('ST-127').normalized).toMatchObject({
       stopovers: [{ stopId: 's1', candidate: 'c2', when: 'after' }],
     });
-    // ST-125「その前に夕飯の買い物」：生鮮品の決まりを優先するので、後になる（期待値は仮のまま）
-    expect(of('ST-125')).toMatchObject({
-      provisional: true,
-      problems: [{ field: 'other', message: '立寄り s1 が before でない（after）' }],
-    });
+    // ST-125「その前に夕飯の買い物」：生鮮品でも、書かれた前後の指定を優先するので、前のまま（期待値は仮でない）
+    expect(of('ST-125').provisional).toBeUndefined();
+    expect(of('ST-125').problems).toEqual([]);
+    expect(of('ST-125').normalized).toBeUndefined();
+    expect(result.required).toContain('ST-125/decide');
     // 前後の指定が無い立寄りは、AI の選択のまま
     expect(of('ST-139').normalized).toBeUndefined();
   });

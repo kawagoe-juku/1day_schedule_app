@@ -1,6 +1,7 @@
 /**
  * AI の出力の採点（純粋な関数）。期待値（cases.ts）に書いた項目だけを確かめる。
  */
+import { refToErrandId } from '../../src/agent/draft.js';
 import type { Decisions, ErrandPatch, Interpretation } from '../../src/agent/prompts.js';
 import { matchesTemplate } from '../../src/agent/slots.js';
 import type { DecideData, DecideExpect, InterpretExpect, PatchExpect } from './cases.js';
@@ -17,8 +18,55 @@ const shown = (value: string | null) => value ?? 'なし';
 const placeMatches = (actual: string | null, expected: string[] | null) =>
   expected === null ? actual === null : expected.some((part) => actual?.includes(part) ?? false);
 
-/** 読み取り（AI①）の採点 */
-export function gradeInterpret(actual: Interpretation, expect: InterpretExpect): Problem[] {
+/** 修正の読み取りに渡した、いまの計画（current）のうち、採点で使う部分 */
+export interface CurrentErrands {
+  errands: readonly unknown[];
+}
+
+/**
+ * 立寄りの前後の指定が指す用事（timingRef）を、本番（draft.ts の createDraft・applyRevision）と同じ決まりで
+ * 用事に直して、その開始時刻を返す。指していなければ null、用事に直せなければ「無い用事」。
+ * - 新規：用事の ID は、読み取りの並びの順にプログラムが振る（e1、e2…。モデルが書いた id は使わない）。
+ *   番号（"2"）も ID の形（"e2"）も、その並びの用事を指す
+ * - 修正（current あり）：番号は、その修正で新しく足した用事（id が null）だけ。ID の形は、いまの計画の用事
+ *   （取りやめたものを除く）。開始は、返された値があればそれ、無ければ current の値
+ */
+function pointedStart(
+  ref: string | null,
+  actual: Interpretation,
+  current?: CurrentErrands,
+): string | null {
+  if (ref === null) return null;
+  const started = (time: string | null | undefined) => time ?? '時刻なしの用事';
+  if (!current) {
+    const ids = actual.errands.map((_, index) => `e${index + 1}`);
+    const id = refToErrandId(ref, ids, new Set(ids));
+    return id ? started(actual.errands[ids.indexOf(id)]?.startTime) : '無い用事';
+  }
+  const before = new Map(
+    current.errands.flatMap((e): [string, string | null][] => {
+      const { id, startTime } = (e ?? {}) as { id?: unknown; startTime?: unknown };
+      return typeof id === 'string' ? [[id, typeof startTime === 'string' ? startTime : null]] : [];
+    }),
+  );
+  for (const id of actual.removedIds) before.delete(id);
+  // 新しく足した用事には、いまの計画と重ならない仮の ID を振る
+  const added = actual.errands.map((e, index) =>
+    e.id && before.has(e.id) ? '' : `new${index + 1}`,
+  );
+  const id = refToErrandId(ref, added, new Set([...before.keys(), ...added.filter(Boolean)]));
+  if (!id) return '無い用事';
+  const index = added.indexOf(id);
+  if (index >= 0) return started(actual.errands[index]?.startTime);
+  return started(actual.errands.find((e) => e.id === id)?.startTime ?? before.get(id));
+}
+
+/** 読み取り（AI①）の採点。current は、修正の読み取りに渡した「いまの計画」（新規なら省く） */
+export function gradeInterpret(
+  actual: Interpretation,
+  expect: InterpretExpect,
+  current?: CurrentErrands,
+): Problem[] {
   const problems: Problem[] = [];
   const add = (field: Problem['field'], message: string) => problems.push({ field, message });
 
@@ -118,6 +166,18 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
         add(
           'other',
           `立寄りの前後の指定が ${shown(stops.timing)} でない（${others.map(shown).join('、')}）`,
+        );
+      }
+    }
+    if (stops.refStartTime !== undefined) {
+      // 前後の指定が指す用事を、本番と同じ決まりで用事に直し、開始時刻で比べる
+      const others = actual.stops
+        .map((s) => pointedStart(s.timingRef, actual, current))
+        .filter((time) => time !== stops.refStartTime);
+      if (others.length > 0) {
+        add(
+          'other',
+          `立寄りの前後の指定が指す用事が ${shown(stops.refStartTime)} でない（${others.map(shown).join('、')}）`,
         );
       }
     }

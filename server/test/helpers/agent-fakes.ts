@@ -31,6 +31,7 @@ export const SUPERMARKET = {
   chain: null,
   perishable: true,
   timing: null,
+  timingRef: null,
   items: ['カレーの食材'],
 };
 export const intent = (overrides: Record<string, unknown> = {}) => ({

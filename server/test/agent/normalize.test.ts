@@ -4,11 +4,12 @@ import {
   normalizeInterpretation,
   normalizePatch,
   settleStopover,
+  targetOptions,
 } from '../../src/agent/normalize.js';
 import { Interpretation } from '../../src/agent/prompts.js';
 import { CASES } from '../../scripts/verify/cases.js';
 import { gradeInterpret, gradePatch } from '../../scripts/verify/grade.js';
-import { errand, intent } from '../helpers/agent-fakes.js';
+import { errand, intent, SUPERMARKET } from '../helpers/agent-fakes.js';
 
 const parsed = (errands: unknown[]) => Interpretation.parse(intent({ errands, stops: [] }));
 const caseOf = (id: string) => CASES.find((c) => c.id === id)!;
@@ -77,6 +78,24 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
   it('場所が無いのに固有の印が付いていたら、false にする', () => {
     const out = normalizeInterpretation(parsed([errand({ place: null, placeIsSpecific: true })]));
     expect(out.errands[0]?.placeIsSpecific).toBe(false);
+  });
+
+  it('前後の指定（timing）が無い立寄りの「どの用事の前後か」（timingRef）は、null にする。指定があれば、そのまま', () => {
+    const stops = [
+      { ...SUPERMARKET, timing: null, timingRef: '1' },
+      { ...SUPERMARKET, timing: 'after', timingRef: '1' },
+      { ...SUPERMARKET, timing: 'before', timingRef: 'e2' },
+      { ...SUPERMARKET, timing: 'after', timingRef: null },
+    ];
+    const out = normalizeInterpretation(Interpretation.parse(intent({ stops })));
+    expect(out.stops.map((s) => [s.timing, s.timingRef])).toEqual([
+      [null, null],
+      ['after', '1'],
+      ['before', 'e2'],
+      ['after', null],
+    ]);
+    // ほかの項目は変えない
+    expect(out.stops[0]).toMatchObject({ category: 'supermarket', items: ['カレーの食材'] });
   });
 
   it('Haiku 4.5 の実際の出力（ST-124：「駅前の内科」を固有と判定）が、期待値で問題 0 件になる', () => {
@@ -171,6 +190,50 @@ describe('normalizePatch（差分の読み取りの出力）', () => {
   });
 });
 
+describe('targetOptions（前後の指定が指す用事の、すぐ前後に置ける候補）', () => {
+  type When = 'before' | 'after';
+  const option = (candidate: string, anchor: string, when: When[] = ['before', 'after']) => ({
+    candidate,
+    anchor,
+    when,
+  });
+  /** 自宅・最初の用事（e1）・最後の用事（e3）・間の用事（e2）の近く */
+  const candidates = [
+    option('c1', 'home'),
+    option('c2', 'e1'),
+    option('c3', 'e3'),
+    option('c4', 'e2'),
+    option('c5', 'e2', ['before']),
+  ];
+  const near = (timing: When, targetId: string, list = candidates) =>
+    targetOptions({ timing, targetId, candidates: list, firstId: 'e1', lastId: 'e3' }).map(
+      (c) => c.candidate,
+    );
+
+  it('その用事の近くで、指定の前後に寄れる候補だけを返す', () => {
+    expect(near('after', 'e2')).toEqual(['c4']);
+    expect(near('before', 'e2')).toEqual(['c4', 'c5']);
+    // 最初の用事の後・最後の用事の前には、自宅の近くの候補を入れない（別の区間）
+    expect(near('after', 'e1')).toEqual(['c2']);
+    expect(near('before', 'e3')).toEqual(['c3']);
+  });
+
+  it('最後の用事の後なら帰宅の前、最初の用事の前なら出発してすぐ（自宅の近く）の候補も入れる', () => {
+    expect(near('after', 'e3')).toEqual(['c1', 'c3']);
+    expect(near('before', 'e1')).toEqual(['c1', 'c2']);
+    // 自宅の近くの候補も、指定の前後で寄れるものだけ
+    const morning = [option('c1', 'home', ['before']), option('c3', 'e3')];
+    expect(near('after', 'e3', morning)).toEqual(['c3']);
+  });
+
+  it('寄れる候補が無ければ空（その用事の近くに店が無い・指定の前後では閉まっている・知らない用事）', () => {
+    expect(near('after', 'e2', [option('c1', 'home'), option('c2', 'e1')])).toEqual([]);
+    expect(near('after', 'e2', [option('c5', 'e2', ['before'])])).toEqual([]);
+    expect(near('after', 'e9')).toEqual([]);
+    expect(near('after', 'e2', [])).toEqual([]);
+  });
+});
+
 describe('settleStopover（立寄りの候補と前後を決める）', () => {
   type When = 'before' | 'after';
   const both: When[] = ['before', 'after'];
@@ -195,6 +258,9 @@ describe('settleStopover（立寄りの候補と前後を決める）', () => {
     });
   const placed = (result: ReturnType<typeof settle>) =>
     result && [result.picked.candidate, result.when, result.unmet];
+  /** 生鮮品の注意（caution）も見る */
+  const noted = (result: ReturnType<typeof settle>) =>
+    result && [result.picked.candidate, result.when, result.unmet, result.caution];
 
   it('前後の指定が無く、生鮮品でもなければ、AI の選択をそのまま使う', () => {
     for (const timing of [null, undefined]) {
@@ -339,26 +405,117 @@ describe('settleStopover（立寄りの候補と前後を決める）', () => {
     ).toEqual(['c3', 'after', 'timing']);
   });
 
-  it('生鮮品は、いままでどおり帰宅の近くにする。前後の指定（before）があっても、生鮮品の決まりを優先する', () => {
-    for (const timing of [null, 'before', 'after'] as const) {
+  it('前後の指定が無い生鮮品は、いままでどおり帰宅の近くにする', () => {
+    for (const timing of [null, undefined]) {
       expect(
-        placed(settle({ perishable: true, timing }, { candidate: 'c2', when: 'before' })),
-      ).toEqual(['c1', 'after', undefined]);
+        noted(settle({ perishable: true, timing }, { candidate: 'c2', when: 'before' })),
+      ).toEqual(['c1', 'after', undefined, undefined]);
       expect(
-        placed(settle({ perishable: true, timing }, { candidate: 'c3', when: 'before' })),
-      ).toEqual(['c3', 'after', undefined]);
+        noted(settle({ perishable: true, timing }, { candidate: 'c3', when: 'before' })),
+      ).toEqual(['c3', 'after', undefined, undefined]);
     }
     // 後に寄れる候補が無ければ、前のまま（生鮮品の注意を出す側に知らせる）
     const morning = [option('c1', 'home', ['before'])];
     expect(
-      placed(
-        settle(
-          { perishable: true, timing: 'before' },
-          { candidate: 'c1', when: 'before' },
-          morning,
-        ),
+      noted(settle({ perishable: true }, { candidate: 'c1', when: 'before' }, morning)),
+    ).toEqual(['c1', 'before', 'perishable', undefined]);
+  });
+
+  it('生鮮品でも、前後の指定（before）を優先する：用事の前に置き、生鮮品の注意（caution）を返す', () => {
+    const stop = { perishable: true, timing: 'before' as const };
+    // AI が前に置いた：そのまま
+    expect(noted(settle(stop, { candidate: 'c2', when: 'before' }))).toEqual([
+      'c2',
+      'before',
+      undefined,
+      'perishable',
+    ]);
+    // AI が帰宅の近く（後）に置いた：同じ候補で、前に替える
+    expect(noted(settle(stop, { candidate: 'c3', when: 'after' }))).toEqual([
+      'c3',
+      'before',
+      undefined,
+      'perishable',
+    ]);
+    expect(noted(settle(stop, { candidate: 'c1', when: 'after' }))).toEqual([
+      'c1',
+      'before',
+      undefined,
+      'perishable',
+    ]);
+    // 選ばれなかった立寄り（最初の候補・後）も、前に替える
+    expect(noted(settle(stop, undefined))).toEqual(['c1', 'before', undefined, 'perishable']);
+  });
+
+  it('生鮮品で指定が after：帰宅の近くに寄れる候補があれば、それに替える（指定も生鮮品の決まりも守れるので、注意なし）', () => {
+    const stop = { perishable: true, timing: 'after' as const };
+    // 最初の用事（e1）の後 → 帰宅の近く（候補の順で最初のもの＝自宅の近く）の後
+    expect(noted(settle(stop, { candidate: 'c2', when: 'after' }))).toEqual([
+      'c1',
+      'after',
+      undefined,
+      undefined,
+    ]);
+    // 前に置かれた：同じ候補で後に替え、それが帰宅の近くなら、そのまま
+    expect(noted(settle(stop, { candidate: 'c3', when: 'before' }))).toEqual([
+      'c3',
+      'after',
+      undefined,
+      undefined,
+    ]);
+    expect(noted(settle(stop, { candidate: 'c3', when: 'after' }))).toEqual([
+      'c3',
+      'after',
+      undefined,
+      undefined,
+    ]);
+  });
+
+  it('生鮮品で指定が after でも、帰宅の近くに寄れる候補が無ければ、置き方は変えずに注意（caution）を返す', () => {
+    const stop = { perishable: true, timing: 'after' as const };
+    // 自宅の近く・最後の用事の近くは、後には閉まっている
+    const closed = [
+      option('c1', 'home', ['before']),
+      option('c2', 'e1'),
+      option('c3', 'e2', ['before']),
+    ];
+    expect(noted(settle(stop, { candidate: 'c2', when: 'after' }, closed))).toEqual([
+      'c2',
+      'after',
+      undefined,
+      'perishable',
+    ]);
+    expect(noted(settle(stop, { candidate: 'c1', when: 'before' }, closed))).toEqual([
+      'c2',
+      'after',
+      undefined,
+      'perishable',
+    ]);
+  });
+
+  it('生鮮品で、指定の前後に寄れる候補が無ければ unmet: timing。置いた結果が帰宅の近くでなければ、注意（caution）も付く', () => {
+    // 前に寄れる候補が無い：後のまま（帰宅の近くなので、注意は付かない）
+    const evening = [option('c1', 'home', ['after']), option('c3', 'e2', ['after'])];
+    expect(
+      noted(
+        settle({ perishable: true, timing: 'before' }, { candidate: 'c3', when: 'after' }, evening),
       ),
-    ).toEqual(['c1', 'before', 'perishable']);
+    ).toEqual(['c3', 'after', 'timing', undefined]);
+    // 後に寄れる候補が無い：前のまま（帰宅の近くでないので、注意も付く）
+    const morning = [option('c1', 'home', ['before']), option('c2', 'e1', ['before'])];
+    expect(
+      noted(
+        settle({ perishable: true, timing: 'after' }, { candidate: 'c2', when: 'before' }, morning),
+      ),
+    ).toEqual(['c2', 'before', 'timing', 'perishable']);
+  });
+
+  it('生鮮品でない立寄りには、注意（caution）は付かない', () => {
+    for (const timing of ['before', 'after', null] as const) {
+      for (const when of ['before', 'after'] as const) {
+        expect(settle({ timing }, { candidate: 'c2', when })?.caution).toBeUndefined();
+      }
+    }
   });
 
   it('場所へ行く用事が無い（買い物だけ）ときは、生鮮品の決まりは掛けず、前後の指定は自宅の近くの候補で見る', () => {
@@ -373,5 +530,13 @@ describe('settleStopover（立寄りの候補と前後を決める）', () => {
       );
     expect(only({ perishable: true }, 'before')).toEqual(['c1', 'before', undefined]);
     expect(only({ timing: 'after' }, 'before')).toEqual(['c1', 'after', undefined]);
+    // 生鮮品でも、用事が無ければ注意（caution）は付かない
+    expect(
+      settleStopover({
+        stop: { perishable: true, timing: 'before' },
+        choice: { candidate: 'c1', when: 'after' },
+        candidates: home,
+      }),
+    ).toEqual({ picked: home[0], when: 'before' });
   });
 });

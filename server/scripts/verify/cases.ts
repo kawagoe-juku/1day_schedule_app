@@ -4,6 +4,7 @@
  * 期待値は関数ではなくデータで持ち、採点は grade.ts が共通に行う。書いた項目だけを確かめる。
  * 品質の文例は、総合試験項目書の「AI計画品質」（ST-124〜ST-146）に対応する。
  */
+import { targetOptions } from '../../src/agent/normalize.js';
 import type {
   DayEvent,
   Interpretation,
@@ -48,6 +49,11 @@ export interface InterpretExpect {
     perishable?: boolean;
     /** どの立寄りも、この前後の指定（null は「指定なし」） */
     timing?: 'before' | 'after' | null;
+    /**
+     * どの立寄りも、前後の指定がこの開始時刻の用事を指している（null は「どの用事も指していない」）。
+     * モデルが出した timingRef（errands の何番目か）を、そのモデルの errands の並びで用事に直してから比べる
+     */
+    refStartTime?: string | null;
     /** 各グループについて、そのどれかを含む品目がある */
     itemsInclude?: string[][];
     itemsMin?: number;
@@ -135,12 +141,15 @@ const stop = (
   items: string[],
   perishable = false,
   timing: Stop['timing'] = null,
+  /** どの用事の前後か（errands の何番目か。"1"、"2"…） */
+  timingRef: Stop['timingRef'] = null,
 ): Stop => ({
   id: null,
   category,
   chain: null,
   perishable,
   timing,
+  timingRef,
   items,
 });
 
@@ -152,7 +161,10 @@ export function errandEnds<T extends { startTime: string | null }>(errands: read
   return { first: sorted[0], last: sorted.at(-1) };
 }
 
-/** 判断（AI②）に渡すデータを、読み取りの結果と固定の候補（店3件 × 起点）から作る */
+/**
+ * 判断（AI②）に渡すデータを、読み取りの結果と固定の候補（店3件 × 起点）から作る。
+ * 前後の指定が用事を指している立寄り（timingRef）は、本番（planner.ts）と同じく、その用事のすぐ前後に置ける候補だけに絞る
+ */
 export function decideData(
   intent: Interpretation,
   options: { now: string; events?: DayEvent[]; storeNames?: string[]; priority?: string },
@@ -163,7 +175,7 @@ export function decideData(
     category: s.category,
     chain: s.chain,
     perishable: s.perishable,
-    // 入力文に書かれた前後の指定（本番の planner.ts と同じく、判断に渡す）
+    // 入力文に書かれた前後の指定（本番の planner.ts と同じく、判断に渡す）。どの用事の前後か（timingRef）は渡さない
     timing: s.timing,
   }));
   // 候補を置く場所は、本番（planner.ts）と同じ：自宅・最初の用事・最後の用事（開始の順）
@@ -173,9 +185,19 @@ export function decideData(
     ...(first ? [first.id] : []),
     ...(last && last !== first ? [last.id] : []),
   ];
+  /** 前後の指定が指す用事の ID（本番と同じ条件：用事が2件以上で、前後の指定があり、その用事がある） */
+  const targetOf = (index: number) => {
+    const { timing, timingRef } = intent.stops[index]!;
+    if (errands.length < 2 || !timing || !timingRef) return undefined;
+    const id = /^\d+$/.test(timingRef) ? `e${Number(timingRef)}` : timingRef;
+    return errands.some((e) => e.id === id) ? id : undefined;
+  };
   let number = 0;
-  const candidates = stops.flatMap((s) =>
-    anchors.flatMap((anchor) =>
+  const candidates = stops.flatMap((s, index) => {
+    const targetId = targetOf(index);
+    // 最初でも最後でもない用事を指す立寄りには、その用事の近くの候補も足す
+    const places = targetId && !anchors.includes(targetId) ? [...anchors, targetId] : anchors;
+    const all = places.flatMap((anchor) =>
       [0, 1, 2].map((i) => ({
         stopId: s.id,
         candidate: `c${(number += 1)}`,
@@ -186,8 +208,19 @@ export function decideData(
         distanceMeters: 200 + i * 250,
         point: i === 1 ? 'dpoint' : null,
       })),
-    ),
-  );
+    );
+    const near =
+      targetId && s.timing
+        ? targetOptions({
+            timing: s.timing,
+            targetId,
+            candidates: all,
+            firstId: first?.id,
+            lastId: last?.id,
+          })
+        : [];
+    return near.length > 0 ? near : all;
+  });
   return {
     now: options.now,
     date: intent.date,
@@ -341,10 +374,9 @@ export const CASES: Case[] = (
           errands: [errand('保育園のお迎え', { place: '保育園', startTime: '15:00' })],
           stops: [stop('supermarket', ['夕飯の買い物'], true, 'before')],
         }),
+        // 「その前に」（timing=before）は、生鮮品でも優先する（2026-12-22 の回答。docs/pending-decisions.md の F2）。
+        // プログラムの検証（settleStopover）が必ず前に置くので、結果はモデルによらない
         expect: { when: { s1: 'before' } },
-        // 「その前に」（timing=before）は判断に渡るが、生鮮品は帰宅の近くに回す決まりを優先している（指示も、
-        // プログラムの検証も）。書かれた前後と生鮮品の決まりのどちらを優先するかは未決（docs/pending-decisions.md）
-        provisional: true,
       },
     },
     {
@@ -575,7 +607,8 @@ export const CASES: Case[] = (
       },
     },
 
-    // ---- 追加の文例（総合試験項目書には無い。期待値は仮で、合否に入れない） ----
+    // ---- 追加の文例（総合試験項目書には無い。読み取りの期待値は仮で、合否に入れない。
+    //      判断の期待値は、プログラムで決まるもの（EX-1・EX-5）だけ、仮にしない） ----
     {
       id: 'EX-1',
       name: '用事2件の間の立寄り（前後の指定）',
@@ -590,9 +623,15 @@ export const CASES: Case[] = (
             { startTime: '10:00', placeIsSpecific: false },
             { startTime: '19:00', placeIncludes: ['新宿'], kind: 'party' },
           ],
-          stops: { count: 1, categoryAnyOf: ['drugstore'], timing: 'after' },
+          // 「そのあと」は、歯医者（10:00 の用事）の後
+          stops: {
+            count: 1,
+            categoryAnyOf: ['drugstore'],
+            timing: 'after',
+            refStartTime: '10:00',
+          },
         },
-        // 新しい期待値で、基準のモデルの結果をまだ見ていない
+        // 新しい期待値（どの用事の前後か）で、基準のモデルの結果をまだ見ていない
         provisional: true,
       },
       decide: {
@@ -606,12 +645,11 @@ export const CASES: Case[] = (
               startTime: '19:00',
             }),
           ],
-          stops: [stop('drugstore', ['洗剤'], false, 'after')],
+          stops: [stop('drugstore', ['洗剤'], false, 'after', '1')],
         }),
-        // 「そのあと」は歯医者（e1）の後。判断には「どの用事の後か」が渡らないので、置く場所は AI の選び方で決まる
-        // （プログラムは前後の向きだけを確かめる）。両モデルとも外すなら、読み取りに「どの用事の前後か」を足す
+        // 「そのあと」は歯医者（e1）の後。読み取りが「どの用事の前後か」を返し、プログラムが候補を歯医者の近くに絞る
+        // （2026-12-22 の回答。docs/pending-decisions.md の F6）。結果はモデルによらないので、仮にしない
         expect: { when: { s1: 'after' }, anchor: { s1: 'e1' } },
-        provisional: true,
       },
     },
     {
@@ -656,6 +694,49 @@ export const CASES: Case[] = (
           stops: { count: 1, categoryAnyOf: ['restaurant'], timing: 'after' },
         },
         provisional: true,
+      },
+    },
+    {
+      id: 'EX-5',
+      name: '用事3件の間の立寄り（どの用事の前後か）',
+      set: 'quality',
+      interpret: {
+        input: {
+          text: '9時に歯医者、13時に渋谷で打ち合わせ、打ち合わせのあとドラッグストアで洗剤を買って、19時から新宿で飲み会',
+          events: [],
+        },
+        expect: {
+          errands: [
+            { startTime: '09:00', placeIsSpecific: false },
+            { startTime: '13:00', placeIncludes: ['渋谷'] },
+            { startTime: '19:00', placeIncludes: ['新宿'], kind: 'party' },
+          ],
+          // 「打ち合わせのあと」は、13:00 の用事の後（最初でも最後でもない用事）
+          stops: {
+            count: 1,
+            categoryAnyOf: ['drugstore'],
+            timing: 'after',
+            refStartTime: '13:00',
+          },
+        },
+        provisional: true,
+      },
+      decide: {
+        reference: reference({
+          errands: [
+            errand('歯医者', { place: '歯医者', startTime: '09:00' }),
+            errand('打ち合わせ', { place: '渋谷', placeIsSpecific: true, startTime: '13:00' }),
+            errand('飲み会', {
+              kind: 'party',
+              place: '新宿',
+              placeIsSpecific: true,
+              startTime: '19:00',
+            }),
+          ],
+          stops: [stop('drugstore', ['洗剤'], false, 'after', '2')],
+        }),
+        // 候補は、打ち合わせ（e2）の近くだけに絞られる（プログラムで決まるので、仮にしない）
+        expect: { when: { s1: 'after' }, anchor: { s1: 'e2' } },
       },
     },
 

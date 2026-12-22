@@ -179,7 +179,8 @@ interface Task {
 
 /**
  * 判断（AI②）の出力を、本番（planner.ts）と同じ検証（settleStopover）に通す：
- * 生鮮品は帰宅の近くへ、入力文に書かれた前後の指定（timing）があれば、その前後で寄れる候補へ。
+ * 入力文に書かれた前後の指定（timing）があれば、その前後で寄れる候補へ。指定の無い生鮮品は、帰宅の近くへ。
+ * どの用事の前後か（timingRef）は、data の候補がすでに絞られている（decideData）ので、ここでは何もしない。
  * 候補に無い番号・データに無い立寄りの選択は、形の問題として採点に出るよう、そのまま残す
  * （本番は最初の候補に替えるが、ここでは隠さない）。選ばれなかった立寄りも、足さない
  */
@@ -228,7 +229,8 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): 
         call: call(interpretCall({ now: FIXED_NOW, ...interpret.input })),
         provisional: interpret.provisional,
         normalize: (output) => normalizeInterpretation(output as Interpretation),
-        grade: (output) => gradeInterpret(output as Interpretation, interpret.expect),
+        grade: (output) =>
+          gradeInterpret(output as Interpretation, interpret.expect, interpret.input.current),
       });
     }
     if (decide) {

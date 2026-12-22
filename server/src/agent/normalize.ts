@@ -51,8 +51,9 @@ const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);
 
 /**
- * 読み取り・修正（AI①）の出力を整える：1か所に決まらない呼び方の場所を、固有の場所として扱わない。
- * 固有（true）のままだと、検索の先頭の結果を確認なしで使ってしまう
+ * 読み取り・修正（AI①）の出力を整える：
+ * - 1か所に決まらない呼び方の場所を、固有の場所として扱わない。固有（true）のままだと、検索の先頭の結果を確認なしで使ってしまう
+ * - 前後の指定（timing）が無い立寄りの「どの用事の前後か」（timingRef）は、消す（前後が分からなければ、使いようがない）
  */
 export function normalizeInterpretation(intent: Interpretation): Interpretation {
   return {
@@ -61,6 +62,9 @@ export function normalizeInterpretation(intent: Interpretation): Interpretation 
       ...e,
       placeIsSpecific: specificOf(e.place, e.placeIsSpecific),
     })),
+    stops: intent.stops.map((s) =>
+      s.timing === null && s.timingRef !== null ? { ...s, timingRef: null } : s,
+    ),
   };
 }
 
@@ -97,26 +101,64 @@ export interface StopoverOption {
   when: readonly ('before' | 'after')[];
 }
 
+/**
+ * 前後の指定が指す用事（targetId）の、すぐ前後に置ける候補（「歯医者のあと」なら、歯医者の近くで、後に寄れる店）。無ければ空。
+ * 自宅の近くの候補は、同じ区間のときだけ入れる：最後の用事の後（→ 帰宅の前）、最初の用事の前（→ 出発してすぐ）。
+ * 本番（planner.ts）は、これで絞った候補だけを、判断（AI②）と settleStopover に渡す
+ */
+export function targetOptions<C extends StopoverOption>(args: {
+  timing: 'before' | 'after';
+  targetId: string;
+  candidates: readonly C[];
+  /** 場所へ行く用事のうち、最初と最後の ID */
+  firstId?: string;
+  lastId?: string;
+}): C[] {
+  const anchors = targetAnchors(args);
+  return args.candidates.filter((c) => c.when.includes(args.timing) && anchors.includes(c.anchor));
+}
+
+/**
+ * 前後の指定が指す用事（targetId）の、すぐ前後として扱う置き場所：その用事と、同じ区間になるときの自宅
+ * （最後の用事の後、最初の用事の前）。店の検索（findStores の prefer）と targetOptions が、同じ決まりを使う
+ */
+export function targetAnchors(args: {
+  timing: 'before' | 'after';
+  targetId: string;
+  firstId?: string;
+  lastId?: string;
+}): string[] {
+  const edgeId = args.timing === 'after' ? args.lastId : args.firstId;
+  return args.targetId === edgeId ? [args.targetId, 'home'] : [args.targetId];
+}
+
 export interface SettledStopover<C extends StopoverOption> {
   picked: C;
   when: 'before' | 'after';
   /**
    * 守れなかった決まり（呼び出し側が、注意の文にする）。
-   * perishable＝生鮮品なのに、最後の用事の後に寄れる候補が無い／timing＝書かれた前後に寄れる候補が無い
+   * perishable＝生鮮品（前後の指定なし）なのに、最後の用事の後に寄れる候補が無い／timing＝書かれた前後に寄れる候補が無い
    */
   unmet?: 'perishable' | 'timing';
+  /**
+   * 前後の指定がある生鮮品を、帰宅の近く（最後の用事の後、または帰宅の前）でないところに置いた。
+   * 決まりを守れなかった（unmet）のではなく、書かれた指定を優先した結果（呼び出し側が、注意の文にする）
+   */
+  caution?: 'perishable';
 }
 
 /**
  * 判断（AI②）が選んだ立寄りの候補と前後を、プログラムの決まりで確かめて決める。
  * - 候補に無い番号・選ばれなかった立寄りは、最初の候補にする。その候補で寄れない前後は、寄れるほうにする
- * - 生鮮品は、帰宅に近いところ（最後の用事の後、または帰宅の前）に替える
- * - 入力文に前後の指定（timing）があれば、前後の「向き」だけを確かめる。AI の前後が指定と同じなら、候補も前後も替えない
- *   （どの用事の前後かは、読み取りが持っていないので、AI の選択に任せる。用事が2件以上でも、最初・最後の用事には寄せない）。
+ * - 入力文に前後の指定（timing）があれば、生鮮品かどうかによらず、それを優先する（2026-12-22 の回答。docs/pending-decisions.md の F2）。
+ *   ここで確かめるのは、前後の「向き」だけ。AI の前後が指定と同じなら、候補も前後も替えない
+ *   （どの用事の前後かは、呼び出し側が candidates を絞って渡す。targetOptions）。
  *   向きが逆なら、同じ候補で前後だけ替える。その候補で寄れなければ、同じ立寄りの別の候補に替える：
- *   AI が選んだ候補と同じ場所（anchor）→ 最初の用事の前（before）・最後の用事の後（after）→ 指定の前後で寄れるもの、の順
- * - 生鮮品の決まりは、前後の指定より優先する（どちらを優先するかは未決。docs/pending-decisions.md）
- * - 決まりを守れる候補が無ければ、AI の選択のままにして unmet を返す
+ *   AI が選んだ候補と同じ場所（anchor）→ 最初の用事の前（before）・最後の用事の後（after）→ 指定の前後で寄れるもの、の順。
+ *   指定の前後で寄れる候補が無ければ、AI の選択のままにして unmet: 'timing' を返す
+ * - 前後の指定がある生鮮品：指定が「後」で、帰宅の近くに寄れる候補があれば、それに替える（指定も生鮮品の決まりも守れる）。
+ *   それ以外で、置いた結果が帰宅の近くでなければ、置き方は変えずに caution: 'perishable' を返す
+ * - 前後の指定が無い生鮮品は、帰宅に近いところ（最後の用事の後、または帰宅の前）に替える。無ければ unmet: 'perishable'
  * 指定が無い（timing が null）生鮮品でない立寄りは、AI の選択をそのまま使う。
  * candidates は、その立寄りの候補だけを渡す。候補が無ければ null
  */
@@ -140,35 +182,48 @@ export function settleStopover<C extends StopoverOption>(args: {
   /** 用事の前に寄れる候補（最初の用事の前、または出発してすぐ） */
   const early = (c: C) =>
     (c.anchor === 'home' || c.anchor === firstId) && c.when.includes('before');
+  /** 生鮮品の決まりが掛かる（場所へ行く用事がある）か */
+  const fresh = stop.perishable && lastId !== undefined;
 
   let unmet: SettledStopover<C>['unmet'];
-  if (stop.perishable && lastId !== undefined) {
-    // 生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
-    if (!(late(picked) && when === 'after')) {
-      const later = late(picked) ? picked : candidates.find(late);
+  let caution: SettledStopover<C>['caution'];
+  if (stop.timing) {
+    const wanted = stop.timing;
+    if (when !== wanted) {
+      // 前後の指定と逆に置かれた：同じ候補で前後を替える。だめなら、同じ場所 → 最初・最後の用事の側 → 寄れるもの
+      const anchor = picked.anchor;
+      const can = (c: C) => c.when.includes(wanted);
+      const other = can(picked)
+        ? picked
+        : (candidates.find((c) => c.anchor === anchor && can(c)) ??
+          candidates.find(wanted === 'after' ? late : early) ??
+          candidates.find(can));
+      if (other) {
+        picked = other;
+        when = wanted;
+      } else {
+        unmet = 'timing';
+      }
+    }
+    if (fresh && !(late(picked) && when === 'after')) {
+      // 生鮮品：指定が「後」なら、帰宅の近くに寄れる候補に替える。無ければ（指定が「前」のときも）、置き方は変えずに知らせる
+      const later = wanted === 'after' ? candidates.find(late) : undefined;
       if (later) {
         picked = later;
         when = 'after';
       } else {
-        unmet = 'perishable';
+        caution = 'perishable';
       }
     }
-  } else if (stop.timing && when !== stop.timing) {
-    // 前後の指定と逆に置かれた：同じ候補で前後を替える。だめなら、同じ場所 → 最初・最後の用事の側 → 寄れるもの
-    const wanted = stop.timing;
-    const anchor = picked.anchor;
-    const can = (c: C) => c.when.includes(wanted);
-    const other = can(picked)
-      ? picked
-      : (candidates.find((c) => c.anchor === anchor && can(c)) ??
-        candidates.find(wanted === 'after' ? late : early) ??
-        candidates.find(can));
-    if (other) {
-      picked = other;
-      when = wanted;
+  } else if (fresh && !(late(picked) && when === 'after')) {
+    // 前後の指定が無い生鮮品は、帰宅に近いところで買う。AI が用事の前に置いたら、後に寄れる候補に替える
+    const later = late(picked) ? picked : candidates.find(late);
+    if (later) {
+      picked = later;
+      when = 'after';
     } else {
-      unmet = 'timing';
+      unmet = 'perishable';
     }
   }
-  return { picked, when, ...(unmet && { unmet }) };
+  return { picked, when, ...(unmet && { unmet }), ...(caution && { caution }) };
 }

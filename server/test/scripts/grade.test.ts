@@ -50,6 +50,7 @@ const stop = (
   chain: null,
   perishable: false,
   timing: null,
+  timingRef: null,
   items: [],
   ...parts,
 });
@@ -246,6 +247,99 @@ describe('gradeInterpret', () => {
   });
 });
 
+describe('gradeInterpret：どの用事の前後か（refStartTime）', () => {
+  const errands = [errand({ startTime: '19:00' }), errand({ startTime: '10:00' })];
+  const graded = (timingRef: string | null, refStartTime: string | null) =>
+    messages(
+      gradeInterpret(intent({ errands, stops: [stop({ timing: 'after', timingRef })] }), {
+        stops: { refStartTime },
+      }),
+    );
+
+  it('番号を、そのモデルの errands の並びで用事に直してから、開始時刻で比べる（並びが違っても採点できる）', () => {
+    expect(graded('2', '10:00')).toEqual([]);
+    expect(graded('1', '19:00')).toEqual([]);
+    expect(graded('1', '10:00')).toEqual(['立寄りの前後の指定が指す用事が 10:00 でない（19:00）']);
+  });
+
+  it('指していない（null）・無い用事を指している・期待が「指していない」', () => {
+    expect(graded(null, '10:00')).toEqual(['立寄りの前後の指定が指す用事が 10:00 でない（なし）']);
+    expect(graded('3', '10:00')).toEqual([
+      '立寄りの前後の指定が指す用事が 10:00 でない（無い用事）',
+    ]);
+    expect(graded(null, null)).toEqual([]);
+    expect(graded('2', null)).toEqual(['立寄りの前後の指定が指す用事が なし でない（10:00）']);
+  });
+
+  it('修正のときの形（用事の ID）でも比べられる。種類は「ほか」（読み違い 0 件の基準に入れない）', () => {
+    const actual = intent({
+      errands: [errand({ id: 'e1', startTime: '10:00' })],
+      stops: [stop({ timing: 'after', timingRef: 'e1' })],
+    });
+    expect(gradeInterpret(actual, { stops: { refStartTime: '10:00' } })).toEqual([]);
+    expect(fields(gradeInterpret(actual, { stops: { refStartTime: '13:00' } }))).toEqual(['other']);
+  });
+
+  it('新規：用事の id が null でも、ID の形（e2）は、本番と同じく並びの順に振った ID で用事に直す', () => {
+    // errands は id: null。本番（createDraft）は、並びの順に e1・e2 を振る
+    expect(graded('e2', '10:00')).toEqual([]);
+    expect(graded('e1', '19:00')).toEqual([]);
+    expect(graded('e1', '10:00')).toEqual(['立寄りの前後の指定が指す用事が 10:00 でない（19:00）']);
+    expect(graded('e3', '10:00')).toEqual([
+      '立寄りの前後の指定が指す用事が 10:00 でない（無い用事）',
+    ]);
+    // モデルが書いた id は使わない（本番も使わない）：e9 と書かれた 2 番目の用事は、e2
+    const labelled = intent({
+      errands: [errand({ startTime: '19:00' }), errand({ id: 'e9', startTime: '10:00' })],
+      stops: [stop({ timing: 'after', timingRef: 'e9' })],
+    });
+    expect(messages(gradeInterpret(labelled, { stops: { refStartTime: '10:00' } }))).toEqual([
+      '立寄りの前後の指定が指す用事が 10:00 でない（無い用事）',
+    ]);
+  });
+
+  it('修正（current あり）：ID はいまの計画の用事（返されていなくてもよい）。番号は、新しく足した用事だけ', () => {
+    const current = {
+      errands: [
+        { id: 'e1', startTime: '10:00' },
+        { id: 'e2', startTime: '14:00' },
+      ],
+    };
+    const revised = (timingRef: string, parts: Partial<Interpretation> = {}) =>
+      messages(
+        gradeInterpret(
+          intent({ stops: [stop({ timing: 'after', timingRef })], ...parts }),
+          { stops: { refStartTime: '14:00' } },
+          current,
+        ),
+      );
+    // 変えない用事は返ってこない：current の開始で比べる
+    expect(revised('e2')).toEqual([]);
+    expect(revised('e1')).toEqual(['立寄りの前後の指定が指す用事が 14:00 でない（10:00）']);
+    // 返された用事の開始が変わっていれば、その値
+    expect(revised('e1', { errands: [errand({ id: 'e1', startTime: '14:00' })] })).toEqual([]);
+    // 取りやめた用事・知らない ID は、無い用事
+    expect(revised('e2', { removedIds: ['e2'] })).toEqual([
+      '立寄りの前後の指定が指す用事が 14:00 でない（無い用事）',
+    ]);
+    expect(revised('e9')).toEqual(['立寄りの前後の指定が指す用事が 14:00 でない（無い用事）']);
+    // 番号：既存の用事は指せない。新しく足した用事（id が null）は指せる
+    expect(revised('1', { errands: [errand({ id: 'e2', startTime: '14:00' })] })).toEqual([
+      '立寄りの前後の指定が指す用事が 14:00 でない（無い用事）',
+    ]);
+    expect(
+      revised('2', {
+        errands: [errand({ id: 'e1', startTime: '10:00' }), errand({ startTime: '14:00' })],
+      }),
+    ).toEqual([]);
+  });
+
+  it('期待値に書いていなければ、確かめない', () => {
+    const actual = intent({ errands, stops: [stop({ timing: 'after', timingRef: '9' })] });
+    expect(gradeInterpret(actual, { stops: { timing: 'after' } })).toEqual([]);
+  });
+});
+
 describe('gradeDecide', () => {
   const data = decideData(
     intent({
@@ -390,33 +484,79 @@ describe('評価データ（cases.ts）', () => {
     expect(quality.filter((c) => c.decide)).toHaveLength(5);
   });
 
-  it('総合試験項目書に無い追加の文例（EX-）は、期待値をすべて仮にする（合否に入れない）。動作確認では流さない', () => {
+  it('総合試験項目書に無い追加の文例（EX-）は、読み取りの期待値をすべて仮にする（合否に入れない）。動作確認では流さない', () => {
     const extra = CASES.filter((c) => !/^(P\d|ST-|PT-)/.test(c.id));
-    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2', 'EX-3', 'EX-4']);
+    expect(extra.map((c) => c.id)).toEqual(['EX-1', 'EX-2', 'EX-3', 'EX-4', 'EX-5']);
     for (const c of extra) {
       expect(c.set, c.id).toBe('quality');
       expect(c.smoke, c.id).toBeUndefined();
       expect(c.interpret?.provisional, c.id).toBe(true);
-      if (c.decide) expect(c.decide.provisional, c.id).toBe(true);
     }
+    // 判断の期待値は、プログラムが候補を絞って決めるもの（どの用事の前後か）だけ。仮にしない
+    expect(extra.filter((c) => c.decide).map((c) => [c.id, c.decide?.provisional])).toEqual([
+      ['EX-1', undefined],
+      ['EX-5', undefined],
+    ]);
   });
 
-  it('EX-1（用事2件の間の立寄り）：最初の用事の後を選べば問題なし。最後の用事の後・帰宅の前は、向きが合っていても場所の問題にする', () => {
+  it('EX-1（用事2件の間の立寄り）：判断に渡す候補は、歯医者（e1）の近くだけ。どれを・どちらの前後で選んでも、歯医者の後になる', () => {
     const { reference, expect: want } = CASES.find((c) => c.id === 'EX-1')!.decide!;
     const data = decideData(reference, { now: FIXED_NOW });
-    expect([...new Set(data.candidates.map((c) => c.anchor))]).toEqual(['home', 'e1', 'e2']);
+    // 絞る前の番号のまま（自宅 c1〜c3、歯医者 c4〜c6、飲み会 c7〜c9 のうち、歯医者の近くだけ）
+    expect(data.candidates.map((c) => `${c.candidate}/${c.anchor}`)).toEqual([
+      'c4/e1',
+      'c5/e1',
+      'c6/e1',
+    ]);
+    // 判断に渡す立寄りの項目は、増やしていない（どの用事の前後かは渡さない）
+    expect(Object.keys(data.stops[0]!).sort()).toEqual(
+      ['category', 'chain', 'id', 'perishable', 'timing'].sort(),
+    );
     const slots = SLOT_IDS.map((slot) => ({ slot, decision: '問題なし' }));
-    const graded = (anchor: string, when: 'before' | 'after') => {
-      const candidate = data.candidates.find((c) => c.anchor === anchor)!.candidate;
+    const graded = (candidate: string, when: 'before' | 'after') => {
       const output = { slots, stopovers: [{ stopId: 's1', candidate, when }] };
-      // 本番と同じ検証（前後の向きだけを確かめる）を通してから採点する
       return messages(gradeDecide(settleDecisions(output, data), data, want));
     };
-    expect(graded('e1', 'after')).toEqual([]);
+    expect(graded('c4', 'after')).toEqual([]);
     // 歯医者の前に置かれたら、同じ店のまま、後に替わる
-    expect(graded('e1', 'before')).toEqual([]);
-    expect(graded('e2', 'after')).toEqual(['立寄り s1 の場所が e1 の近くでない（e2）']);
-    expect(graded('home', 'after')).toEqual(['立寄り s1 の場所が e1 の近くでない（home）']);
+    expect(graded('c5', 'before')).toEqual([]);
+    // 絞る前にはあった候補（飲み会の近く・自宅の近く）は、候補に無い番号として、形の問題になる
+    expect(graded('c7', 'after')).toContain('候補に無い番号を選んでいる');
+    expect(graded('c1', 'after')).toContain('候補に無い番号を選んでいる');
+  });
+
+  it('EX-5（用事3件）：最初でも最後でもない用事を指す立寄りには、その用事の近くの候補を足して、そこだけに絞る', () => {
+    const { reference } = CASES.find((c) => c.id === 'EX-5')!.decide!;
+    const data = decideData(reference, { now: FIXED_NOW });
+    expect(data.candidates.map((c) => `${c.candidate}/${c.anchor}`)).toEqual([
+      'c10/e2',
+      'c11/e2',
+      'c12/e2',
+    ]);
+    // 指定が無ければ（timingRef が null）、いままでどおり：自宅・最初の用事・最後の用事
+    const plain = decideData(
+      { ...reference, stops: reference.stops.map((s) => ({ ...s, timingRef: null })) },
+      { now: FIXED_NOW },
+    );
+    expect([...new Set(plain.candidates.map((c) => c.anchor))]).toEqual(['home', 'e1', 'e3']);
+    expect(plain.candidates).toHaveLength(9);
+  });
+
+  it('decideData：最後の用事の後・最初の用事の前を指すときは自宅の近くも残す。用事が1件・知らない番号なら絞らない', () => {
+    const two = [errand({ startTime: '10:00' }), errand({ startTime: '19:00' })];
+    const anchorsOf = (errands: Errand[], parts: Parameters<typeof stop>[0]) => {
+      const data = decideData(intent({ errands, stops: [stop(parts)] }), { now: FIXED_NOW });
+      return [...new Set(data.candidates.map((c) => c.anchor))];
+    };
+    expect(anchorsOf(two, { timing: 'after', timingRef: '2' })).toEqual(['home', 'e2']);
+    expect(anchorsOf(two, { timing: 'before', timingRef: '1' })).toEqual(['home', 'e1']);
+    expect(anchorsOf(two, { timing: 'before', timingRef: '2' })).toEqual(['e2']);
+    // 修正のときの形（用事の ID）
+    expect(anchorsOf(two, { timing: 'after', timingRef: 'e1' })).toEqual(['e1']);
+    // 絞らない：用事が1件、範囲外の番号、前後の指定なし
+    expect(anchorsOf([two[0]!], { timing: 'after', timingRef: '1' })).toEqual(['home', 'e1']);
+    expect(anchorsOf(two, { timing: 'after', timingRef: '3' })).toEqual(['home', 'e1', 'e2']);
+    expect(anchorsOf(two, { timing: null, timingRef: '1' })).toEqual(['home', 'e1', 'e2']);
   });
 
   it('動作確認で流すのは、想定入力3種・品質5件・差分1件・インジェクション3件', () => {
@@ -513,7 +653,8 @@ describe('評価データ（cases.ts）', () => {
         }
       }
     }
-    expect(checked).toEqual(['ST-124', 'ST-127']);
+    // ST-125 は生鮮品＋「その前に」（指定を優先する）。EX-1・EX-5 は、どの用事の前後か（候補を絞る）
+    expect(checked).toEqual(['ST-124', 'ST-125', 'ST-127', 'EX-1', 'EX-5']);
   });
 
   it('判断の候補を置く場所は、本番と同じ：自宅・最初の用事・最後の用事（開始の順）。用事が1件以下なら、いままでと同じ番号', () => {

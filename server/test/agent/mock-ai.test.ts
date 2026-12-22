@@ -157,6 +157,10 @@ describe('モックの AI・地図・乗換で計画を作る', () => {
       purchaseItems: first.purchaseItems,
     });
     expect(revised.draft.stops.map((s) => s.timing)).toEqual(['after']);
+    // モックは「どの用事の前後か」を読まない（項目は null で返し、出力のスキーマを通る）
+    for (const outcome of [after, before, none, first, revised]) {
+      expect(outcome.draft.stops.some((s) => 'timingErrandId' in s)).toBe(false);
+    }
   });
 
   it('外出と関係のない入力・対象外の日は 400 にする', async () => {
