@@ -229,7 +229,8 @@ export function planTasks(settings: Pick<Settings, 'mode' | 'runs' | 'cases'>): 
         call: call(interpretCall({ now: FIXED_NOW, ...interpret.input })),
         provisional: interpret.provisional,
         normalize: (output) => normalizeInterpretation(output as Interpretation),
-        grade: (output) => gradeInterpret(output as Interpretation, interpret.expect),
+        grade: (output) =>
+          gradeInterpret(output as Interpretation, interpret.expect, interpret.input.current),
       });
     }
     if (decide) {
