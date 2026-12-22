@@ -66,6 +66,7 @@ import {
   normalizeInterpretation,
   normalizePatch,
   settleStopover,
+  targetAnchors,
   targetOptions,
 } from './normalize.js';
 import { decideCall, interpretCall, patchCall } from './prompts.js';
@@ -521,7 +522,28 @@ async function advance(
         .filter((e) => e !== first && e !== last && aimedAt(e).length > 0)
         .flatMap((e) => anchorOf(e).map((anchor) => ({ ...anchor, only: aimedAt(e) }))),
     ];
-    const found = await findStores(deps.maps, stops, anchors, {
+    // 用事を指す立寄りは、その用事のすぐ前後に寄れる店を、ポイント優先・件数の制限より先に探す
+    const searched = stops.map((stop) => {
+      const target = targets.get(stop.id);
+      return {
+        id: stop.id,
+        category: stop.category,
+        chain: stop.chain,
+        ...(target &&
+          stop.timing && {
+            prefer: {
+              timing: stop.timing,
+              anchors: targetAnchors({
+                timing: stop.timing,
+                targetId: target.id,
+                firstId: first?.id,
+                lastId: last?.id,
+              }),
+            },
+          }),
+      };
+    });
+    const found = await findStores(deps.maps, searched, anchors, {
       programs: ctx.programs,
       pointsFirst: priority === 'points',
     });

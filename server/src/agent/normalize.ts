@@ -114,13 +114,22 @@ export function targetOptions<C extends StopoverOption>(args: {
   firstId?: string;
   lastId?: string;
 }): C[] {
-  const { timing, targetId, candidates } = args;
-  const edgeId = timing === 'after' ? args.lastId : args.firstId;
-  return candidates.filter(
-    (c) =>
-      c.when.includes(timing) &&
-      (c.anchor === targetId || (c.anchor === 'home' && targetId === edgeId)),
-  );
+  const anchors = targetAnchors(args);
+  return args.candidates.filter((c) => c.when.includes(args.timing) && anchors.includes(c.anchor));
+}
+
+/**
+ * 前後の指定が指す用事（targetId）の、すぐ前後として扱う置き場所：その用事と、同じ区間になるときの自宅
+ * （最後の用事の後、最初の用事の前）。店の検索（findStores の prefer）と targetOptions が、同じ決まりを使う
+ */
+export function targetAnchors(args: {
+  timing: 'before' | 'after';
+  targetId: string;
+  firstId?: string;
+  lastId?: string;
+}): string[] {
+  const edgeId = args.timing === 'after' ? args.lastId : args.firstId;
+  return args.targetId === edgeId ? [args.targetId, 'home'] : [args.targetId];
 }
 
 export interface SettledStopover<C extends StopoverOption> {

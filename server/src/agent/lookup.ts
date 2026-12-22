@@ -64,6 +64,20 @@ export interface StoreAnchor {
   only?: readonly string[];
 }
 
+/** 店を探す立寄り */
+export interface StoreStop {
+  id: string;
+  category: StoreCategory;
+  chain?: string | null;
+  /**
+   * 先に探す置き方（前後の指定が、用事を指している立寄り）：この置き場所（anchors）に、この向き（timing）で
+   * 寄れる店があれば、その中からだけ候補を作る。ポイント優先・場所ごとの件数（3件）より先に絞るので、
+   * ほかの場所にポイントの対象の店があっても、近い3件がその向きで寄れなくても、ここに寄れる店は落ちない。
+   * 1件も無ければ、いままでどおり、すべての置き場所から候補を作る
+   */
+  prefer?: { timing: 'before' | 'after'; anchors: readonly string[] };
+}
+
 export interface StoreCandidate {
   stopId: string;
   /** 立寄りの中での番号（c1, c2…）。AI にはこの番号で選ばせる */
@@ -101,13 +115,14 @@ export interface StoreSearchOptions {
 /**
  * 立寄りごとに、置ける場所の近く（1km 以内）の店を探す。場所ごとに近い順で3件まで。
  * only の付いた場所は、そこに書かれた立寄りでだけ探す（ほかの立寄りの検索・候補の番号は変わらない）。
+ * prefer の付いた立寄りは、その置き方で寄れる店があれば、その中からだけ候補を作る（検索の回数は変わらない）。
  * その時刻に営業していない店は候補にしない。営業時間が分からない店は、営業を確かめられた店が
  * 1件も無い立寄りでだけ候補にする（hoursUnknown。計画に入れたら、注意で確認を促す）。
  * 検索に失敗した立寄りは failedStopIds に入れる（計画は、立寄りなしで続ける）
  */
 export async function findStores(
   maps: GoogleMapsClient,
-  stops: readonly { id: string; category: StoreCategory; chain?: string | null }[],
+  stops: readonly StoreStop[],
   anchors: readonly StoreAnchor[],
   options: StoreSearchOptions,
 ): Promise<{
@@ -187,7 +202,13 @@ export async function findStores(
       });
       // 営業を確かめられた店があれば、それだけを使う
       const open = all.filter((c) => !c.hoursUnknown);
-      const found = open.length > 0 ? open : all;
+      const usable = open.length > 0 ? open : all;
+      // 先に探す置き方（prefer）に合う店があれば、その中だけで、ポイント優先・件数の絞り込みをする
+      const { prefer } = stop;
+      const aimed = prefer
+        ? usable.filter((c) => prefer.anchors.includes(c.anchor) && c.when.includes(prefer.timing))
+        : [];
+      const found = aimed.length > 0 ? aimed : usable;
       const targets = found.filter((c) => c.store.pointProgramCode);
       const pool = options.pointsFirst && targets.length > 0 ? targets : found;
       return places
