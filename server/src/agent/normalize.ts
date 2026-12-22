@@ -51,8 +51,9 @@ const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);
 
 /**
- * 読み取り・修正（AI①）の出力を整える：1か所に決まらない呼び方の場所を、固有の場所として扱わない。
- * 固有（true）のままだと、検索の先頭の結果を確認なしで使ってしまう
+ * 読み取り・修正（AI①）の出力を整える：
+ * - 1か所に決まらない呼び方の場所を、固有の場所として扱わない。固有（true）のままだと、検索の先頭の結果を確認なしで使ってしまう
+ * - 前後の指定（timing）が無い立寄りの「どの用事の前後か」（timingRef）は、消す（前後が分からなければ、使いようがない）
  */
 export function normalizeInterpretation(intent: Interpretation): Interpretation {
   return {
@@ -61,6 +62,9 @@ export function normalizeInterpretation(intent: Interpretation): Interpretation 
       ...e,
       placeIsSpecific: specificOf(e.place, e.placeIsSpecific),
     })),
+    stops: intent.stops.map((s) =>
+      s.timing === null && s.timingRef !== null ? { ...s, timingRef: null } : s,
+    ),
   };
 }
 

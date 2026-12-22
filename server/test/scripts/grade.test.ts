@@ -50,6 +50,7 @@ const stop = (
   chain: null,
   perishable: false,
   timing: null,
+  timingRef: null,
   items: [],
   ...parts,
 });

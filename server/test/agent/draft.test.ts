@@ -7,6 +7,8 @@ import {
   assumptionsOf,
   createDraft,
   eventPlace,
+  refToErrandId,
+  removeFromDraft,
   needsSelection,
   nextPending,
   reconcile,
@@ -75,6 +77,63 @@ describe('createDraft', () => {
     );
     expect(draft.stops.map((s) => s.timing)).toEqual(['after', 'before', undefined]);
     expect('timing' in draft.stops[2]!).toBe(false);
+  });
+
+  it('refToErrandId：番号は並びの ID、ID の形は知っている用事だけ。それ以外は undefined', () => {
+    const ids = ['e1', '', 'e5'];
+    const known = new Set(['e1', 'e5', 'e7']);
+    expect(refToErrandId('1', ids, known)).toBe('e1');
+    expect(refToErrandId('3', ids, known)).toBe('e5');
+    // 取りやめた用事（空文字）・範囲外の番号・0
+    expect(refToErrandId('2', ids, known)).toBeUndefined();
+    expect(refToErrandId('4', ids, known)).toBeUndefined();
+    expect(refToErrandId('0', ids, known)).toBeUndefined();
+    // 並びに無くても、下書きにある用事の ID なら使う。知らない ID は使わない
+    expect(refToErrandId('e7', ids, known)).toBe('e7');
+    expect(refToErrandId('e9', ids, known)).toBeUndefined();
+    expect(refToErrandId(null, ids, known)).toBeUndefined();
+  });
+
+  it('どの用事の前後か（timingRef）：番号を用事の ID にして、下書きに入れる。前後の指定が無ければ入れない', () => {
+    const draft = draftOf(
+      intent({
+        errands: [errand({ title: '歯医者', startTime: '10:00' }), errand({ startTime: '19:00' })],
+        stops: [
+          { ...stop(), timing: 'after', timingRef: '1' },
+          { ...stop('drugstore'), timing: 'before', timingRef: '2' },
+          // 範囲外の番号・前後の指定なし・指定なし
+          { ...stop('bakery'), timing: 'after', timingRef: '3' },
+          { ...stop('home_center'), timing: null, timingRef: '1' },
+          { ...stop('convenience'), timing: 'after', timingRef: null },
+        ],
+      }),
+      // 予定は、入力の用事のあとに並ぶ（番号は、入力の用事だけを指す）
+      [event('c1', '15:00', '16:00')],
+    );
+    expect(draft.errands.map((e) => [e.id, e.source])).toEqual([
+      ['e1', 'input'],
+      ['e2', 'input'],
+      ['e3', 'calendar'],
+    ]);
+    expect(draft.stops.map((s) => s.timingErrandId)).toEqual([
+      'e1',
+      'e2',
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect('timingErrandId' in draft.stops[4]!).toBe(false);
+    // 新規でも、ID の形で返ってきたら、入力の用事の ID だけを使う（予定の ID は使わない）
+    const byId = draftOf(
+      intent({
+        stops: [
+          { ...stop(), timing: 'after', timingRef: 'e1' },
+          { ...stop('drugstore'), timing: 'after', timingRef: 'e2' },
+        ],
+      }),
+      [event('c1', '15:00', '16:00')],
+    );
+    expect(byId.stops.map((s) => s.timingErrandId)).toEqual(['e1', undefined]);
   });
 
   it('明日の計画は、明日の日付にする。終了が開始より前なら翌日', () => {
@@ -665,6 +724,89 @@ describe('applyRevision（修正の反映）', () => {
       ['drugstore', 'after'],
       ['bakery', 'before'],
       ['home_center', undefined],
+    ]);
+  });
+
+  it('どの用事の前後か：修正では、用事の ID・新しく足した用事の番号で書き換える。null は前の値のまま', () => {
+    const draft = draftOf(
+      intent({
+        errands: [errand({ startTime: '10:00' }), errand({ startTime: '19:00' })],
+        stops: [
+          { ...stop(), timing: 'after', timingRef: '1' },
+          { ...stop('drugstore'), timing: 'after', timingRef: '1' },
+          { ...stop('bakery'), timing: null },
+        ],
+      }),
+    );
+    const [first, second, third] = draft.stops.map((s) => s.id);
+    expect(draft.stops.map((s) => s.timingErrandId)).toEqual(['e1', 'e1', undefined]);
+    applyRevision(
+      draft,
+      intent({
+        // 並び：取りやめない既存の用事（e2）、新しい用事
+        errands: [
+          errand({ id: 'e2', startTime: '19:00' }),
+          errand({ title: '打ち合わせ', startTime: '15:00' }),
+        ],
+        stops: [
+          // いまの用事の ID で書き換える
+          { ...stop(), id: first, timing: 'after', timingRef: 'e2' },
+          // AI が写さなかった（null）ときは、消さない
+          { ...stop('drugstore'), id: second, timing: 'after', timingRef: null },
+          // 前後の指定が無い立寄りには、入れない
+          { ...stop('bakery'), id: third, timing: null, timingRef: 'e1' },
+          // 新しい立寄り：この修正で返した用事の番号（2 番目＝新しく足した用事）
+          { ...stop('home_center'), timing: 'before', timingRef: '2' },
+          // 知らない ID・範囲外の番号
+          { ...stop('convenience'), timing: 'before', timingRef: 'e99' },
+          { ...stop('other'), timing: 'before', timingRef: '9' },
+        ],
+      }),
+    );
+    const added = draft.errands.find((e) => e.title === '打ち合わせ')!.id;
+    expect(draft.stops.map((s) => [s.category, s.timing, s.timingErrandId])).toEqual([
+      ['supermarket', 'after', 'e2'],
+      ['drugstore', 'after', 'e1'],
+      ['bakery', undefined, undefined],
+      ['home_center', 'before', added],
+      ['convenience', 'before', undefined],
+      ['other', 'before', undefined],
+    ]);
+  });
+
+  it('指す用事を取りやめたら（修正・項目の削除）、「どの用事の前後か」は消え、前後の向きだけが残る', () => {
+    const make = () =>
+      draftOf(
+        intent({
+          errands: [errand({ startTime: '10:00' }), errand({ startTime: '19:00' })],
+          stops: [
+            { ...stop(), timing: 'after', timingRef: '1' },
+            { ...stop('drugstore'), timing: 'before', timingRef: '2' },
+          ],
+        }),
+      );
+    const revised = make();
+    // 取りやめる用事を指す番号・ID も、使わない
+    applyRevision(
+      revised,
+      intent({
+        errands: [errand({ id: 'e1' })],
+        stops: [{ ...stop('bakery'), timing: 'after', timingRef: '1' }],
+        removedIds: ['e1'],
+      }),
+    );
+    expect(revised.stops.map((s) => [s.timing, s.timingErrandId])).toEqual([
+      ['after', undefined],
+      ['before', 'e2'],
+      ['after', undefined],
+    ]);
+    expect('timingErrandId' in revised.stops[0]!).toBe(false);
+
+    const removed = make();
+    removeFromDraft(removed, new Set(['e2']));
+    expect(removed.stops.map((s) => [s.timing, s.timingErrandId])).toEqual([
+      ['after', 'e1'],
+      ['before', undefined],
     ]);
   });
 

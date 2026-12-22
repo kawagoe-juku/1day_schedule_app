@@ -264,6 +264,7 @@ export async function revisePlan(
   const stops = selectedStops(draft);
   const started = startedErrands(draft, now);
   const kept = (request.purchaseItems ?? []).filter((p) => stops.some((s) => s.id === p.sourceId));
+  const current = selectedErrands(draft);
   // 予定（カレンダー・ルーティン）は読み直さない
   const intent = normalizeInterpretation(
     await deps.ai.callTool(
@@ -274,7 +275,7 @@ export async function revisePlan(
         current: {
           date,
           mode: draft.mode,
-          errands: selectedErrands(draft).map((e) => ({
+          errands: current.map((e) => ({
             id: e.id,
             title: e.title,
             kind: e.kind,
@@ -283,12 +284,14 @@ export async function revisePlan(
             startTime: timeOf(e.start),
             endTime: timeOf(e.end),
           })),
-          stops: stops.map(({ id, category, chain, perishable, timing }) => ({
+          stops: stops.map(({ id, category, chain, perishable, timing, timingErrandId }) => ({
             id,
             category,
             chain: chain ?? null,
             perishable,
             timing: timing ?? null,
+            // どの用事の前後か：プログラムが振った用事の ID（いまの計画にある用事だけ）
+            timingRef: current.some((e) => e.id === timingErrandId) ? timingErrandId : null,
           })),
           purchaseItems: Object.fromEntries(kept.map((p) => [p.sourceId, p.items])),
         },

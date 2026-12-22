@@ -90,6 +90,7 @@ function stopsOf(text: string, memos: string[] = []) {
     chain: null,
     perishable: category === 'supermarket',
     timing: timingOf(text),
+    timingRef: null,
     items: list,
   }));
 }
@@ -159,7 +160,7 @@ function revise({ text, current }: InterpretInput) {
       if (text.includes(STORE_LABEL[stop.category]) || (items.length > 0 && left.length === 0)) {
         removedIds.push(stop.id);
       } else if (left.length < items.length) {
-        stops.push({ timing: null, ...stop, items: left });
+        stops.push({ timing: null, ...stop, timingRef: null, items: left });
       }
     }
     if (removedIds.length === 0 && stops.length === 0 && text.includes('買')) {
@@ -176,6 +177,7 @@ function revise({ text, current }: InterpretInput) {
         chain: null,
         perishable: false,
         timing: timingOf(text),
+        timingRef: null,
         items: ['買い物'],
       });
     }

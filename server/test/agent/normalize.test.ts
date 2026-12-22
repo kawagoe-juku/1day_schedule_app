@@ -8,7 +8,7 @@ import {
 import { Interpretation } from '../../src/agent/prompts.js';
 import { CASES } from '../../scripts/verify/cases.js';
 import { gradeInterpret, gradePatch } from '../../scripts/verify/grade.js';
-import { errand, intent } from '../helpers/agent-fakes.js';
+import { errand, intent, SUPERMARKET } from '../helpers/agent-fakes.js';
 
 const parsed = (errands: unknown[]) => Interpretation.parse(intent({ errands, stops: [] }));
 const caseOf = (id: string) => CASES.find((c) => c.id === id)!;
@@ -77,6 +77,24 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
   it('場所が無いのに固有の印が付いていたら、false にする', () => {
     const out = normalizeInterpretation(parsed([errand({ place: null, placeIsSpecific: true })]));
     expect(out.errands[0]?.placeIsSpecific).toBe(false);
+  });
+
+  it('前後の指定（timing）が無い立寄りの「どの用事の前後か」（timingRef）は、null にする。指定があれば、そのまま', () => {
+    const stops = [
+      { ...SUPERMARKET, timing: null, timingRef: '1' },
+      { ...SUPERMARKET, timing: 'after', timingRef: '1' },
+      { ...SUPERMARKET, timing: 'before', timingRef: 'e2' },
+      { ...SUPERMARKET, timing: 'after', timingRef: null },
+    ];
+    const out = normalizeInterpretation(Interpretation.parse(intent({ stops })));
+    expect(out.stops.map((s) => [s.timing, s.timingRef])).toEqual([
+      [null, null],
+      ['after', '1'],
+      ['before', 'e2'],
+      ['after', null],
+    ]);
+    // ほかの項目は変えない
+    expect(out.stops[0]).toMatchObject({ category: 'supermarket', items: ['カレーの食材'] });
   });
 
   it('Haiku 4.5 の実際の出力（ST-124：「駅前の内科」を固有と判定）が、期待値で問題 0 件になる', () => {

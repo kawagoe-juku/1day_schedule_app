@@ -84,6 +84,11 @@ export interface DraftStop {
   perishable: boolean;
   /** 入力文に書かれた、前後の指定（「その前に」＝before、「帰りに」＝after）。無ければ、書かれていない（以前の下書きにも無い） */
   timing?: 'before' | 'after';
+  /**
+   * 前後の指定（timing）が指す用事の ID（「歯医者のあと」の歯医者）。無ければ、どの用事かは書かれていない。
+   * 使うときに、その用事が選ばれているか・場所へ行く用事かを見る（外れていれば、指定なしとして扱う）
+   */
+  timingErrandId?: string;
   selected: boolean;
   /** 選んだ店（先頭）と替えの候補、置く場所 */
   options?: Store[];
@@ -164,6 +169,21 @@ export const eventPlace = (place?: string) =>
   (place && !ONLINE.test(place) && clip(place, 100)) || undefined;
 
 /**
+ * 読み取りの timingRef（どの用事の前後か）を、用事の ID にする。分からなければ undefined。
+ * 番号（"1"、"2"…）は ids（読み取りの errands と同じ並びの ID。取りやめたものは空文字）から、
+ * ID の形（"e1" など）は known（下書きにある用事の ID）にあるものだけを使う
+ */
+export function refToErrandId(
+  ref: string | null,
+  ids: readonly string[],
+  known: ReadonlySet<string>,
+): string | undefined {
+  if (!ref) return undefined;
+  if (/^\d+$/.test(ref)) return ids[Number(ref) - 1] || undefined;
+  return known.has(ref) ? ref : undefined;
+}
+
+/**
  * 読み取り（AI①）の結果と、その日の予定から、下書きを作る。
  * 入力と同じ予定（sameAs）は入力の用事にまとめ、残りの予定は用事として並べる
  */
@@ -216,6 +236,10 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
       selected: Date.parse(event.end) > now.getTime(),
     });
   }
+  // 立寄りの前後の指定が指す用事：読み取りの errands と同じ並び（errands の先頭から）の ID で決める
+  const inputIds = errands.slice(0, intent.errands.length).map((e) => e.id);
+  const target = (s: Interpretation['stops'][number]) =>
+    s.timing ? refToErrandId(s.timingRef, inputIds, new Set(inputIds)) : undefined;
   // 選べるのは5件まで（いま入力した用事を先に数え、残りを開始の早い順に）
   errands
     .filter((e) => e.selected)
@@ -228,14 +252,18 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
     date,
     mode: intent.mode ?? 'train',
     errands,
-    stops: intent.stops.map((s, index) => ({
-      id: `s${nextId++}`,
-      category: s.category,
-      chain: s.chain ?? undefined,
-      perishable: s.perishable,
-      ...(s.timing && { timing: s.timing }),
-      selected: index < MAX_STOPS,
-    })),
+    stops: intent.stops.map((s, index) => {
+      const timingErrandId = target(s);
+      return {
+        id: `s${nextId++}`,
+        category: s.category,
+        chain: s.chain ?? undefined,
+        perishable: s.perishable,
+        ...(s.timing && { timing: s.timing }),
+        ...(timingErrandId && { timingErrandId }),
+        selected: index < MAX_STOPS,
+      };
+    }),
     nextId,
     homeBetween: [],
     shoppingTime: intent.shoppingTime ?? undefined,
@@ -365,6 +393,10 @@ export function removeFromDraft(draft: Draft, ids: ReadonlySet<string>): void {
   const titles = draft.errands.filter((e) => ids.has(e.id)).map((e) => `「${e.title}」`);
   draft.errands = draft.errands.filter((e) => !ids.has(e.id));
   draft.stops = draft.stops.filter((s) => !ids.has(s.id));
+  // 外した用事を指していた「どの用事の前後か」は消す（前後の向きだけが残る）
+  for (const stop of draft.stops) {
+    if (stop.timingErrandId && ids.has(stop.timingErrandId)) delete stop.timingErrandId;
+  }
   draft.homeBetween = draft.homeBetween.filter((id) => !ids.has(id));
   draft.assumptions = draft.assumptions.filter((text) => !titles.some((t) => text.includes(t)));
 }
@@ -380,16 +412,24 @@ export function applyRevision(
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
   removeFromDraft(draft, removed);
+  // intent.errands と同じ並びの、反映後の用事の ID（取りやめたものは空文字）。立寄りの timingRef の番号を、これで ID にする
+  const errandIds: string[] = [];
   for (const e of intent.errands) {
-    if (e.id && removed.has(e.id)) continue;
+    if (e.id && removed.has(e.id)) {
+      errandIds.push('');
+      continue;
+    }
     const existing = draft.errands.find((x) => x.selected && x.id === e.id);
     if (existing) {
       // 予定（カレンダー・ルーティン）の件名は、利用者が登録したものを保つ
       if (existing.source === 'input') Object.assign(existing, { title: e.title, kind: e.kind });
       applyPatch(draft, existing.id, e);
+      errandIds.push(existing.id);
     } else {
+      const id = `e${draft.nextId++}`;
+      errandIds.push(id);
       draft.errands.push({
-        id: `e${draft.nextId++}`,
+        id,
         source: 'input',
         title: e.title,
         kind: e.kind,
@@ -400,20 +440,26 @@ export function applyRevision(
       });
     }
   }
+  const known = new Set(draft.errands.map((e) => e.id));
   const stopIds = intent.stops.map((s) => {
     if (s.id && removed.has(s.id)) return '';
-    // 前後の指定は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）
+    // 前後の指定と、それが指す用事は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）
+    const timingErrandId = refToErrandId(s.timingRef, errandIds, known);
     const values = {
       category: s.category,
       chain: s.chain ?? undefined,
       perishable: s.perishable,
       ...(s.timing && { timing: s.timing }),
+      ...(timingErrandId && { timingErrandId }),
     };
     const existing = draft.stops.find((x) => x.selected && x.id === s.id);
-    if (existing) return Object.assign(existing, values).id;
-    const id = `s${draft.nextId++}`;
-    draft.stops.push({ id, ...values, selected: true });
-    return id;
+    const stop: DraftStop = existing
+      ? Object.assign(existing, values)
+      : { id: `s${draft.nextId++}`, ...values, selected: true };
+    if (!existing) draft.stops.push(stop);
+    // 前後の指定が無い立寄りに、指す用事だけを持たせない
+    if (!stop.timing) delete stop.timingErrandId;
+    return stop.id;
   });
   draft.mode = intent.mode ?? draft.mode;
   if (intent.shoppingTime) draft.shoppingTime = intent.shoppingTime;

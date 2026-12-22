@@ -990,6 +990,12 @@ describe('revisePlan（修正）', () => {
     expect(timings('decide')?.stops).toMatchObject(expected);
     await revisePlan(deps, context(), saved(first), { instruction: '少し早めに出たい' });
     expect(timings('revise')?.current?.stops).toMatchObject(expected);
+    // どの用事の前後かは、修正の読み取りにだけ渡す（用事の ID。無ければ null）。判断には渡さない
+    expect(timings('revise')?.current?.stops).toMatchObject([
+      { timingRef: null },
+      { timingRef: null },
+    ]);
+    expect(JSON.stringify(timings('decide'))).not.toContain('timingRef');
     // 修正のあとの判断にも、同じ指定が渡る
     expect(timings('decide')?.stops).toMatchObject(expected);
     expect(calls.map((c) => c.operation)).toEqual(['interpret', 'decide', 'revise', 'decide']);

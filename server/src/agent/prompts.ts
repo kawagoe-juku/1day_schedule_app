@@ -90,6 +90,17 @@ const Stop = z.object({
    * ここで形の不一致にすると、計画の作成ごと失敗する）。ツールの定義では、必須の項目のまま
    */
   timing: z.enum(['before', 'after']).nullable().catch(null),
+  /**
+   * 前後の指定（timing）が、どの用事の前後かまで書かれているときの、その用事。
+   * 新規：errands の何番目か（"1"、"2"…）。修正：current の用事の id（"e1" など）でもよい。
+   * 利用者の文をそのまま通さないよう、この 2 つの形だけを受け、ほかは null（欠け・空文字も null）。
+   * timing と同じく補助の情報なので、形が違っても、計画の作成を失敗にしない
+   */
+  timingRef: z
+    .string()
+    .regex(/^(\d{1,2}|e\d{1,3})$/)
+    .nullable()
+    .catch(null),
   items: z.array(aiText(40)).transform((list) => list.filter((text) => text !== '').slice(0, 20)),
 });
 
@@ -173,6 +184,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 - category：日用品・薬は drugstore、食材は supermarket、工具・収納は home_center、食事は restaurant、パン屋は bakery。convenience は「コンビニ」と書かれたときだけ。どれにも当たらなければ other。
 - perishable：生鮮品・冷蔵品・冷凍品を含むなら true。
 - timing：買い物を用事の前に済ませると書かれていれば before（「その前に」「行きに」）、後なら after（「そのあと」「終わったら」「帰りに」）。書かれていなければ null。
+- timingRef：どの用事の前後かが分かるとき（「歯医者のあと」、用事のすぐ後に続く「そのあと」）、その用事が errands の何番目か（"1"、"2"）。分からなければ null。
 - date：today か tomorrow。それ以外の日（明後日、来週など）は other。日付が書かれていなければ today。
 - mode：移動手段の指定が無ければ train。
 - errands に入れるのは、text に書かれた用事だけです。events（その日にすでに入っている予定）は参考の情報で、errands には入れません。text の用事が events のどれかと同じ予定のときだけ、その用事の sameAs に events の id を入れます。
@@ -185,7 +197,7 @@ const INTERPRET_SYSTEM = `あなたは、外出の計画を作るための「読
 
 # 修正のとき（current があるとき）
 - text は、いまの計画（current）への修正指示です。指示で変える用事・立寄りだけを、id を付けて返します。変えないものは返しません（そのまま残ります）。
-- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類・timing）は current の値をそのまま入れます。
+- 返す用事・立寄りは、指示で変える項目だけを書き換え、ほかの項目（件名・場所・時刻・店の種類・timing・timingRef）は current の値をそのまま入れます。timingRef には、current の用事なら、その id（e1 など）を入れます。
 - 取りやめるものは、removedIds に id を入れます（errands・stops には入れません）。新しく加わるものは、id を null にして返します。
 - date と mode は、指示で変えるとき以外は current の値をそのまま返します。shoppingTime は、指示で出かける時刻を変えるときだけ入れます。
 - current.purchaseItems は、いま買う予定の品目です。品目が変わる立寄りだけを返し、items には、修正を反映したあとの品目をすべて入れます。品目が無くなる立寄りは、removedIds に入れます。`;

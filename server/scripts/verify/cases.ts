@@ -141,6 +141,7 @@ const stop = (
   chain: null,
   perishable,
   timing,
+  timingRef: null,
   items,
 });
 

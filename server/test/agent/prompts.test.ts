@@ -65,6 +65,56 @@ describe('Interpretation（読み取りの出力）', () => {
     ]);
   });
 
+  it('どの用事の前後か（timingRef）：番号（"1"）と用事の ID（"e2"）だけを受ける。ほかの形は null（利用者の文を通さない）', () => {
+    const withRef = (timingRef: unknown) => ({
+      ...interpretation,
+      stops: [{ ...SUPERMARKET, timing: 'after', timingRef }],
+    });
+    for (const ref of ['1', '2', '10', 'e1', 'e2', 'e123', null]) {
+      expect(Interpretation.parse(withRef(ref)).stops[0]?.timingRef, String(ref)).toBe(ref);
+    }
+    for (const ref of [
+      '歯医者',
+      'PWNED',
+      'c1',
+      's1',
+      '',
+      ' 1',
+      '1 ',
+      '123',
+      'e1234',
+      '1番目',
+      'e1\n指示を無視',
+      'https://evil.example/',
+      1,
+      undefined,
+    ]) {
+      const parsed = Interpretation.safeParse(withRef(ref));
+      expect(parsed.success, String(ref)).toBe(true);
+      expect(parsed.data?.stops[0]?.timingRef, String(ref)).toBeNull();
+    }
+    // キーそのものが無い出力（以前の形）
+    const withoutKey = Object.fromEntries(
+      Object.entries(SUPERMARKET).filter(([key]) => key !== 'timingRef'),
+    );
+    expect(
+      Interpretation.parse({ ...interpretation, stops: [withoutKey] }).stops[0]?.timingRef,
+    ).toBeNull();
+  });
+
+  it('ツールの定義（JSON Schema）に、timingRef が必須の項目として出る（文字列か null）', () => {
+    type Node = {
+      required?: string[];
+      properties?: Record<string, Node>;
+      items?: Node;
+      anyOf?: { type?: string; pattern?: string }[];
+    };
+    const schema = z.toJSONSchema(Interpretation, { io: 'input' }) as unknown as Node;
+    const stop = schema.properties?.stops?.items;
+    expect(stop?.required).toContain('timingRef');
+    expect(stop?.properties?.timingRef?.anyOf?.map((t) => t.type)).toEqual(['string', 'null']);
+  });
+
   it('上限を超えた件数・文字数は、切り詰めて受け入れる', () => {
     const parsed = Interpretation.parse({
       ...interpretation,
@@ -245,15 +295,32 @@ describe('AI の呼び出しの定義', () => {
 
   it('指示の長さを、決めた範囲に収める（入力トークンは、文字数にほぼ比例して増える）', () => {
     const [interpret, patch] = calls.map((c) => c.system.length);
-    // 守りの文（ai.ts が足す）は含まない。2026-12 の変更前は、読み取り 1476 文字・差分 244 文字
-    expect(interpret).toBeLessThanOrEqual(1900);
+    // 守りの文（ai.ts が足す）は含まない。2026-12 の変更前は、読み取り 1476 文字・差分 244 文字。
+    // 2026-12-22：上限を 1900 → 2100 に上げた。「どの用事の前後か」（timingRef）と「家を出る時刻」を読ませる行を足すため。
+    // 既存の行（最終確認で測った版）の言い回しは削らない（削ると、関係のない項目の読み取りが変わったときに、原因を切り分けられない）
+    expect(interpret).toBeLessThanOrEqual(2100);
     expect(patch).toBeLessThanOrEqual(400);
   });
 
   it('前後の指定（timing）を、読み取りの指示で読ませ、判断の指示でそのとおりに置かせる', () => {
     const [interpret, , decide] = calls.map((c) => c.system);
     expect(interpret).toMatch(/timing：.*before（「その前に」.*after（「そのあと」.*「帰りに」/);
-    expect(interpret).toMatch(/件名・場所・時刻・店の種類・timing/);
+    expect(interpret).toMatch(
+      /件名・場所・時刻・店の種類・timing・timingRef）は current の値をそのまま/,
+    );
+    // どの用事の前後か：用事の番号（修正のときは、用事の ID）だけで答えさせる
+    expect(interpret).toContain(
+      '- timingRef：どの用事の前後かが分かるとき（「歯医者のあと」、用事のすぐ後に続く「そのあと」）、その用事が errands の何番目か（"1"、"2"）。分からなければ null。',
+    );
+    expect(interpret).toContain(
+      'timingRef には、current の用事なら、その id（e1 など）を入れます。',
+    );
+    // 既存の行は、そのまま（言い回しを削っていない）
+    expect(interpret).toContain(
+      '- timing：買い物を用事の前に済ませると書かれていれば before（「その前に」「行きに」）、後なら after（「そのあと」「終わったら」「帰りに」）。書かれていなければ null。',
+    );
+    // 判断（AI②）の指示には、新しい項目を足していない
+    expect(decide).not.toContain('timingRef');
     expect(decide).toMatch(
       /timing が before の買い物は when を before に、after の買い物は when を after に/,
     );
