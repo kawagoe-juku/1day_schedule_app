@@ -151,8 +151,11 @@ export function gradeInterpret(actual: Interpretation, expect: InterpretExpect):
     }
   }
 
-  if (expect.shoppingTime !== undefined && actual.shoppingTime !== expect.shoppingTime) {
-    add('time', `出かける時刻が ${shown(expect.shoppingTime)} でない`);
+  if (expect.departureTime !== undefined && actual.departureTime !== expect.departureTime) {
+    add(
+      'time',
+      `家を出る時刻が ${shown(expect.departureTime)} でない（${shown(actual.departureTime)}）`,
+    );
   }
   if (expect.removedIds) {
     const got = [...new Set(actual.removedIds)].sort().join(',');

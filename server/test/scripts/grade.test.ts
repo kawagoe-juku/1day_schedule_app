@@ -38,7 +38,7 @@ const intent = (parts: Partial<Interpretation> = {}): Interpretation => ({
   errands: [],
   stops: [],
   removedIds: [],
-  shoppingTime: null,
+  departureTime: null,
   assumptions: [],
   ...parts,
 });
@@ -205,11 +205,16 @@ describe('gradeInterpret', () => {
     expect(gradeInterpret(intent(), { stops: { timing: 'after' } })).toEqual([]);
   });
 
-  it('出かける時刻・取りやめ（順不同）', () => {
-    const actual = intent({ shoppingTime: '10:00', removedIds: ['s1', 'e1'] });
-    expect(gradeInterpret(actual, { shoppingTime: '10:00', removedIds: ['e1', 's1'] })).toEqual([]);
+  it('家を出る時刻・取りやめ（順不同）', () => {
+    const actual = intent({ departureTime: '10:00', removedIds: ['s1', 'e1'] });
+    expect(gradeInterpret(actual, { departureTime: '10:00', removedIds: ['e1', 's1'] })).toEqual(
+      [],
+    );
+    expect(messages(gradeInterpret(actual, { departureTime: '09:00' }))).toEqual([
+      '家を出る時刻が 09:00 でない（10:00）',
+    ]);
     expect(
-      fields(gradeInterpret(actual, { rejected: true, shoppingTime: null, removedIds: ['e1'] })),
+      fields(gradeInterpret(actual, { rejected: true, departureTime: null, removedIds: ['e1'] })),
     ).toEqual(['other', 'time', 'other']);
   });
 

@@ -58,7 +58,8 @@ export interface InterpretExpect {
     itemsInclude?: string[][];
     itemsMin?: number;
   };
-  shoppingTime?: string | null;
+  /** 家を出る時刻（null は「書かれていない」） */
+  departureTime?: string | null;
   /** 修正のとき（順不同で一致） */
   removedIds?: string[];
 }
@@ -121,7 +122,7 @@ const reference = (parts: Partial<Interpretation>): Interpretation => ({
   errands: [],
   stops: [],
   removedIds: [],
-  shoppingTime: null,
+  departureTime: null,
   assumptions: [],
   ...parts,
 });

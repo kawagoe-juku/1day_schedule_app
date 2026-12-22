@@ -74,6 +74,11 @@ export interface DraftErrand {
   end?: string;
   /** 仮定で埋めた項目 */
   assumed: Missing[];
+  /**
+   * 開始・終了は、家を出る時刻（Draft.shoppingTime）から計算したもの（「9時に家を出て病院に行く」）。
+   * 作り直すたびに計算し直す。開始の時刻を指定されたら消す（ふつうの用事に戻る）
+   */
+  fromDeparture?: true;
   selected: boolean;
 }
 
@@ -118,6 +123,10 @@ export interface Draft {
   stops: DraftStop[];
   /** 「いったん帰宅する」を選んだ空き（前の用事の ID） */
   homeBetween: string[];
+  /**
+   * 家を出る時刻（HH:mm。読み取りの departureTime）。使うのは、買い物だけの外出と、
+   * 出発から開始を決める用事（floatingErrand）があるとき。項目名は、保存済みの下書きに合わせて、以前のまま
+   */
   shoppingTime?: string;
   /** AI が読み取りで書いた仮定の文（不足を埋めた仮定は、用事の assumed から作る） */
   assumptions: string[];
@@ -266,7 +275,7 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
     }),
     nextId,
     homeBetween: [],
-    shoppingTime: intent.shoppingTime ?? undefined,
+    shoppingTime: intent.departureTime ?? undefined,
     assumptions: intent.assumptions,
   };
 }
@@ -358,6 +367,8 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
     : (patch.endTime && endAt(draft.date, patch.endTime, start)) || errand.end;
   if (newEnd !== errand.end) changes.end = newEnd;
   Object.assign(errand, changes);
+  // 開始を指定されたら、出発の時刻から決める用事ではなくなる
+  if (changes.start) delete errand.fromDeparture;
   if (errand.original) Object.assign(errand.original, changes);
   // 開始が終了より後になったら、終了は聞き直す
   const reversed = errand.start && errand.end && Date.parse(errand.end) <= Date.parse(errand.start);
@@ -469,7 +480,7 @@ export function applyRevision(
     return stop.id;
   });
   draft.mode = intent.mode ?? draft.mode;
-  if (intent.shoppingTime) draft.shoppingTime = intent.shoppingTime;
+  if (intent.departureTime) draft.shoppingTime = intent.departureTime;
   draft.assumptions = [...new Set([...draft.assumptions, ...intent.assumptions])];
 
   draft.homeBetween = validGaps(draft, draft.homeBetween);
@@ -506,8 +517,52 @@ export function setSpot(errand: DraftErrand, spot: Spot, home: LatLng): void {
   if (distanceMeters(home, spot.location) <= 100) errand.at = 'home';
 }
 
-/** 用事に足りない項目。当日の入力の用事で、開始が過ぎているものは、開始を聞き直す */
-function missingOf(errand: DraftErrand, now: Date): Missing[] {
+/**
+ * 出発の時刻から開始を決める用事（無ければ undefined）：家を出る時刻の指定（shoppingTime）があり、
+ * 場所へ行く用事のうち「開始が無い、または前回も出発から決めた（fromDeparture）」ものがちょうど1件で、
+ * ほかの選ばれた用事が、すべて出発の時刻より後に始まる。
+ * 当てはまらなければ、いままでどおり（開始の無い用事は質問し、開始のある用事へは逆算する）
+ */
+export function floatingErrand(draft: Draft): DraftErrand | undefined {
+  if (!draft.shoppingTime) return undefined;
+  const errands = selectedErrands(draft);
+  const open = errands.filter((e) => e.at === 'place' && (!e.start || e.fromDeparture));
+  const [floating] = open;
+  if (!floating || open.length !== 1) return undefined;
+  const departure = Date.parse(atTime(draft.date, draft.shoppingTime));
+  const later = (e: DraftErrand) => e.start !== undefined && Date.parse(e.start) > departure;
+  return errands.every((e) => e === floating || later(e)) ? floating : undefined;
+}
+
+/**
+ * 出発の時刻から決める用事に、開始（＝到着の見込み）と終了を入れる。
+ * 所要時間は、前の開始・終了の長さを保つ。無ければ、答えてあった終了（開始より後のとき）まで、
+ * それも無ければ既定（食事 60 分・飲み会 2 時間・それ以外は 60 分で、仮定に出す）
+ */
+export function placeFloating(errand: DraftErrand, start: Date): void {
+  const end = errand.end === undefined ? undefined : Date.parse(errand.end);
+  let length =
+    end === undefined
+      ? undefined
+      : errand.start
+        ? end - Date.parse(errand.start)
+        : end - start.getTime();
+  if (length === undefined || length <= 0) {
+    const minutes = DURATION[errand.kind];
+    if (!minutes) errand.assumed = [...new Set([...errand.assumed, 'end' as const])];
+    length = (minutes ?? 60) * MINUTE;
+  }
+  errand.start = toIso(start);
+  errand.end = toIso(new Date(start.getTime() + length));
+  errand.fromDeparture = true;
+}
+
+/**
+ * 用事に足りない項目。当日の入力の用事で、開始が過ぎているものは、開始を聞き直す。
+ * floating（出発の時刻から開始を決める用事）は、開始・終了を不足にしない（場所だけを見る）
+ */
+function missingOf(errand: DraftErrand, now: Date, floating?: DraftErrand): Missing[] {
+  if (errand === floating) return errand.at === 'place' && !errand.spot ? ['place'] : [];
   const past =
     errand.source === 'input' &&
     !errand.assumed.includes('start') &&

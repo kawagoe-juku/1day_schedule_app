@@ -72,7 +72,7 @@ function toolInput(input: ConverseCommandInput, mark: string): unknown {
         ],
         stops: [],
         removedIds: [],
-        shoppingTime: null,
+        departureTime: null,
         assumptions: [],
       };
   }
