@@ -377,8 +377,11 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
     : (patch.endTime && endAt(draft.date, patch.endTime, start)) || errand.end;
   if (newEnd !== errand.end) changes.end = newEnd;
   Object.assign(errand, changes);
-  // 出発の時刻から決める用事に、終了の時刻を指定されたら、その終了は動かさない
-  if (errand.fromDeparture && patch.endTime && changes.end && !moved) errand.endFixed = true;
+  // 出発の時刻から決める用事に、終了の時刻を指定されたら、その終了は動かさない。
+  // 計算してあった終了と同じ時刻でも、指定されたら固定する（値が変わったかではなく、指定を受けたかで決める）
+  const endGiven =
+    !moved && !!patch.endTime && endAt(draft.date, patch.endTime, start) !== undefined;
+  if (errand.fromDeparture && endGiven) errand.endFixed = true;
   // 開始を指定されたら（計算した開始と同じ時刻でも）、出発の時刻から決める用事ではなくなる
   if (patch.startTime) {
     delete errand.fromDeparture;
@@ -392,8 +395,11 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
     delete errand.endFixed;
   }
   // 変えた項目（と、聞き直す終了）は、仮定ではなくなる。開始に合わせて動かしただけの終了は、仮定のまま
+  // 指定された終了（同じ時刻でも）は、仮定ではない
   const cleared = MISSING.filter(
-    (m) => (m in changes && !(m === 'end' && moved)) || (m === 'end' && reversed),
+    (m) =>
+      (m in changes && !(m === 'end' && moved)) ||
+      (m === 'end' && (reversed || errand.endFixed === true)),
   );
   errand.assumed = errand.assumed.filter((m) => !cleared.includes(m));
 }

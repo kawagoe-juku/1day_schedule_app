@@ -448,6 +448,35 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(target).not.toHaveProperty('endFixed');
   });
 
+  it('計算してあった終了と同じ時刻を指定されても、その終了を固定し、仮定から外す', () => {
+    const draft = leaving();
+    const target = draft.errands[0]!;
+    placeFloating(target, new Date(at('10:05')));
+    expect(target).toMatchObject({ end: at('11:05'), assumed: ['end'] });
+    // 修正「病院は 11:05 まで」：値は変わらないが、利用者の指定
+    applyRevision(
+      draft,
+      intent({ errands: [errand({ id: 'e1', startTime: null, endTime: '11:05' })], stops: [] }),
+    );
+    expect(target).toMatchObject({
+      start: at('10:05'),
+      end: at('11:05'),
+      endFixed: true,
+      fromDeparture: true,
+      assumed: [],
+    });
+    expect(assumptionsOf(draft)).toEqual([]);
+    // 開始を置き直しても、終了は動かない
+    placeFloating(target, new Date(at('10:30')));
+    expect(target).toMatchObject({ start: at('10:30'), end: at('11:05') });
+    // 終了が返らない修正では、固定しない
+    const other = leaving();
+    placeFloating(other.errands[0]!, new Date(at('10:05')));
+    applyRevision(other, intent({ errands: [errand({ id: 'e1', startTime: null })], stops: [] }));
+    expect(other.errands[0]).not.toHaveProperty('endFixed');
+    expect(other.errands[0]?.assumed).toEqual(['end']);
+  });
+
   it('開始の時刻を指定されたら（回答・修正）、ふつうの用事に戻る。開始を変えない差分では、戻らない', () => {
     const draft = leaving();
     const target = draft.errands[0]!;
