@@ -7,6 +7,7 @@
  * - 区間の中は「出発地 →（出発地側の立寄り）→ 主な移動 →（到着地側の立寄り）→ 到着地」
  * - ふつうは、用事の開始に間に合うよう、到着から逆算する。家を出る時刻が決まっていて、最初の用事の開始が
  *   決まっていないとき（fixedDeparture と floating）だけ、最初の区間を出発から順に組み、到着をその用事の開始にする
+ *   （終了は、開始＋元の長さ。終了の時刻が書かれていれば（fixedEnd）、その時刻のまま）
  * - うまくいかない区間（出発が過去・時間が足りない・店が営業時間外など）の取り直しは、全体で1巡だけ
  */
 import {
@@ -96,6 +97,10 @@ export interface ComposeErrand {
    * 組み立てが「開始＝到着、終了＝開始＋元の長さ」に置き直す（結果は、行動項目の時刻に出る）。1件まで
    */
   floating?: boolean;
+  /** floating の用事で、end は利用者が書いた時刻（「12時まで」）。開始を置き直しても、終了は動かさない */
+  fixedEnd?: boolean;
+  /** fixedEnd の用事に、終了以後に着いたときの長さ（分）。無ければ 60 */
+  fallbackMinutes?: number;
 }
 
 export interface ComposeStop {
@@ -684,7 +689,12 @@ export async function composePlan(given: ComposeInput, travel: Travel): Promise<
             ? {
                 ...e,
                 start: arrival,
-                end: new Date(arrival.getTime() + (e.end.getTime() - e.start.getTime())),
+                // 書かれた終了は、着くのがそれより前なら動かさない。それ以外は、長さを保つ
+                end: !e.fixedEnd
+                  ? new Date(arrival.getTime() + (e.end.getTime() - e.start.getTime()))
+                  : e.end > arrival
+                    ? e.end
+                    : add(arrival, e.fallbackMinutes ?? 60),
               }
             : e,
         ),
@@ -699,11 +709,11 @@ export async function composePlan(given: ComposeInput, travel: Travel): Promise<
   let result = review(built.routed, built.input, state, true);
   if (result.changed) {
     // 取り直しは1巡だけ。残り時間のうちに終わらなければ、概算に切り替える
-    const base = built.input;
+    // 置き直す前の入力から組み直す（書かれた終了を、1巡目の結果で上書きしない）
     built = await within(
       input.retryMs?.() ?? Infinity,
-      () => build(base, once),
-      () => build(base, rough),
+      () => build(given, once),
+      () => build(given, rough),
     );
     result = review(built.routed, built.input, state, false);
   }

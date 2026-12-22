@@ -40,6 +40,7 @@ import {
   assume,
   assumptionsOf,
   createDraft,
+  defaultMinutes,
   eventPlace,
   floatingErrand,
   MAX_QUESTIONS,
@@ -740,7 +741,12 @@ async function advance(
                 location: e.spot?.location,
                 start: new Date(e.start),
                 end: new Date(e.end),
-                ...(fixedDeparture && e === floating && { floating: true }),
+                ...(fixedDeparture &&
+                  e === floating && {
+                    floating: true,
+                    fixedEnd: e.endFixed === true,
+                    fallbackMinutes: defaultMinutes(e.kind),
+                  }),
               },
             ]
           : [],

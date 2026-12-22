@@ -1617,6 +1617,50 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     expect(removed.draft.errands[0]).toMatchObject({ start: at('10:30'), fromDeparture: true });
   });
 
+  it('書かれた終了（「12時まで」）は、概算と実際の移動時間が違っても、立寄りを足しても、動かさない', async () => {
+    const { deps } = setup({
+      interpret: leaving({ errands: [hospital({ endTime: '12:00' })] }),
+      revise: intent({
+        errands: [],
+        stops: [{ ...SUPERMARKET, perishable: false, timing: 'before' }],
+      }),
+    });
+    // 概算（外部 API を呼ばない）は 20 分、実際は 30 分
+    const uneven: PlannerDeps = {
+      ...deps,
+      travel: () => async (request) => ({
+        ...(await travel(request)),
+        ...(request.offline && request.mode === 'train' && { minutes: 20 }),
+      }),
+    };
+    const outcome = await startPlan(uneven, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('12:00')),
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({
+      start: at('10:30'),
+      end: at('12:00'),
+      endFixed: true,
+      fromDeparture: true,
+      assumed: [],
+    });
+    expect(outcome.assumptions).toEqual([]);
+
+    // 修正で、用事の前に立寄りを足す：開始は後ろにずれ、終了は 12:00 のまま
+    const revised = await revisePlan(uneven, context(), saved(outcome), {
+      instruction: '行きにスーパーに寄る',
+    });
+    expect(revised.status).toBe('completed');
+    const visit = itemOf(revised, 'e1')!;
+    expect(visit.start.getTime()).toBeGreaterThan(new Date(at('10:30')).getTime());
+    expect(visit.end).toEqual(new Date(at('12:00')));
+    expect(revised.draft.errands[0]).toMatchObject({ end: at('12:00'), endFixed: true });
+    expect(revised.assumptions).toEqual([]);
+  });
+
   it('修正で家を出る時刻を変えると、用事の開始・終了を計算し直す（所要時間は保つ）。計算した時刻は、読み取りに渡さない', async () => {
     const { outcome, calls } = await revise({
       errands: [hospital({ id: 'e1' })],

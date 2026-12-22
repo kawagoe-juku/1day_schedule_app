@@ -79,6 +79,11 @@ export interface DraftErrand {
    * 作り直すたびに計算し直す。開始の時刻を指定されたら消す（ふつうの用事に戻る）
    */
   fromDeparture?: true;
+  /**
+   * fromDeparture の用事で、終了は利用者が書いた時刻（「12時まで」）。出発から開始を決め直しても、動かさない
+   * （無ければ、開始に合わせて、所要時間を保って動かす）
+   */
+  endFixed?: true;
   selected: boolean;
 }
 
@@ -367,12 +372,20 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
     : (patch.endTime && endAt(draft.date, patch.endTime, start)) || errand.end;
   if (newEnd !== errand.end) changes.end = newEnd;
   Object.assign(errand, changes);
+  // 出発の時刻から決める用事に、終了の時刻を指定されたら、その終了は動かさない
+  if (errand.fromDeparture && patch.endTime && changes.end && !moved) errand.endFixed = true;
   // 開始を指定されたら（計算した開始と同じ時刻でも）、出発の時刻から決める用事ではなくなる
-  if (patch.startTime) delete errand.fromDeparture;
+  if (patch.startTime) {
+    delete errand.fromDeparture;
+    delete errand.endFixed;
+  }
   if (errand.original) Object.assign(errand.original, changes);
   // 開始が終了より後になったら、終了は聞き直す
   const reversed = errand.start && errand.end && Date.parse(errand.end) <= Date.parse(errand.start);
-  if (reversed) delete errand.end;
+  if (reversed) {
+    delete errand.end;
+    delete errand.endFixed;
+  }
   // 変えた項目（と、聞き直す終了）は、仮定ではなくなる。開始に合わせて動かしただけの終了は、仮定のまま
   const cleared = MISSING.filter(
     (m) => (m in changes && !(m === 'end' && moved)) || (m === 'end' && reversed),
@@ -534,26 +547,36 @@ export function floatingErrand(draft: Draft): DraftErrand | undefined {
   return errands.every((e) => e === floating || later(e)) ? floating : undefined;
 }
 
+/** 所要時間の既定（分）：食事 60 分・飲み会 2 時間・それ以外は 60 分 */
+export const defaultMinutes = (kind: DraftErrand['kind']): number => DURATION[kind] ?? 60;
+
 /**
  * 出発の時刻から決める用事に、開始（＝到着の見込み）と終了を入れる。
- * 所要時間は、前の開始・終了の長さを保つ。無ければ、答えてあった終了（開始より後のとき）まで、
- * それも無ければ既定（食事 60 分・飲み会 2 時間・それ以外は 60 分で、仮定に出す）
+ * - 終了の時刻が書かれている（開始が無く終了がある／endFixed）：着くのがそれより前なら、終了はそのまま。
+ *   着くのが終了以後なら、書かれた終了は使えないので、既定の長さにして、仮定に出す
+ * - それ以外：前の開始・終了の長さを保つ。無ければ既定の長さ（食事・飲み会のほかは、仮定に出す）
  */
 export function placeFloating(errand: DraftErrand, start: Date): void {
-  const end = errand.end === undefined ? undefined : Date.parse(errand.end);
-  let length =
-    end === undefined
-      ? undefined
-      : errand.start
-        ? end - Date.parse(errand.start)
-        : end - start.getTime();
-  if (length === undefined || length <= 0) {
-    const minutes = DURATION[errand.kind];
-    if (!minutes) errand.assumed = [...new Set([...errand.assumed, 'end' as const])];
-    length = (minutes ?? 60) * MINUTE;
+  const assumeEnd = () => {
+    errand.assumed = [...new Set([...errand.assumed, 'end' as const])];
+  };
+  // 初めて置く用事に、終了だけがある：利用者が書いた終了
+  if (!errand.start && errand.end) errand.endFixed = true;
+  let end: number;
+  if (errand.endFixed && errand.end && Date.parse(errand.end) > start.getTime()) {
+    end = Date.parse(errand.end);
+  } else if (errand.endFixed) {
+    delete errand.endFixed;
+    assumeEnd();
+    end = start.getTime() + defaultMinutes(errand.kind) * MINUTE;
+  } else if (errand.start && errand.end) {
+    end = start.getTime() + (Date.parse(errand.end) - Date.parse(errand.start));
+  } else {
+    if (!DURATION[errand.kind]) assumeEnd();
+    end = start.getTime() + defaultMinutes(errand.kind) * MINUTE;
   }
   errand.start = toIso(start);
-  errand.end = toIso(new Date(start.getTime() + length));
+  errand.end = toIso(new Date(end));
   errand.fromDeparture = true;
 }
 

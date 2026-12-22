@@ -1004,6 +1004,44 @@ describe('composePlan：家を出る時刻を固定する（出発から順に�
     expect(dropped.departure).toEqual(at('09:00'));
   });
 
+  it('書かれた終了（fixedEnd）は、到着が変わっても動かさない。到着が終了以後なら、fallbackMinutes の長さにする', async () => {
+    // 仮の開始 09:20（概算）・書かれた終了 11:00
+    const until = errand('e1', '09:20', '11:00', {
+      floating: true,
+      fixedEnd: true,
+      fallbackMinutes: 45,
+    });
+    const direct = await composePlan(leaving({ errands: [until] }), fakeTravel().travel);
+    expect(itemOf(direct.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('11:00') });
+    // 立寄りを挟んで、到着が 10:13 になっても、終了は 11:00
+    const viaStore = await composePlan(
+      leaving({ errands: [until], stops: [stop('s1', 'home', 'before', [store('店A', HOME)])] }),
+      fakeTravel().travel,
+    );
+    expect(itemOf(viaStore.items, 'e1')).toMatchObject({ start: at('10:13'), end: at('11:00') });
+    // 取り直し（閉まっている店を外す）のあとも、終了は 11:00
+    const retried = await composePlan(
+      leaving({
+        errands: [until],
+        stops: [stop('s1', 'home', 'before', [store('店A', HOME, 0.001, ['05:00', '06:00'])])],
+      }),
+      fakeTravel().travel,
+    );
+    expect(retried.droppedStopIds).toEqual(['s1']);
+    expect(itemOf(retried.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('11:00') });
+    // 到着が、書かれた終了以後：fallbackMinutes（無ければ 60 分）
+    const early = { ...until, end: at('09:30') };
+    const late = await composePlan(leaving({ errands: [early] }), fakeTravel().travel);
+    expect(itemOf(late.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('10:18') });
+    const bare = { ...early, fallbackMinutes: undefined };
+    const hour = await composePlan(leaving({ errands: [bare] }), fakeTravel().travel);
+    expect(itemOf(hour.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('10:33') });
+    // fixedEnd が無ければ、長さ（100 分）を保つ
+    const moving = { ...until, fixedEnd: false };
+    const kept = await composePlan(leaving({ errands: [moving] }), fakeTravel().travel);
+    expect(itemOf(kept.items, 'e1')).toMatchObject({ start: at('09:33'), end: at('11:13') });
+  });
+
   it('次の用事（開始が決まっている）への区間は、いままでどおり逆算する', async () => {
     const { travel, requests } = fakeTravel();
     const plan = await composePlan(
