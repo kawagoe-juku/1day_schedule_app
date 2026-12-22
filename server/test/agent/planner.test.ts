@@ -912,16 +912,25 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
     options: {
       stores?: NonNullable<Parameters<typeof fakeMaps>[0]>['stores'];
       selectedIds?: string[];
+      priority?: 'on_time' | 'points';
     } = {},
   ) {
     const { deps, calls, searches } = setup(answers, { places, stores: options.stores });
     const logs: Record<string, unknown>[] = [];
     const logging = { ...deps, log: (data: Record<string, unknown>) => logs.push(data) };
-    const first = await startPlan(logging, context(), INPUT);
+    // ポイント優先のときは、WAON を有効にしておく
+    const ctx =
+      options.priority === 'points'
+        ? context({
+            user: { ...context().user, priorityCondition: 'points' },
+            programs: ['waon'],
+          })
+        : context();
+    const first = await startPlan(logging, ctx, INPUT);
     expect(first.draft.pending?.kind).toBe('selection');
     const selectedIds =
       options.selectedIds ?? [...first.draft.errands, ...first.draft.stops].map((x) => x.id);
-    const outcome = await answerPlan(logging, context(), saved(first), { selectedIds });
+    const outcome = await answerPlan(logging, ctx, saved(first), { selectedIds });
     const sent = calls.findLast((c) => c.operation === 'decide')?.data as Sent;
     const order = outcome.composed?.items
       .filter((i) => i.itemType !== 'move')
@@ -937,7 +946,7 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
   it('用事2件（歯医者・そのあとドラッグストア・飲み会）：AI が飲み会の近くを選んでも、歯医者の後に寄る', async () => {
     const { outcome, sent, order, logs } = await plan({
       interpret: intent({ errands: [dentist, party], stops: [drugstore('after', '1')] }),
-      // 絞る前の番号で、飲み会（e2）の近くの候補（c3）を選ぶ
+      // 渡していない番号（絞る前なら、飲み会（e2）の近くの候補だった c3）を選ぶ
       decide: (data) => ({
         ...decide(data),
         stopovers: [{ stopId: 's3', candidate: 'c3', when: 'after' }],
@@ -952,12 +961,12 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
     });
     expect(order).toEqual(['自宅を出発', '歯医者', '立寄り', '飲み会', '帰宅']);
     expect(outcome.warnings).toEqual([]);
-    // 判断（AI②）に渡した候補は、歯医者の近くのものだけ（番号は、絞る前のまま）。項目は増やしていない
-    expect(sent.candidates).toMatchObject([{ stopId: 's3', candidate: 'c2', anchor: 'e1' }]);
+    // 判断（AI②）に渡した候補は、歯医者の近くのものだけ（店の検索の段階で絞るので、番号は c1 から）。項目は増やしていない
+    expect(sent.candidates).toMatchObject([{ stopId: 's3', candidate: 'c1', anchor: 'e1' }]);
     expect(JSON.stringify(sent)).not.toMatch(/timingRef|timingErrandId/);
     // 記録には、指定があったことと件数だけ（用事の ID・件名は出さない）
     expect(logs.at(-1)).toMatchObject({
-      stops: [{ id: 's3', candidates: 3, target: true, offered: 1, chosen: 'c3' }],
+      stops: [{ id: 's3', candidates: 1, target: true, offered: 1, chosen: 'c3' }],
     });
     expect(JSON.stringify(logs)).not.toMatch(/歯医者|e1/);
   });
@@ -1078,6 +1087,50 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
     expect(outcome.warnings).toEqual([
       '「ドラッグストア」は、「歯医者」の後に寄れる店が見つからなかったため、別の順番で寄る計画です',
     ]);
+  });
+
+  it('ポイント優先で、ほかの場所にだけ対象の店があっても、指す用事の後に寄れる店を落とさない', async () => {
+    // 対象の店（イオン）は、飲み会の近くにだけある。歯医者の近くは、対象でない店だけ
+    const { outcome, sent } = await plan(
+      { interpret: intent({ errands: [dentist, party], stops: [drugstore('after', '1')] }) },
+      {
+        priority: 'points',
+        stores: ({ near = HOME }) => [
+          {
+            placeId: `store-${near.lat}`,
+            name: near === PARTY ? 'イオン 新宿店' : 'ふつうの店',
+            location: { lat: near.lat + 0.001, lng: near.lng },
+            openingPeriods: allDay,
+          },
+        ],
+      },
+    );
+    expect(outcome.status).toBe('completed');
+    expect(anchorsOf(sent, 's3')).toEqual(['e1']);
+    expect(outcome.draft.stops[0]).toMatchObject({ anchor: 'e1', when: 'after' });
+    expect(outcome.warnings).toEqual([]);
+  });
+
+  it('指す用事の近くの、近い3件がその向きで寄れなくても、4件目が寄れれば、そこに寄る', async () => {
+    // 歯医者の近く：近い3件は、歯医者が終わる前（12:30）に閉まる。4件目だけ、終日開いている
+    const { outcome, sent } = await plan(
+      { interpret: intent({ errands: [dentist, party], stops: [drugstore('after', '1')] }) },
+      {
+        stores: ({ near = HOME }) =>
+          [1, 2, 3, 4].map((n) => ({
+            placeId: `store-${near.lat}-${n}`,
+            name: `店${n}`,
+            location: { lat: near.lat + 0.001 * n, lng: near.lng },
+            openingPeriods:
+              near === DENTIST && n < 4 ? [{ open: at('08:00'), close: at('12:30') }] : allDay,
+          })),
+      },
+    );
+    expect(outcome.status).toBe('completed');
+    expect(anchorsOf(sent, 's3')).toEqual(['e1']);
+    expect(outcome.draft.stops[0]).toMatchObject({ anchor: 'e1', when: 'after' });
+    expect(outcome.draft.stops[0]?.options?.[0]?.name).toBe('店4');
+    expect(outcome.warnings).toEqual([]);
   });
 
   it('生鮮品＋「歯医者のあと」：歯医者の後に置き、生鮮品の注意を出す', async () => {
@@ -1432,6 +1485,54 @@ describe('revisePlan（修正）', () => {
       details: [{ message: '計画に入れられる用事・立寄りがありません' }],
     });
     expect(plan.draft).toEqual(copy);
+  });
+});
+
+describe('removeItem（項目の削除）：残った立寄りの注意', () => {
+  const CAUTION = '「スーパー」は、ご指定のとおり用事の前に寄る計画です（生鮮品にご注意ください）';
+  const drugstore = { ...SUPERMARKET, category: 'drugstore', perishable: false, items: ['洗剤'] };
+
+  it('ほかの立寄りを削除しても（店と判断をそのまま使う）、残った立寄りの置き方の注意は、そのまま出す', async () => {
+    const { deps, calls, searches } = setup({
+      // 生鮮品を、書かれたとおり用事の前に寄る → 生鮮品の注意
+      interpret: intent({ stops: [{ ...SUPERMARKET, timing: 'before' }, drugstore] }),
+    });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.status).toBe('completed');
+    expect(outcome.warnings).toEqual([CAUTION]);
+    expect(outcome.draft.stops[0]).toMatchObject({ id: 's2', placementNote: CAUTION });
+    expect(outcome.draft.stops[1]).not.toHaveProperty('placementNote');
+
+    const before = { calls: calls.length, searches: searches.length };
+    const removed = await removeItem(deps, context(), saved(outcome), 's3');
+    // AI も店の検索も呼ばない（reuse）
+    expect([calls.length, searches.length]).toEqual([before.calls, before.searches]);
+    expect(removed.status).toBe('completed');
+    expect(removed.warnings).toEqual([CAUTION]);
+    expect(removed.draft.stops[0]).toMatchObject({ when: 'before', placementNote: CAUTION });
+
+    // 注意のある立寄りのほうを削除したら、注意は出ない
+    const other = await removeItem(deps, context(), saved(outcome), 's2');
+    expect(other.warnings).toEqual([]);
+  });
+
+  it('作り直して置き方が変わったら（修正）、前の注意は残らない', async () => {
+    const { deps } = setup({
+      interpret: intent({ stops: [{ ...SUPERMARKET, timing: 'before' }] }),
+      // 「帰りに寄る」：生鮮品を、帰宅の近くで買う → 注意は要らない
+      revise: intent({
+        errands: [],
+        stops: [{ ...SUPERMARKET, id: 's2', timing: 'after', items: [] }],
+      }),
+    });
+    const outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.warnings).toEqual([CAUTION]);
+    const revised = await revisePlan(deps, context(), saved(outcome), {
+      instruction: 'スーパーは帰りに寄る',
+    });
+    expect(revised.warnings).toEqual([]);
+    expect(revised.draft.stops[0]).toMatchObject({ when: 'after' });
+    expect(revised.draft.stops[0]).not.toHaveProperty('placementNote');
   });
 });
 

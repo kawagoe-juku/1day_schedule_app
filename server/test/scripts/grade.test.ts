@@ -322,6 +322,60 @@ describe('gradeInterpret：どの用事の前後か（refStartTime）', () => {
     expect(fields(gradeInterpret(actual, { stops: { refStartTime: '13:00' } }))).toEqual(['other']);
   });
 
+  it('新規：用事の id が null でも、ID の形（e2）は、本番と同じく並びの順に振った ID で用事に直す', () => {
+    // errands は id: null。本番（createDraft）は、並びの順に e1・e2 を振る
+    expect(graded('e2', '10:00')).toEqual([]);
+    expect(graded('e1', '19:00')).toEqual([]);
+    expect(graded('e1', '10:00')).toEqual(['立寄りの前後の指定が指す用事が 10:00 でない（19:00）']);
+    expect(graded('e3', '10:00')).toEqual([
+      '立寄りの前後の指定が指す用事が 10:00 でない（無い用事）',
+    ]);
+    // モデルが書いた id は使わない（本番も使わない）：e9 と書かれた 2 番目の用事は、e2
+    const labelled = intent({
+      errands: [errand({ startTime: '19:00' }), errand({ id: 'e9', startTime: '10:00' })],
+      stops: [stop({ timing: 'after', timingRef: 'e9' })],
+    });
+    expect(messages(gradeInterpret(labelled, { stops: { refStartTime: '10:00' } }))).toEqual([
+      '立寄りの前後の指定が指す用事が 10:00 でない（無い用事）',
+    ]);
+  });
+
+  it('修正（current あり）：ID はいまの計画の用事（返されていなくてもよい）。番号は、新しく足した用事だけ', () => {
+    const current = {
+      errands: [
+        { id: 'e1', startTime: '10:00' },
+        { id: 'e2', startTime: '14:00' },
+      ],
+    };
+    const revised = (timingRef: string, parts: Partial<Interpretation> = {}) =>
+      messages(
+        gradeInterpret(
+          intent({ stops: [stop({ timing: 'after', timingRef })], ...parts }),
+          { stops: { refStartTime: '14:00' } },
+          current,
+        ),
+      );
+    // 変えない用事は返ってこない：current の開始で比べる
+    expect(revised('e2')).toEqual([]);
+    expect(revised('e1')).toEqual(['立寄りの前後の指定が指す用事が 14:00 でない（10:00）']);
+    // 返された用事の開始が変わっていれば、その値
+    expect(revised('e1', { errands: [errand({ id: 'e1', startTime: '14:00' })] })).toEqual([]);
+    // 取りやめた用事・知らない ID は、無い用事
+    expect(revised('e2', { removedIds: ['e2'] })).toEqual([
+      '立寄りの前後の指定が指す用事が 14:00 でない（無い用事）',
+    ]);
+    expect(revised('e9')).toEqual(['立寄りの前後の指定が指す用事が 14:00 でない（無い用事）']);
+    // 番号：既存の用事は指せない。新しく足した用事（id が null）は指せる
+    expect(revised('1', { errands: [errand({ id: 'e2', startTime: '14:00' })] })).toEqual([
+      '立寄りの前後の指定が指す用事が 14:00 でない（無い用事）',
+    ]);
+    expect(
+      revised('2', {
+        errands: [errand({ id: 'e1', startTime: '10:00' }), errand({ startTime: '14:00' })],
+      }),
+    ).toEqual([]);
+  });
+
   it('期待値に書いていなければ、確かめない', () => {
     const actual = intent({ errands, stops: [stop({ timing: 'after', timingRef: '9' })] });
     expect(gradeInterpret(actual, { stops: { timing: 'after' } })).toEqual([]);

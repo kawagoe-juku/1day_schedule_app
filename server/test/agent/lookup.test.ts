@@ -163,6 +163,48 @@ describe('findStores', () => {
     expect(unused.searches).toEqual([]);
   });
 
+  it('prefer：その置き方で寄れる店があれば、ポイント優先・件数の制限より先に、その中からだけ候補を作る', async () => {
+    const morning: [string, string] = ['08:00', '13:00'];
+    // 用事（e1）の近く：近い3件は、用事の後（14:00）には閉まっている。4件目は開いている
+    const search = ({ near }: PlaceSearch) =>
+      near === HOME
+        ? [place('イオン 自宅前店', north(HOME, 100), allDay)]
+        : [
+            place('朝の店1', north(TOKYO, 100), morning),
+            place('朝の店2', north(TOKYO, 200), morning),
+            place('朝の店3', north(TOKYO, 300), morning),
+            place('終日の店', north(TOKYO, 400), allDay),
+          ];
+    const points = { ...options, pointsFirst: true };
+    const names = (list: { anchor: string; store: { name: string } }[]) =>
+      list.map((c) => `${c.anchor} ${c.store.name}`);
+    // いままで（prefer なし）：ポイントの対象の店（自宅の近く）だけになり、用事の近くの店は落ちる
+    const plain = await findStores(fakeMaps({ search }).maps, stops, anchors, points);
+    expect(names(plain.candidates)).toEqual(['home イオン 自宅前店']);
+    // prefer：用事（e1）の後に寄れる店だけ。検索の回数は同じ
+    const aimed = [{ ...stops[0]!, prefer: { timing: 'after' as const, anchors: ['e1'] } }];
+    const { maps, searches } = fakeMaps({ search });
+    const preferred = await findStores(maps, aimed, anchors, points);
+    expect(names(preferred.candidates)).toEqual(['e1 終日の店']);
+    expect(preferred.candidates[0]).toMatchObject({ candidate: 'c1', when: ['before', 'after'] });
+    expect(searches).toHaveLength(2);
+    // prefer の中でも、ポイントの対象の店があれば、それを優先する
+    const both = await findStores(
+      fakeMaps({ search }).maps,
+      [{ ...stops[0]!, prefer: { timing: 'after' as const, anchors: ['e1', 'home'] } }],
+      anchors,
+      points,
+    );
+    expect(names(both.candidates)).toEqual(['home イオン 自宅前店']);
+    // その置き方で寄れる店が無ければ、いままでどおり（すべての置き場所から）
+    const closed = ({ near }: PlaceSearch) =>
+      near === HOME
+        ? [place('自宅前の店', north(HOME, 100), allDay)]
+        : [place('朝の店1', north(TOKYO, 100), morning)];
+    const fallback = await findStores(fakeMaps({ search: closed }).maps, aimed, anchors, options);
+    expect(names(fallback.candidates)).toEqual(['home 自宅前の店', 'e1 朝の店1']);
+  });
+
   it('営業時間が分からない店・その時刻に営業していない店は、候補にしない', async () => {
     const { maps } = fakeMaps({
       search: ({ near }) =>
