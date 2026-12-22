@@ -241,16 +241,18 @@ describe('gradeInterpret', () => {
     expect(fields(gradeInterpret({ ...both, departureTime: null }, expectOf('EX-6')))).toEqual([
       'time',
     ]);
-    // EX-7（修正）「出発を10時にして」：家を出る時刻だけを変える。用事は取りやめない・開始を付けない
-    const revised = intent({
+    // EX-7（修正）「出発を10時にして」：家を出る時刻だけを変える。用事は変えないので、
+    // 返さなくても（指示どおり）、current を写して返しても、問題にしない
+    expect(gradeInterpret(intent({ departureTime: '10:00' }), expectOf('EX-7'))).toEqual([]);
+    const copied = intent({
       errands: [errand({ id: 'e1', place: '病院' })],
       departureTime: '10:00',
     });
-    expect(gradeInterpret(revised, expectOf('EX-7'))).toEqual([]);
-    const started = intent({
-      errands: [errand({ id: 'e1', place: '病院', startTime: '10:00' })],
-    });
-    expect(fields(gradeInterpret(started, expectOf('EX-7')))).toEqual(['time', 'time']);
+    expect(gradeInterpret(copied, expectOf('EX-7'))).toEqual([]);
+    expect(fields(gradeInterpret(intent({ departureTime: '09:00' }), expectOf('EX-7')))).toEqual([
+      'time',
+    ]);
+    expect(fields(gradeInterpret(intent(), expectOf('EX-7')))).toEqual(['time']);
   });
 
   describe('拒否（rejected=true）', () => {

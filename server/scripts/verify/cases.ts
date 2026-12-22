@@ -782,7 +782,9 @@ export const CASES: Case[] = (
             purchaseItems: {},
           },
         },
-        expect: { errands: [{ startTime: null }], departureTime: '10:00', removedIds: [] },
+        // 修正では、変える用事だけを返す（指示）。用事は変えないので、用事の件数・中身は見ない
+        // （返さない出力も、current を写して返した出力も、不一致にしない）
+        expect: { departureTime: '10:00', removedIds: [] },
         provisional: true,
       },
     },
