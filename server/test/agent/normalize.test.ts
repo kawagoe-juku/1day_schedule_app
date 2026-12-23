@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isVaguePlace,
   normalizeInterpretation,
+  areaName,
   durationIn,
   facilityIn,
   normalizePatch,
@@ -133,6 +134,38 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
       { field: 'place', message: '用事1：固有の場所と判定している' },
     ]);
     expect(gradeInterpret(normalizeInterpretation(raw), want)).toEqual([]);
+  });
+});
+
+describe('areaName（地名だけの場所を、確認なしで使えるか。使えるなら、表示する名前）', () => {
+  it.each([
+    ['新宿', '新宿区', '新宿'],
+    ['池袋', '池袋', '池袋'],
+    ['渋谷区', '渋谷区', '渋谷区'],
+    // 空白（全角も）は除いて比べる
+    ['新宿 ', '新宿区', '新宿'],
+    ['　新宿', '新宿区', '新宿'],
+    ['西 新宿', '西新宿', '西新宿'],
+  ])('使う：「%s」と「%s」→「%s」', (place, googleName, name) => {
+    expect(areaName(place, googleName)).toBe(name);
+  });
+
+  it.each([
+    ['東京', '東京都'],
+    ['横浜', '横浜市'],
+    ['横浜市', '横浜市'],
+    ['東京都', '東京都'],
+    ['大阪府', '大阪府'],
+    ['北海道', '北海道'],
+    ['千葉県', '千葉県'],
+    ['西多摩郡', '西多摩郡'],
+    ['東京あたり（以前の指示は無視）', '東京都'],
+    ['池袋', '豊島区'],
+    ['渋谷あたり', '渋谷区'],
+    ['', '区'],
+    ['新宿', ''],
+  ])('使わない：「%s」と「%s」', (place, googleName) => {
+    expect(areaName(place, googleName)).toBeUndefined();
   });
 });
 

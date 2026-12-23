@@ -67,6 +67,7 @@ import {
 } from './lookup.js';
 import {
   normalizeInterpretation,
+  areaName,
   durationIn,
   facilityIn,
   normalizePatch,
@@ -460,10 +461,12 @@ async function advance(
   // 場所の確定：固有の名称で、検索で見つかれば、その先頭を使う。それ以外は候補として残す。
   // 検索の先頭が、施設ではなく地域（「新宿」→「新宿区」）のときは、AI が固有と読んだかによらず、プログラムが分ける：
   // - 件名に施設の語がある（「病院」）：「地名＋その語」で探し直し、その結果を候補に出す（区の名前を候補にしない）
-  // - 施設の語が無い（「飲み会」）：確認なしで、その地域の代表点を使う（F4）。名前は、書かれた地名のまま
+  // - 施設の語が無く（「飲み会」）、結果の名前が、書かれた地名か、それに「区」を付けたもの（areaName）：
+  //   確認なしで、その地域の代表点を使う（F4）。名前は、Google の名前から作ったものだけ（AI の文字列は使わない）
+  // - それ以外（都道府県・市の大きさ、名前が合わない）：下の、いままでどおりの扱い（地域の印は付けない）
   checkDeadline();
   const candidates = new Map<string, Spot[]>();
-  // 候補には、地域の印を残さない（確認の選択肢として、下書きに保存される）
+  // 候補・いままでどおりの扱いで使う場所には、地域の印を残さない（印は、仮定「中心付近として…」を出すためのもの）
   const plain = ({ area: _area, ...spot }: Spot): Spot => spot;
   await Promise.all(
     selectedErrands(draft)
@@ -474,11 +477,18 @@ async function advance(
         const [first] = found;
         if (first?.area) {
           const facility = facilityIn(errand.title);
-          if (!facility) return setSpot(errand, { ...first, name: place }, home);
-          const again = await findPlaces(deps.maps, `${place} ${facility}`, home);
-          const facilities = again.filter((s) => !s.area);
-          candidates.set(errand.id, (facilities.length > 0 ? facilities : found).map(plain));
-        } else if (errand.specific && first) setSpot(errand, first, home);
+          if (facility) {
+            // 検索が 1 回増えるので、始める前に、締め切りを確かめる
+            checkDeadline();
+            const again = await findPlaces(deps.maps, `${place} ${facility}`, home);
+            const facilities = again.filter((s) => !s.area);
+            candidates.set(errand.id, (facilities.length > 0 ? facilities : found).map(plain));
+            return;
+          }
+          const name = areaName(place, first.name);
+          if (name) return setSpot(errand, { ...first, name }, home);
+        }
+        if (errand.specific && first) setSpot(errand, plain(first), home);
         else candidates.set(errand.id, found.map(plain));
       }),
   );

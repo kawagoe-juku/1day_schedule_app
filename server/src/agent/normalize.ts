@@ -63,6 +63,23 @@ export function facilityIn(title: string): string | undefined {
   return FACILITIES.find((word) => name.includes(word));
 }
 
+/**
+ * 地名だけの場所（place）の検索の先頭が、地域（googleName）だったとき、確認なしで使えるなら、表示する名前を返す。
+ * 使えるのは、検索の結果の名前が、書かれた地名そのものか、それに「区」を付けたもののときだけ：
+ * - 「新宿」と「新宿区」→「新宿」（Google の名前から、末尾の「区」を除いたもの）
+ * - 「池袋」と「池袋」、「渋谷区」と「渋谷区」→ Google の名前
+ * - 都道府県・市・郡の大きさ（「東京」と「東京都」、「横浜市」と「横浜市」）、名前が合わないもの → undefined
+ *   （広すぎる地域の代表点を、確認なしで行き先にしない。いままでどおり、候補の確認などに回す）
+ * 返す文字列は、Google の名前から作ったものだけ（AI が書いた場所の文字列は、返さない）。空白は除いて比べる
+ */
+export function areaName(place: string, googleName: string): string | undefined {
+  const written = place.replace(/\s/g, '');
+  const found = googleName.replace(/\s/g, '');
+  if (!written || !found) return undefined;
+  if (found === `${written}区`) return found.slice(0, -1);
+  return found === written && !/[都道府県市郡]$/.test(found) ? found : undefined;
+}
+
 /** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
 const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);
