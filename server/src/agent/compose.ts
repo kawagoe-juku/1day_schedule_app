@@ -257,9 +257,18 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
     if (current.length > 0) outings.push(current);
     current = [];
   };
-  // 出発から開始を決める用事は、仮の開始がほかの用事より後になっても、最初に回る用事のままにする
+  // 出発から開始を決める用事は、仮の開始ではなく、家を出る時刻で並べる（同じ時刻なら先）。
+  // 場所へ行くほかの用事は、家を出る時刻より後に始まる（出発を固定する条件）ので、仮の開始がほかの用事より
+  // 後になっても、最初に回る用事のまま。家を出る時刻より前に終わる、自宅で迎える用事（朝食など）は、その前に並ぶ
+  // （後ろに並べると、そこで外出が区切られて、午後の用事が別の外出になってしまう）
+  const { fixedDeparture } = input;
+  const key = (e: ComposeErrand) => (e.floating && fixedDeparture ? fixedDeparture : e.start);
   const order = (a: ComposeErrand, b: ComposeErrand) =>
-    Number(b.floating ?? false) - Number(a.floating ?? false) || byStart(a, b);
+    fixedDeparture
+      ? key(a).getTime() - key(b).getTime() ||
+        Number(b.floating ?? false) - Number(a.floating ?? false) ||
+        byStart(a, b)
+      : Number(b.floating ?? false) - Number(a.floating ?? false) || byStart(a, b);
   for (const errand of [...input.errands].sort(order)) {
     const previous = current.at(-1);
     if (errand.at === 'place' && errand.location) {

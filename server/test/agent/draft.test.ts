@@ -306,6 +306,31 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(floatingErrand(early)).toBeUndefined();
     early.errands.find((e) => e.ref === 'c1')!.selected = false;
     expect(floatingErrand(early)?.id).toBe('e1');
+    // 自宅で迎える予定（朝食など）が、出発（09:30）までに終わるなら、妨げにしない
+    const atHomeBefore = (
+      start: string,
+      end: string,
+      change: Partial<Draft['errands'][number]> = {},
+    ) => {
+      const draft = leaving({}, [event('r1', start, end, { place: undefined })]);
+      const routine = draft.errands.find((e) => e.ref === 'r1')!;
+      Object.assign(routine, { selected: true, at: 'home' }, change);
+      return floatingErrand(draft)?.id;
+    };
+    expect(atHomeBefore('07:00', '07:30')).toBe('e1');
+    expect(atHomeBefore('09:00', '09:30')).toBe('e1');
+    // 出発をまたぐ・出発より後まで続く
+    expect(atHomeBefore('09:00', '09:40')).toBeUndefined();
+    // 終了が分からない（食事・飲み会は、既定の長さで見る）
+    expect(atHomeBefore('07:00', '07:30', { end: undefined })).toBeUndefined();
+    expect(atHomeBefore('07:00', '07:30', { end: undefined, kind: 'meal' })).toBe('e1');
+    expect(atHomeBefore('09:00', '09:10', { end: undefined, kind: 'meal' })).toBeUndefined();
+    // 開始が仮定
+    expect(atHomeBefore('07:00', '07:30', { assumed: ['start'] })).toBeUndefined();
+    // 場所へ行く用事が出発より前にあれば、いままでどおり当てはまらない
+    expect(atHomeBefore('07:00', '07:30', { at: 'place' })).toBeUndefined();
+    // 外出先で迎える（stay）も、場所へ行かない用事として同じ
+    expect(atHomeBefore('07:00', '07:30', { at: 'stay' })).toBe('e1');
     // ほかの用事の開始が、仮定で置いたものの間は、当てはまらない。開始を指定されたら、当てはまる
     const assumed = leaving({ errands: [hospital, errand({ title: '銀行', startTime: '11:00' })] });
     expect(floatingErrand(assumed)?.id).toBe('e1');

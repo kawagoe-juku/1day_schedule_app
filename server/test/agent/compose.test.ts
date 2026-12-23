@@ -1103,6 +1103,32 @@ describe('composePlan：家を出る時刻を固定する（出発から順に�
     expect(plan.warnings).toEqual(['出発まで約15分です。準備の時間が足りない可能性があります']);
   });
 
+  it('家を出る時刻より前に終わる、自宅で迎える用事があっても、外出は1回のまま（出発 → 用事 → 午後の用事）', async () => {
+    const breakfast = errand('e0', '07:00', '07:30', {
+      at: 'home',
+      name: undefined,
+      location: undefined,
+    });
+    const afternoon = errand('e2', '14:00', '15:00');
+    const plan = await composePlan(
+      leaving({ now: at('06:00'), errands: [breakfast, floating, afternoon] }),
+      fakeTravel().travel,
+    );
+    expect(lines(plan.items)).toEqual([
+      '07:00 errand MAIN 用事e0',
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 電車で東京駅へ',
+      '09:33 errand MAIN 用事e1',
+      // 10 分前（13:50）に着く便：13:48 着・13:18 発
+      '13:18 move MAIN 電車で新宿駅へ',
+      '14:00 errand MAIN 用事e2',
+      '15:03 move RETURN 電車で自宅へ',
+      '15:33 return RETURN 帰宅',
+    ]);
+    expect(plan.departure).toEqual(at('09:00'));
+    expect(plan.warnings).toEqual([]);
+  });
+
   it('出発の指定だけ・印だけでは、いままでどおり逆算する（どちらも揃ったときだけ効く）', async () => {
     const normal = await composePlan(input(), fakeTravel().travel);
     // 出発の指定があっても、出発から決める用事が無ければ使わない

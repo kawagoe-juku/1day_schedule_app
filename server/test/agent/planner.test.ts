@@ -2158,6 +2158,36 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     expect(outcome.warnings).toEqual([]);
   });
 
+  it('出発より前に終わる、自宅で迎える予定（ルーティンの朝食）があっても、開始は質問せず、出発を固定する', async () => {
+    const ctx = context({ events: [event('r1', '09:15', '09:45', { place: undefined })] });
+    const { deps } = prepare({ interpret: leaving(), patch: { ...NO_PATCH, endTime: '11:30' } });
+    const first = await startPlan(deps, ctx, INPUT);
+    expect(first.draft.pending?.kind).toBe('selection');
+    const second = await answerPlan(deps, ctx, saved(first), {
+      selectedIds: ['e1', 'e2'],
+      places: [{ id: 'e2', at: 'home' }],
+    });
+    // 聞くのは「何時ごろまでか」だけ（開始は聞かない）
+    expect(second.status).toBe('clarifying');
+    expect(second.draft.pending).toMatchObject({ errandId: 'e1', missing: ['end'] });
+    const outcome = await answerPlan(deps, ctx, saved(second), { answer: '11時半まで' });
+    expect(outcome.status).toBe('completed');
+    expect(titles(outcome)).toEqual([
+      '予定r1',
+      '自宅を出発',
+      '電車で東京病院へ',
+      '病院',
+      '電車で自宅へ',
+      '帰宅',
+    ]);
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(outcome.warnings).toEqual([]);
+  });
+
   it('開始の無い用事が2件あるとき・出発より前に始まる用事があるときは、出発を固定せず、開始の時刻を質問する', async () => {
     const bank = hospital({ title: '銀行', place: '東京銀行' });
     for (const errands of [
