@@ -1151,6 +1151,45 @@ describe('composePlan：家を出る時刻を固定する（出発から順に�
     expect(itemOf(plan.items, 'e1').start).toEqual(at('14:53'));
   });
 
+  it('前に並べるのは、書かれた出発（shoppingTime）までに終わる用事だけ。実際の出発までに終わる、外出先で迎える予定は、前に並べない', async () => {
+    // 書かれた出発は 09:00（過ぎたので、14:20 に出る）。14:10〜14:15 の、外出先で迎える予定
+    const stay = errand('e2', '14:10', '14:15', {
+      at: 'stay',
+      name: undefined,
+      location: undefined,
+    });
+    const plan = await composePlan(
+      leaving({
+        now: at('13:50'),
+        shoppingTime: '09:00',
+        fixedDeparture: at('14:20'),
+        errands: [floating, stay],
+      }),
+      fakeTravel().travel,
+    );
+    // 出発から決める用事（東京駅）のあとに並び、その場所で迎える（先頭に並ぶと、自宅で迎える扱いになる）
+    expect(itemOf(plan.items, 'e2')).toMatchObject({ locationName: '東京駅', location: TOKYO });
+    expect(lines(plan.items.filter((i) => i.itemType === 'move'))[0]).toBe(
+      '14:20 move OUTBOUND 電車で東京駅へ',
+    );
+    // 書かれた出発までに終わる、自宅の用事は、いままでどおり前に並ぶ（外出は 1 回）
+    const breakfast = errand('e0', '07:00', '07:30', {
+      at: 'home',
+      name: undefined,
+      location: undefined,
+    });
+    const morning = await composePlan(
+      leaving({
+        now: at('06:00'),
+        shoppingTime: '09:00',
+        errands: [breakfast, floating, errand('e2', '14:00', '15:00')],
+      }),
+      fakeTravel().travel,
+    );
+    expect(morning.items.filter((i) => i.itemType === 'departure')).toHaveLength(1);
+    expect(itemOf(morning.items, 'e0')).toMatchObject({ locationName: '自宅' });
+  });
+
   it('出発の指定だけ・印だけでは、いままでどおり逆算する（どちらも揃ったときだけ効く）', async () => {
     const normal = await composePlan(input(), fakeTravel().travel);
     // 出発の指定があっても、出発から決める用事が無ければ使わない
@@ -1334,6 +1373,48 @@ describe('composePlan：用事の直後に寄る立寄り（rightAfter。「歯�
       '14:00 errand MAIN 用事e2',
     ]);
     expect(itemOf(plan.items, 's1').end).toEqual(at('11:13'));
+  });
+
+  it('遅れて着く用事の直後に立寄りがあるときも、波及の注意を出す（次の区間の、実際の出発と比べる）', async () => {
+    // 10:20 に出て 10:53 着（用事は 10:30 まで）。直後の立寄りは 10:30 に出る計画。次の用事は 15:00
+    const plan = await composePlan(
+      input({
+        now: at('09:50'),
+        errands: [errand('e1', '10:00', '10:30'), errand('e2', '15:00', '16:00')],
+        stops: [soon('s1', [store('店D', TOKYO)])],
+      }),
+      fakeTravel().travel,
+    );
+    expect(plan.warnings).toEqual([
+      '「用事e1」に、約53分遅れる見込みです',
+      '遅れにより、そのあとの予定にも影響が出る可能性があります',
+    ]);
+    // 直後の立寄りが無ければ、次の出発（14:18）に間に合うので、波及の注意は出ない（いままでどおり）
+    const plain = await composePlan(
+      input({
+        now: at('09:50'),
+        errands: [errand('e1', '10:00', '10:30'), errand('e2', '15:00', '16:00')],
+      }),
+      fakeTravel().travel,
+    );
+    expect(plain.warnings).toEqual(['「用事e1」に、約53分遅れる見込みです']);
+  });
+
+  it('同じ場所でそのまま迎える予定（stay）が続くときは、その予定が終わってから寄る（制限）', async () => {
+    // 歯医者 10:00〜11:00、同じ場所で 12:00〜13:00 の予定、次の用事 15:00
+    const plan = await composePlan(
+      input({
+        errands: [
+          errand('e1', '10:00', '11:00'),
+          errand('e3', '12:00', '13:00', { at: 'stay', name: undefined, location: undefined }),
+          errand('e2', '15:00', '16:00'),
+        ],
+        stops: [soon('s1', [store('店D', TOKYO)])],
+      }),
+      fakeTravel().travel,
+    );
+    expect(itemOf(plan.items, 's1')).toMatchObject({ start: at('13:10'), end: at('13:40') });
+    expect(plan.warnings).toEqual([]);
   });
 
   it('後に回した立寄り（前には開いていなかった店）には、効かない', async () => {

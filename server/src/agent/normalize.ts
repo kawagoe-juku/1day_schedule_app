@@ -134,17 +134,20 @@ const LENGTH = /(\d+(?:\.\d+)?)\s*時間\s*(?:(半)|(\d{1,3})\s*分)?|(\d{1,3})\
  * そのときだけ、プログラムが数字と単位（時間・半・分）を取り出す。利用者の文は、数字のほかは通さない。
  * - 長さの書き方が、ちょうど 1 つで、その外に数字が残っていないときだけ読む。範囲・並べ書き（「30分〜1時間」
  *   「2、3時間」）は読まない（足したり、片方を採ったりしない。答えた長さとして仮定に出さないので、あいまいなら読まない）
- * - 時刻が書かれている回答（「11時まで」「11:30」）は、長さとして読まない
+ * - 時刻が書かれている回答（「11時まで」「11:30」「十一時まで」）は、長さとして読まない
+ * - 漢数字の長さ（「一時間」）は読まない。算用数字と混ざった長さ（「一時間30分」）も、読まない
  * - 5 分〜12 時間の範囲だけ使う
  */
 export function durationIn(answer: string): number | undefined {
   const text = answer.normalize('NFKC');
-  if (/\d\s*時(?!間)|\d\s*:\s*\d/.test(text)) return undefined;
+  // 時刻の書き方（漢数字の「十一時」も）があれば、読まない（AI が読んだ終了を使う）
+  if (/[\d〇零一二三四五六七八九十]\s*時(?!間)|\d\s*:\s*\d/.test(text)) return undefined;
   const found = [...text.matchAll(LENGTH)];
   const [match] = found;
   if (!match || found.length !== 1) return undefined;
   const rest = text.slice(0, match.index) + text.slice(match.index + match[0].length);
-  if (/\d/.test(rest)) return undefined;
+  // 外に、数字・漢数字の長さ（「一時間30分」の「一時間」）が残っていたら、長さの一部だけを拾っているので、読まない
+  if (/\d|[〇零一二三四五六七八九十百半]\s*(?:時間|分)/.test(rest)) return undefined;
   const [, hours, half, extra, minutes] = match;
   const total = hours
     ? Math.round(Number(hours) * 60) + (half ? 30 : 0) + (extra ? Number(extra) : 0)

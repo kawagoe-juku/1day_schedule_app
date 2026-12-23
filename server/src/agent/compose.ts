@@ -277,9 +277,16 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
   // （時刻では比べない。家を出る時刻が過ぎていて「現在＋準備時間」に出るときも、先頭のまま）。
   // 家を出る時刻までに終わる、場所へ行かない用事（朝食など）だけは、その前に並べる
   // （後ろに並べると、そこで外出が区切られて、午後の用事が別の外出になってしまう）
+  // 「家を出る時刻まで」は、書かれた時刻（shoppingTime）で見る。fixedDeparture は、書かれた時刻が過ぎていると
+  // 「現在＋準備時間」にずれるので、それで見ると、書かれた出発より後の予定（外出先で迎える予定など）まで前に並ぶ
+  // （出発を固定する条件 floatingErrand と同じ：書かれた出発までに終わる用事だけ）
   const { fixedDeparture } = input;
+  const written =
+    fixedDeparture && input.shoppingTime
+      ? new Date(atJst(input.date, input.shoppingTime))
+      : fixedDeparture;
   const rank = (e: ComposeErrand) =>
-    fixedDeparture && e.at !== 'place' && e.end <= fixedDeparture ? 0 : e.floating ? 1 : 2;
+    written && e.at !== 'place' && e.end <= written ? 0 : e.floating ? 1 : 2;
   const order = (a: ComposeErrand, b: ComposeErrand) => rank(a) - rank(b) || byStart(a, b);
   for (const errand of [...input.errands].sort(order)) {
     const previous = current.at(-1);
@@ -422,7 +429,10 @@ async function route(seg: Segment, mode: Mode, travel: Travel): Promise<Routed> 
       cursor = add(dep[i]!, -points[i]!.dwell);
     }
     if (soon > 0 && seg.source) {
-      // cursor は、最後の「直後の立寄り」に着いていなければならない時刻。そこまでは、用事の終了から順に置く
+      // cursor は、最後の「直後の立寄り」に着いていなければならない時刻。そこまでは、用事の終了から順に置く。
+      // 「用事の終了」は、その場所を出られる時刻（同じ場所でそのまま迎える予定（stay）が続くなら、その終了）。
+      // 指された用事の終了からにすると、立寄りのあと、続く予定のために元の場所へ戻る移動と、その時間の確認が要る
+      // （区間は、出発地 → 立寄り → 到着地の一方向で組んでいる）ので、そうしていない
       // （近くの移動なので、時刻表は無い）
       const deadline = cursor;
       let clock = seg.source.end;
@@ -493,7 +503,9 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
         `「${seg.target.errand.title}」に、約${minutesBetween(seg.target.errand.start, r.end)}分遅れる見込みです`,
       );
       // 遅れの波及（再計算はしない）
-      if (next?.seg.source?.errand.id === seg.target.errand.id && r.end > next.latest) {
+      // 次の区間の、実際の出発（start）と比べる。用事の直後に寄る立寄りがある区間は、用事の終了に出るので、
+      // 間に合う、いちばん遅い出発（latest）と比べると、数時間あとになって、波及を見逃す
+      if (next?.seg.source?.errand.id === seg.target.errand.id && r.end > next.start) {
         warnings.push('遅れにより、そのあとの予定にも影響が出る可能性があります');
       }
     }

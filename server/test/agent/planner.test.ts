@@ -1838,6 +1838,20 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     });
   });
 
+  it('漢数字の時刻と長さが混ざった回答（「十一時まで。1時間くらい」）は、AI が読んだ終了を使う（捨てない）', async () => {
+    const { deps } = prepare({ interpret: leaving(), patch: { ...NO_PATCH, endTime: '11:00' } });
+    const first = await startPlan(deps, context(), INPUT);
+    const outcome = await answerPlan(deps, context(), saved(first), {
+      answer: '十一時まで。1時間くらい',
+    });
+    expect(outcome.status).toBe('completed');
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:00')),
+    });
+    expect(outcome.draft.errands[0]).toMatchObject({ endFixed: true });
+  });
+
   it('答えた長さは、立寄りを足して到着が変わっても保つ', async () => {
     const { deps } = prepare({
       interpret: leaving(),
