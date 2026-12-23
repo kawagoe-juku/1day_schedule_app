@@ -1129,6 +1129,28 @@ describe('composePlan：家を出る時刻を固定する（出発から順に�
     expect(plan.warnings).toEqual([]);
   });
 
+  it('実際の出発（家を出る時刻が過ぎて「現在＋準備時間」）より前に始まる用事があっても、出発から決める用事が先', async () => {
+    // 書かれた出発は 09:00 だったが、過ぎていたので 14:20 に出る。ほかの用事は 14:10 から
+    const plan = await composePlan(
+      leaving({
+        now: at('13:50'),
+        fixedDeparture: at('14:20'),
+        errands: [floating, errand('e2', '14:10', '15:00')],
+      }),
+      fakeTravel().travel,
+    );
+    // 外出は 1 回で、最初に回るのは、出発から決める用事（東京駅）。14:20 に出て、順に組む
+    expect(plan.departure).toEqual(at('14:20'));
+    expect(plan.items.filter((i) => i.itemType === 'departure')).toHaveLength(1);
+    const moves = plan.items.filter((i) => i.itemType === 'move');
+    expect(lines(moves)[0]).toBe('14:20 move OUTBOUND 電車で東京駅へ');
+    // ほかの用事（新宿駅）へは、出発から決める用事が終わってから向かう（時間は重なるので、注意で知らせる）
+    const next = moves.find((i) => i.title === '電車で新宿駅へ')!;
+    expect(next.start.getTime()).toBeGreaterThanOrEqual(itemOf(plan.items, 'e1').end.getTime());
+    expect(plan.warnings).toContain('「用事e2」と「用事e1」の時間が重なっています');
+    expect(itemOf(plan.items, 'e1').start).toEqual(at('14:53'));
+  });
+
   it('出発の指定だけ・印だけでは、いままでどおり逆算する（どちらも揃ったときだけ効く）', async () => {
     const normal = await composePlan(input(), fakeTravel().travel);
     // 出発の指定があっても、出発から決める用事が無ければ使わない
