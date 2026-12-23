@@ -46,6 +46,23 @@ export function isVaguePlace(place: string): boolean {
   return VAGUE_PREFIX.test(name) || GENERIC_PLACES.has(name);
 }
 
+/** 一般名詞のうち、施設の種類ではないもの（地名と組み合わせて検索しても、行き先の候補にならない） */
+const NOT_FACILITY = new Set(['会社', '職場', '駅', '最寄り駅', '最寄駅']);
+/** 施設の一般名詞。長い語を先に見る（「歯医者」を「歯科」より先に、など） */
+const FACILITIES = [...GENERIC_PLACES]
+  .filter((word) => !NOT_FACILITY.has(word))
+  .sort((a, b) => b.length - a.length);
+
+/**
+ * 用事の件名に含まれる、施設の一般名詞（「病院」「内科受診」→ 内科、「新宿の内科」→ 内科）。無ければ undefined。
+ * 場所が地名だけ（「新宿」）で、検索の結果が地域になったとき、「地名＋この語」で探し直すのに使う。
+ * 返すのは、プログラムの表の語だけ（利用者の文は返さない）
+ */
+export function facilityIn(title: string): string | undefined {
+  const name = title.replace(/\s/g, '');
+  return FACILITIES.find((word) => name.includes(word));
+}
+
 /** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
 const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);

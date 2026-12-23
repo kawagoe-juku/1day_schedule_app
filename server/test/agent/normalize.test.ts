@@ -3,6 +3,7 @@ import {
   isVaguePlace,
   normalizeInterpretation,
   durationIn,
+  facilityIn,
   normalizePatch,
   settleStopover,
   targetOptions,
@@ -132,6 +133,26 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
       { field: 'place', message: '用事1：固有の場所と判定している' },
     ]);
     expect(gradeInterpret(normalizeInterpretation(raw), want)).toEqual([]);
+  });
+});
+
+describe('facilityIn（件名に含まれる、施設の一般名詞）', () => {
+  it('施設の語を返す（表の語だけ）', () => {
+    expect(facilityIn('病院')).toBe('病院');
+    expect(facilityIn('内科受診')).toBe('内科');
+    expect(facilityIn('新宿の内科')).toBe('内科');
+    expect(facilityIn('歯医者の定期健診')).toBe('歯医者');
+    expect(facilityIn('さくら 歯科')).toBe('歯科');
+    expect(facilityIn('銀行で手続き')).toBe('銀行');
+  });
+
+  it('施設の語が無い件名・施設でない一般名詞（会社・駅など）は、返さない', () => {
+    expect(facilityIn('飲み会')).toBeUndefined();
+    expect(facilityIn('打ち合わせ')).toBeUndefined();
+    expect(facilityIn('会社で打ち合わせ')).toBeUndefined();
+    expect(facilityIn('駅で待ち合わせ')).toBeUndefined();
+    expect(facilityIn('最寄り駅')).toBeUndefined();
+    expect(facilityIn('')).toBeUndefined();
   });
 });
 
