@@ -357,30 +357,62 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(passed).toMatchObject({ start: at('10:10'), end: at('11:10'), assumed: ['end'] });
   });
 
-  it('確認：出発から決める用事には、開始・終了を聞かない（過ぎた開始の聞き直しもしない）。場所の確認は出る', () => {
+  it('確認：出発から決める用事には、開始を聞かない（過ぎた開始の聞き直しもしない）。場所と、何時ごろまでかを聞く', () => {
     const draft = leaving();
     // 場所が1か所に決まらない：候補から選んでもらう
     expect(nextPending(draft, new Map([['e1', [TOKYO]]]), NOW)).toMatchObject({
       kind: 'place',
       errandId: 'e1',
     });
+    // 場所が決まったら、何時ごろまでかだけを聞く（開始は聞かない。質問の文に、家を出る時刻は入れない）
     draft.errands[0]!.spot = TOKYO;
-    expect(nextPending(draft, new Map(), NOW)).toBeUndefined();
-    // 計算した開始が過ぎていても、聞き直さない（作り直すたびに計算し直す）
+    expect(nextPending(draft, new Map(), NOW)).toEqual({
+      kind: 'question',
+      errandId: 'e1',
+      missing: ['end'],
+      question: '「病院」について、何時ごろまでかを教えてください',
+    });
+    // 場所の名前が無ければ、1回で、場所と、何時ごろまでかを聞く
+    const nowhere = leaving({ errands: [{ ...hospital, place: null }] });
+    expect(nextPending(nowhere, new Map(), NOW)).toMatchObject({
+      kind: 'question',
+      missing: ['place', 'end'],
+      question: '「病院」について、場所と、何時ごろまでかを教えてください',
+    });
+    // 終了が書かれていれば（「12時まで」）、聞かない
+    const until = leaving({ errands: [{ ...hospital, endTime: '12:00' }] });
+    until.errands[0]!.spot = TOKYO;
+    expect(nextPending(until, new Map(), NOW)).toBeUndefined();
+    // 食事・飲み会は、既定の長さがあるので聞かない
+    for (const kind of ['meal', 'party']) {
+      const meal = leaving({ errands: [{ ...hospital, kind }] });
+      meal.errands[0]!.spot = TOKYO;
+      expect(nextPending(meal, new Map(), NOW), kind).toBeUndefined();
+    }
+    // いちど計画にした用事（終了は、仮定で置いたもの）には、聞かない。計算した開始が過ぎていても、聞き直さない
     placeFloating(draft.errands[0]!, new Date(at('08:30')));
+    expect(draft.errands[0]).toMatchObject({ end: at('09:30'), assumed: ['end'] });
     expect(nextPending(draft, new Map(), NOW)).toBeUndefined();
-    // 家を出る時刻が無ければ、いままでどおり開始を聞く
+    // 家を出る時刻が無ければ、いままでどおり開始も聞く
     const asked = leaving({ departureTime: null });
     asked.errands[0]!.spot = TOKYO;
     expect(nextPending(asked, new Map(), NOW)?.missing).toEqual(['start', 'end']);
   });
 
-  it('仮定：出発から決める用事の開始・終了は、ここでは置かない。場所だけを仮定する。自宅で迎えることになったら、開始も仮定する', () => {
+  it('仮定（確認の上限のあと・修正）：出発から決める用事の開始・終了は、ここでは置かない。終了は、置くときに 60 分と仮定する', () => {
     const draft = leaving();
     assume(draft, new Map([['e1', [TOKYO]]]), NOW, HOME);
-    expect(draft.errands[0]).toMatchObject({ spot: TOKYO, assumed: ['place'], selected: true });
+    expect(draft.errands[0]).toMatchObject({
+      spot: TOKYO,
+      assumed: ['place', 'end'],
+      selected: true,
+    });
     expect(draft.errands[0]?.start).toBeUndefined();
+    expect(draft.errands[0]?.end).toBeUndefined();
     expect(floatingErrand(draft)?.id).toBe('e1');
+    placeFloating(draft.errands[0]!, new Date(at('10:30')));
+    expect(draft.errands[0]).toMatchObject({ start: at('10:30'), end: at('11:30') });
+    expect(assumptionsOf(draft)).toContain('「病院」の所要時間を 60 分と仮定しました');
 
     const atHome = leaving();
     const next: Spot = { ...TOKYO, name: '隣の病院', location: HOME };
@@ -389,7 +421,7 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
       at: 'home',
       start: at('11:00'),
       end: at('12:00'),
-      assumed: ['place', 'start', 'end'],
+      assumed: ['place', 'end', 'start'],
     });
     expect(floatingErrand(atHome)).toBeUndefined();
   });

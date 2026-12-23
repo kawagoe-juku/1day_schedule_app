@@ -10,6 +10,7 @@ import {
   type Outcome,
   type PlannerDeps,
 } from '../../src/agent/planner.js';
+import { MAX_QUESTIONS } from '../../src/agent/draft.js';
 import { SLOT_IDS } from '../../src/agent/slots.js';
 import { AppError } from '../../src/errors.js';
 
@@ -1629,22 +1630,57 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     outcome.composed?.items.find((i) => i.sourceId === sourceId);
   const UNUSED = '家を出る時刻（10:00）は使わず、用事の開始の時刻から逆算しました';
   const ASSUMED = '「病院」の所要時間を 60 分と仮定しました';
+  /** 差分の読み取りの答え：回答から、何も分からなかった */
+  const NO_PATCH = { place: null, placeIsSpecific: false, startTime: null, endTime: null };
+  const prepare = (
+    answers: Parameters<typeof setup>[0] = {},
+    mapOptions: Parameters<typeof setup>[1] = {},
+  ) => setup({ patch: NO_PATCH, ...answers }, mapOptions);
+  /**
+   * 出発から決める用事の「何時ごろまでか」の質問が出ていたら、確認の上限に達したものとして進める
+   * （60 分の仮定になる）。所要時間が主題でないテストで使う。質問そのものは、下の describe で確かめる
+   */
+  async function finish(deps: PlannerDeps, outcome: Outcome): Promise<Outcome> {
+    const pending = outcome.draft.pending;
+    if (outcome.status !== 'clarifying' || pending?.kind !== 'question') return outcome;
+    if (pending.missing?.join() !== 'end') return outcome;
+    return answerPlan(
+      deps,
+      context(),
+      { ...saved(outcome), clarificationCount: MAX_QUESTIONS },
+      { answer: '分かりません' },
+    );
+  }
+  const begin = async (deps: PlannerDeps, ctx: PlanContext, inputText: string) =>
+    finish(deps, await startPlan(deps, ctx, inputText));
   /** 完成した計画を作り、修正する */
   async function revise(answer: Record<string, unknown>, now = NOW, first = leaving()) {
-    const { deps, calls } = setup({ interpret: first, revise: intent(answer) });
-    const before = await startPlan(deps, context(), INPUT);
+    const { deps, calls } = prepare({ interpret: first, revise: intent(answer) });
+    const before = await begin(deps, context(), INPUT);
     const outcome = await revisePlan({ ...deps, now: () => now }, context(), saved(before), {
       instruction: '修正',
     });
     return { before, outcome, calls };
   }
 
-  it('開始の時刻を質問せず、指定の時刻に出て、到着を用事の開始にする。所要時間は 60 分と仮定する', async () => {
-    const { deps, calls } = setup({ interpret: leaving() });
-    const outcome = await startPlan(deps, context(), INPUT);
+  it('開始の時刻は質問せず、「何時ごろまでか」を質問する。答えた終了で、指定の時刻に出る計画を作る', async () => {
+    const { deps, calls } = prepare({
+      interpret: leaving(),
+      patch: { ...NO_PATCH, endTime: '11:00' },
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.status).toBe('clarifying');
+    expect(first.questions).toBe(1);
+    expect(first.draft.pending).toEqual({
+      kind: 'question',
+      errandId: 'e1',
+      missing: ['end'],
+      question: '「病院」について、何時ごろまでかを教えてください',
+    });
+    const outcome = await answerPlan(deps, context(), saved(first), { answer: '11時まで' });
     expect(outcome.status).toBe('completed');
-    expect(outcome.questions).toBe(0);
-    expect(calls.map((c) => c.operation)).toEqual(['interpret', 'decide']);
+    expect(outcome.questions).toBe(1);
+    expect(calls.map((c) => c.operation)).toEqual(['interpret', 'patch', 'decide']);
     expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
     expect(titles(outcome)).toEqual([
       '自宅を出発',
@@ -1653,27 +1689,131 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
       '電車で自宅へ',
       '帰宅',
     ]);
-    // 電車 30 分：10:30 に着き、そこから 60 分
+    // 電車 30 分：10:30 に着き、答えた終了（11:00）まで
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:00')),
+    });
+    expect(outcome.assumptions).toEqual([]);
+    expect(outcome.warnings).toEqual([]);
+    // 下書きには、組み立てた結果の開始と、答えた終了、出発から決めた印が残る
+    expect(outcome.draft.shoppingTime).toBe('10:00');
+    expect(outcome.draft.errands[0]).toMatchObject({
+      start: at('10:30'),
+      end: at('11:00'),
+      fromDeparture: true,
+      endFixed: true,
+      assumed: [],
+    });
+  });
+
+  it('確認の上限（2回）に達しているときは、質問せず、所要時間を 60 分と仮定する', async () => {
+    const { deps, calls } = prepare({ interpret: leaving() });
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.draft.pending?.missing).toEqual(['end']);
+    // 答えから何も分からなかった：2回目の質問
+    const second = await answerPlan(deps, context(), saved(first), { answer: '分かりません' });
+    expect(second.status).toBe('clarifying');
+    expect(second.questions).toBe(2);
+    expect(second.draft.pending?.missing).toEqual(['end']);
+    // 上限に達したので、60 分と仮定して作る
+    const outcome = await answerPlan(deps, context(), saved(second), { answer: '分かりません' });
+    expect(outcome.status).toBe('completed');
+    expect(outcome.questions).toBe(2);
+    expect(calls.map((c) => c.operation)).toEqual(['interpret', 'patch', 'patch', 'decide']);
     expect(itemOf(outcome, 'e1')).toMatchObject({
       start: new Date(at('10:30')),
       end: new Date(at('11:30')),
     });
     expect(outcome.assumptions).toEqual([ASSUMED]);
-    expect(outcome.warnings).toEqual([]);
-    // 下書きには、組み立てた結果の開始・終了と、出発から決めた印が残る
-    expect(outcome.draft.shoppingTime).toBe('10:00');
     expect(outcome.draft.errands[0]).toMatchObject({
       start: at('10:30'),
       end: at('11:30'),
       fromDeparture: true,
       assumed: ['end'],
     });
+    expect(outcome.draft.errands[0]).not.toHaveProperty('endFixed');
   });
 
-  it('場所が1か所に決まらないときは、場所だけを確認する（ST-133 の流れ）。確認は1回で、計画ができる', async () => {
+  it('食事・飲み会は、質問しない（60 分・2 時間）。終了が書かれていれば、質問しない', async () => {
+    for (const [kind, end] of [
+      ['meal', '11:30'],
+      ['party', '12:30'],
+    ] as const) {
+      const { deps } = prepare({ interpret: leaving({ errands: [hospital({ kind })] }) });
+      const outcome = await startPlan(deps, context(), INPUT);
+      expect(outcome.status, kind).toBe('completed');
+      expect(outcome.questions).toBe(0);
+      expect(itemOf(outcome, 'e1')?.end).toEqual(new Date(at(end)));
+      expect(outcome.assumptions).toEqual([]);
+    }
+    const { deps } = prepare({ interpret: leaving({ errands: [hospital({ endTime: '12:00' })] }) });
+    const written = await startPlan(deps, context(), INPUT);
+    expect(written.status).toBe('completed');
+    expect(written.questions).toBe(0);
+    expect(itemOf(written, 'e1')?.end).toEqual(new Date(at('12:00')));
+  });
+
+  it('終了の質問に、開始も答えたら（「11時から12時」）、出発の固定をやめて、開始から逆算する', async () => {
+    const { deps } = prepare({
+      interpret: leaving(),
+      patch: { ...NO_PATCH, startTime: '11:00', endTime: '12:00' },
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    const outcome = await answerPlan(deps, context(), saved(first), { answer: '11時から12時' });
+    expect(outcome.status).toBe('completed');
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('11:00')),
+      end: new Date(at('12:00')),
+    });
+    // 遅刻厳禁：10 分前に着くよう、10:20 に出る
+    expect(outcome.composed?.departure).toEqual(new Date(at('10:20')));
+    expect(outcome.warnings).toEqual([UNUSED]);
+    expect(outcome.draft.errands[0]).not.toHaveProperty('fromDeparture');
+  });
+
+  it('修正・削除では質問しない：修正で足した「出発から決める用事」は 60 分と仮定する。いちど作った計画の修正でも、終了は聞かない', async () => {
+    // 買い物だけの計画（10:00 に出る）に、修正で、時刻の無い用事を足す
+    const { deps } = prepare({
+      interpret: leaving({ errands: [], stops: [SUPERMARKET] }),
+      revise: intent({ errands: [hospital()], stops: [] }),
+    });
+    const shopping = await startPlan(deps, context(), INPUT);
+    expect(shopping.status).toBe('completed');
+    const added = await revisePlan(deps, context(), saved(shopping), {
+      instruction: '病院にも行く',
+    });
+    expect(added.status).toBe('completed');
+    expect(added.composed?.departure).toEqual(new Date(at('10:00')));
+    const visit = added.draft.errands.find((e) => e.title === '病院')!;
+    expect(visit).toMatchObject({ fromDeparture: true, assumed: ['end'] });
+    expect(Date.parse(visit.end!) - Date.parse(visit.start!)).toBe(60 * 60_000);
+    expect(added.assumptions).toEqual([ASSUMED]);
+    // もう一度修正しても（立寄りを取りやめる）、終了は聞かず、長さを保つ
+    const again = await revisePlan(
+      {
+        ...deps,
+        ai: fakeAi({ revise: intent({ errands: [], stops: [], removedIds: ['s1'] }) }).ai,
+      },
+      context(),
+      saved(added),
+      { instruction: 'スーパーはやめる' },
+    );
+    expect(again.status).toBe('completed');
+    expect(itemOf(again, visit.id)).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(again.assumptions).toEqual([ASSUMED]);
+  });
+
+  it('場所が1か所に決まらないときは、1回目に場所の候補、2回目に「何時ごろまでか」を確認する（ST-133 の流れ）', async () => {
     const candidate = { placeId: 'p-1', name: 'さくら病院', address: '世田谷区', location: TOKYO };
-    const { deps } = setup(
-      { interpret: leaving({ errands: [hospital({ place: '病院', placeIsSpecific: false })] }) },
+    const { deps } = prepare(
+      {
+        interpret: leaving({ errands: [hospital({ place: '病院', placeIsSpecific: false })] }),
+        patch: { ...NO_PATCH, endTime: '11:30' },
+      },
       { places: { 病院: [candidate, { ...candidate, placeId: 'p-2', name: 'みどり病院' }] } },
     );
     const first = await startPlan(deps, context(), INPUT);
@@ -1683,19 +1823,27 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
       question: '「病院」の場所はどちらですか？',
     });
     expect(first.draft.errands[0]?.start).toBeUndefined();
-    const outcome = await answerPlan(deps, context(), saved(first), { selectedIds: ['p2'] });
+    const second = await answerPlan(deps, context(), saved(first), { selectedIds: ['p2'] });
+    expect(second.status).toBe('clarifying');
+    expect(second.draft.pending).toMatchObject({
+      kind: 'question',
+      missing: ['end'],
+      question: '「病院」について、何時ごろまでかを教えてください',
+    });
+    const outcome = await answerPlan(deps, context(), saved(second), { answer: '11時半まで' });
     expect(outcome.status).toBe('completed');
-    expect(outcome.questions).toBe(1);
+    expect(outcome.questions).toBe(2);
     expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
     expect(titles(outcome)).toContain('電車でみどり病院へ');
     expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('10:30')));
-    expect(outcome.assumptions).toEqual([ASSUMED]);
+    expect(itemOf(outcome, 'e1')?.end).toEqual(new Date(at('11:30')));
+    expect(outcome.assumptions).toEqual([]);
   });
 
   it('用事の前に立寄りがあると、出発はそのまま、用事の開始が後ろにずれる。立寄りを消すと、計算し直す（AI は呼ばない）', async () => {
     const pharmacy = { ...SUPERMARKET, perishable: false, timing: 'before' };
-    const { deps, calls } = setup({ interpret: leaving({ stops: [pharmacy] }) });
-    const outcome = await startPlan(deps, context(), INPUT);
+    const { deps, calls } = prepare({ interpret: leaving({ stops: [pharmacy] }) });
+    const outcome = await begin(deps, context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
     const stopover = itemOf(outcome, 's2')!;
@@ -1719,7 +1867,7 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('書かれた終了（「12時まで」）は、概算と実際の移動時間が違っても、立寄りを足しても、動かさない', async () => {
-    const { deps, calls } = setup({
+    const { deps, calls } = prepare({
       interpret: leaving({ errands: [hospital({ endTime: '12:00' })] }),
       revise: intent({
         errands: [],
@@ -1734,7 +1882,7 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
         ...(request.offline && request.mode === 'train' && { minutes: 20 }),
       }),
     };
-    const outcome = await startPlan(uneven, context(), INPUT);
+    const outcome = await begin(uneven, context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
     expect(itemOf(outcome, 'e1')).toMatchObject({
@@ -1775,11 +1923,11 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
         ...(!request.offline && request.mode === 'train' && { minutes: 20 }),
       }),
     });
-    const { deps } = setup({
+    const { deps } = prepare({
       interpret: leaving({ errands: [hospital({ endTime: '10:25' })] }),
       revise: intent({ errands: [], stops: [], departureTime: '10:05' }),
     });
-    const outcome = await startPlan(fast(deps), context(), INPUT);
+    const outcome = await begin(fast(deps), context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(itemOf(outcome, 'e1')).toMatchObject({
       start: new Date(at('10:20')),
@@ -1873,8 +2021,8 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('出発の固定をやめた計画を、もう一度作り直しても（立寄りだけの修正・立寄りの削除）、固定に戻らない', async () => {
-    const { deps } = setup({ interpret: leaving() });
-    const first = await startPlan(deps, context(), INPUT);
+    const { deps } = prepare({ interpret: leaving() });
+    const first = await begin(deps, context(), INPUT);
     const withBank = await revisePlan(
       {
         ...deps,
@@ -1916,8 +2064,8 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('開始の時刻と家を出る時刻の両方が書かれていれば、開始を優先して逆算し、注意を出す', async () => {
-    const { deps } = setup({ interpret: leaving({ errands: [errand()] }) });
-    const outcome = await startPlan(deps, context(), INPUT);
+    const { deps } = prepare({ interpret: leaving({ errands: [errand()] }) });
+    const outcome = await begin(deps, context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.departure).toEqual(new Date(at('12:20')));
     expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('13:00')));
@@ -1926,15 +2074,18 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('あとの用事（開始が決まっている）があっても、最初の用事は出発から決める。あとの用事へは逆算する', async () => {
-    const { deps } = setup({
+    const { deps } = prepare({
       interpret: leaving({
         errands: [hospital(), errand({ startTime: '15:00', endTime: '16:00' })],
       }),
     });
-    // 用事が2件あるので、一覧の確認が出る（開始の時刻は聞かない）
-    const first = await startPlan(deps, context(), INPUT);
+    // 用事が2件あるので、一覧の確認が出る（開始の時刻は聞かない。何時ごろまでかは、このあと聞く）
+    const first = await begin(deps, context(), INPUT);
     expect(first.draft.pending?.kind).toBe('selection');
-    const outcome = await answerPlan(deps, context(), saved(first), { selectedIds: ['e1', 'e2'] });
+    const outcome = await finish(
+      deps,
+      await answerPlan(deps, context(), saved(first), { selectedIds: ['e1', 'e2'] }),
+    );
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
     expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('10:30')));
@@ -1948,8 +2099,8 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
       [hospital(), bank],
       [hospital(), errand({ startTime: '09:30', endTime: '09:45' })],
     ]) {
-      const { deps } = setup({ interpret: leaving({ errands }) });
-      const first = await startPlan(deps, context(), INPUT);
+      const { deps } = prepare({ interpret: leaving({ errands }) });
+      const first = await begin(deps, context(), INPUT);
       expect(first.draft.pending?.kind).toBe('selection');
       const outcome = await answerPlan(deps, context(), saved(first), {
         selectedIds: ['e1', 'e2'],
@@ -1961,8 +2112,8 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('家を出る時刻が過ぎていれば、「現在＋準備時間」に出て、仮定に出す', async () => {
-    const { deps } = setup({ interpret: leaving({ departureTime: '08:00' }) });
-    const outcome = await startPlan(deps, context(), INPUT);
+    const { deps } = prepare({ interpret: leaving({ departureTime: '08:00' }) });
+    const outcome = await begin(deps, context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.departure).toEqual(new Date(at('09:30')));
     expect(itemOf(outcome, 'e1')?.start).toEqual(new Date(at('10:00')));
@@ -1971,8 +2122,8 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
   });
 
   it('買い物だけの外出の出かける時刻は、いままでどおり', async () => {
-    const { deps } = setup({ interpret: leaving({ errands: [], stops: [SUPERMARKET] }) });
-    const outcome = await startPlan(deps, context(), INPUT);
+    const { deps } = prepare({ interpret: leaving({ errands: [], stops: [SUPERMARKET] }) });
+    const outcome = await begin(deps, context(), INPUT);
     expect(outcome.status).toBe('completed');
     expect(outcome.composed?.departure).toEqual(new Date(at('10:00')));
     expect(outcome.assumptions).toEqual([]);

@@ -569,7 +569,8 @@ export const defaultMinutes = (kind: DraftErrand['kind']): number => DURATION[ki
  * - 終了の時刻が書かれている（開始が無く終了がある／endFixed）：着くのがそれより前なら、終了はそのまま。
  *   着くのが終了以後なら、書かれた終了は使えないので、既定の長さにして、仮定に出す
  *   （provisional＝概算の到着で置くときは、仮の終了を置くだけで、印と仮定は変えない）
- * - それ以外：前の開始・終了の長さを保つ。無ければ既定の長さ（食事・飲み会のほかは、仮定に出す）
+ * - それ以外：前の開始・終了の長さを保つ。無ければ既定の長さ（食事・飲み会のほかは、仮定に出す。
+ *   ここに来るのは、確認の上限に達したあと・修正や削除のとき。新しい計画では、先に「何時ごろまでか」を質問する）
  */
 export function placeFloating(
   errand: DraftErrand,
@@ -605,10 +606,16 @@ export function placeFloating(
 
 /**
  * 用事に足りない項目。当日の入力の用事で、開始が過ぎているものは、開始を聞き直す。
- * floating（出発の時刻から開始を決める用事）は、開始・終了を不足にしない（場所だけを見る）
+ * floating（出発の時刻から開始を決める用事）は、開始を不足にしない（到着の時刻が開始になる）。
+ * 終了（何時ごろまでか）は、書かれていなければ不足にする（食事・飲み会は、既定の長さがあるので聞かない）
  */
 function missingOf(errand: DraftErrand, now: Date, floating?: DraftErrand): Missing[] {
-  if (errand === floating) return errand.at === 'place' && !errand.spot ? ['place'] : [];
+  if (errand === floating) {
+    return [
+      errand.at === 'place' && !errand.spot && ('place' as const),
+      !errand.end && !DURATION[errand.kind] && ('end' as const),
+    ].filter((m) => m !== false);
+  }
   const past =
     errand.source === 'input' &&
     !errand.assumed.includes('start') &&
@@ -644,7 +651,8 @@ const LABEL: Record<Missing, string> = {
 /**
  * 次に確認すること（無ければ undefined）。不足のある用事を、開始の早い順に、1回に1件ずつ聞く。
  * candidates は、場所を1つに決められなかった用事の、検索の結果。
- * 家を出る時刻が書かれていて、開始の無い用事が1件だけのとき（floatingErrand）は、その用事の開始・終了を聞かない
+ * 家を出る時刻が書かれていて、開始の無い用事が1件だけのとき（floatingErrand）は、その用事の開始を聞かない
+ * （終了が書かれていなければ、「何時ごろまでか」は聞く。質問の文に、家を出る時刻は入れない）
  */
 export function nextPending(
   draft: Draft,
@@ -652,7 +660,7 @@ export function nextPending(
   now: Date,
 ): Pending | undefined {
   fillDefaults(draft);
-  // 出発の時刻から開始を決める用事には、開始・終了を聞かない（場所だけ確かめる）
+  // 出発の時刻から開始を決める用事には、開始を聞かない（場所と、何時ごろまでかを確かめる）
   const floating = floatingErrand(draft);
   for (const errand of selectedErrands(draft)) {
     const missing = missingOf(errand, now, floating);
@@ -697,7 +705,8 @@ export function assume(
   const soon = later.startsWith(draft.date) ? later : atTime(draft.date, '23:30');
   // 仮定で置く開始。時刻の無い用事が複数あれば、前の用事が終わってから始める
   let slot = jstDate(now) === draft.date ? soon : atTime(draft.date, '10:00');
-  // 出発の時刻から開始を決める用事の開始・終了は、ここでは仮定しない（計画の組み立てが決める）
+  // 出発の時刻から開始を決める用事の開始・終了は、ここでは置かない（計画の組み立てが、到着の時刻から決める。
+  // 終了が無ければ、既定の長さにして、仮定に出す）
   const floating = floatingErrand(draft);
   for (const errand of selectedErrands(draft)) {
     const missing = missingOf(errand, now, floating);
