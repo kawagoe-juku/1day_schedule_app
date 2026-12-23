@@ -77,6 +77,24 @@ describe('findPlaces', () => {
     ]);
     expect(searches[0]).toMatchObject({ query: '東京駅', near: HOME, fields: 'basic' });
   });
+
+  it('地域（区・市・町名。種類に political を含む）の結果には、area を付ける。施設には付けない', async () => {
+    const { maps } = fakeMaps({
+      search: () => [
+        { ...place('新宿区', TOKYO), types: ['locality', 'political'] },
+        { ...place('新宿駅', TOKYO), types: ['train_station', 'transit_station'] },
+        place('種類なし', TOKYO),
+      ],
+    });
+    const found = await findPlaces(maps, '新宿', HOME);
+    expect(found).toEqual([
+      { placeId: 'p-新宿区', name: '新宿区', address: '新宿区の住所', location: TOKYO, area: true },
+      { placeId: 'p-新宿駅', name: '新宿駅', address: '新宿駅の住所', location: TOKYO },
+      { placeId: 'p-種類なし', name: '種類なし', address: '種類なしの住所', location: TOKYO },
+    ]);
+    expect(found[1]).not.toHaveProperty('area');
+    expect(found[1]).not.toHaveProperty('types');
+  });
 });
 
 describe('findStores', () => {

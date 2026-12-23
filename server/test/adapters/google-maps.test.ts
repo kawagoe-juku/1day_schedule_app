@@ -209,6 +209,32 @@ describe('Google Maps クライアント：正常', () => {
     expect(api.calls[0]?.headers.get('x-goog-fieldmask')).toContain('places.id');
   });
 
+  it('searchPlaces：場所の種類（types）を要求し、そのまま返す。basic の指定では、営業時間を要求しない', async () => {
+    const { api, client } = setup();
+    api.on('POST', SEARCH_TEXT, () =>
+      json({
+        places: [
+          {
+            id: 'p1',
+            displayName: { text: '新宿区' },
+            location: { latitude: 35.69, longitude: 139.7 },
+            types: ['locality', 'political'],
+          },
+          { id: 'p2', displayName: { text: '種類なし' } },
+        ],
+      }),
+    );
+    const places = await client.searchPlaces({ query: '新宿', fields: 'basic' });
+    expect(places.map((p) => p.types)).toEqual([['locality', 'political'], undefined]);
+    expect(api.calls[0]?.headers.get('x-goog-fieldmask')).toBe(
+      'places.id,places.displayName,places.formattedAddress,places.location,places.types',
+    );
+    await client.searchPlaces({ query: 'スーパー' });
+    const mask = api.calls[1]?.headers.get('x-goog-fieldmask') ?? '';
+    expect(mask).toContain('places.types');
+    expect(mask).toContain('places.currentOpeningHours.periods');
+  });
+
   it('searchPlaces：7日分の営業時間を、日本時間の日時にして返す', async () => {
     const { api, client } = setup();
     const point = (day: number, hour: number, minute = 0) => ({
