@@ -67,6 +67,9 @@ import {
 } from './lookup.js';
 import {
   normalizeInterpretation,
+  areaName,
+  durationIn,
+  facilityIn,
   normalizePatch,
   settleStopover,
   targetAnchors,
@@ -239,7 +242,17 @@ export async function answerPlan(
         }),
       );
       // 用事のいまの値を写しただけの項目は、回答から分かったことではないので、反映の前に消す
-      applyPatch(draft, errand.id, normalizePatch(current, patch));
+      const fresh = normalizePatch(current, patch);
+      // 出発から開始を決める用事の「何時ごろまでか」に、長さで答えた（「1時間くらい」）：開始が未定なので、
+      // AI は終了の時刻を正しく作れない。AI が開始を読まなかったときは、プログラムが回答から長さ（分）を読む。
+      // 長さが読めたら、AI が返した終了（「現在＋1時間」のような、長さから作った時刻かもしれない）は捨てる。
+      // 時刻の書き方がある回答（「11時まで」）は、長さとして読まないので、いままでどおり AI の終了を使う
+      const length =
+        pending.missing?.includes('end') && !fresh.startTime && errand === floatingErrand(draft)
+          ? durationIn(request.answer)
+          : undefined;
+      applyPatch(draft, errand.id, length ? { ...fresh, endTime: null } : fresh);
+      if (length) errand.minutes = length;
     }
     summary = `自由入力 ${[...request.answer].length}文字`;
   } else {
@@ -445,16 +458,38 @@ async function advance(
     if (deps.remainingMs() <= 0) throw new ExternalApiError('agent', 'deadline', 'timeout');
   };
 
-  // 場所の確定：固有の名称で、検索で見つかれば、その先頭を使う。それ以外は候補として残す
+  // 場所の確定：固有の名称で、検索で見つかれば、その先頭を使う。それ以外は候補として残す。
+  // 検索の先頭が、施設ではなく地域（「新宿」→「新宿区」）のときは、AI が固有と読んだかによらず、プログラムが分ける：
+  // - 件名に施設の語がある（「病院」）：「地名＋その語」で探し直し、その結果を候補に出す（区の名前を候補にしない）
+  // - 施設の語が無く（「飲み会」）、結果の名前が、書かれた地名か、それに「区」を付けたもの（areaName）：
+  //   確認なしで、その地域の代表点を使う（F4）。名前は、Google の名前から作ったものだけ（AI の文字列は使わない）
+  // - それ以外（都道府県・市の大きさ、名前が合わない）：下の、いままでどおりの扱い（地域の印は付けない）
   checkDeadline();
   const candidates = new Map<string, Spot[]>();
+  // 候補・いままでどおりの扱いで使う場所には、地域の印を残さない（印は、仮定「中心付近として…」を出すためのもの）
+  const plain = ({ area: _area, ...spot }: Spot): Spot => spot;
   await Promise.all(
     selectedErrands(draft)
       .filter((e) => e.at === 'place' && !e.spot && e.place)
       .map(async (errand) => {
-        const found = await findPlaces(deps.maps, errand.place ?? '', home);
-        if (errand.specific && found[0]) setSpot(errand, found[0], home);
-        else candidates.set(errand.id, found);
+        const place = errand.place ?? '';
+        const found = await findPlaces(deps.maps, place, home);
+        const [first] = found;
+        if (first?.area) {
+          const facility = facilityIn(errand.title);
+          if (facility) {
+            // 検索が 1 回増えるので、始める前に、締め切りを確かめる
+            checkDeadline();
+            const again = await findPlaces(deps.maps, `${place} ${facility}`, home);
+            const facilities = again.filter((s) => !s.area);
+            candidates.set(errand.id, (facilities.length > 0 ? facilities : found).map(plain));
+            return;
+          }
+          const name = areaName(place, first.name);
+          if (name) return setSpot(errand, { ...first, name }, home);
+        }
+        if (errand.specific && first) setSpot(errand, plain(first), home);
+        else candidates.set(errand.id, found.map(plain));
       }),
   );
 
@@ -524,7 +559,7 @@ async function advance(
   }
 
   // 家を出る時刻が書かれていても、出発を固定しなかったとき（用事の開始が決まっている、開始の無い用事が2件以上ある、
-  // 出発より前に始まる用事がある、開始を仮定で置いた）は、いままでどおり開始から逆算する。理由は1つではないので、文では限定しない
+  // 出発より前に始まる用事がある（出発までに終わる、自宅で迎える用事を除く）、開始を仮定で置いた）は、いままでどおり開始から逆算する。理由は1つではないので、文では限定しない
   if (draft.shoppingTime && !fixedDeparture && errands.some((e) => e.at === 'place' && e.spot)) {
     warnings.push(
       `家を出る時刻（${draft.shoppingTime}）は使わず、用事の開始の時刻から逆算しました`,
@@ -796,7 +831,19 @@ async function advance(
       ),
       stops: stops.flatMap((s) =>
         s.options && s.anchor && s.when
-          ? [{ id: s.id, category: s.category, anchor: s.anchor, when: s.when, options: s.options }]
+          ? [
+              {
+                id: s.id,
+                category: s.category,
+                anchor: s.anchor,
+                when: s.when,
+                options: s.options,
+                // 「◯◯のあと」と指された用事の近くの店に、後で寄ると決まった：その用事の直後に寄る
+                // （次の用事へ向かう直前ではなく）。下書きの値だけで決まるので、店と判断をそのまま使う作り直しでも同じ
+                rightAfter:
+                  s.timing === 'after' && s.when === 'after' && s.anchor === s.timingErrandId,
+              },
+            ]
           : [],
       ),
       homeBetween: draft.homeBetween,

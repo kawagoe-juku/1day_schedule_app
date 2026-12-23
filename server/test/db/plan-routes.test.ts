@@ -158,19 +158,20 @@ describe('POST /agent/plans', () => {
   it('家を出る時刻が書かれ、用事の開始が無いときは、その時刻を出発として保存する（用事の開始は、到着の時刻）', async () => {
     const { post, get } = await setup({
       interpret: intent({
-        errands: [errand({ title: '病院', startTime: null, endTime: null })],
+        // 終了が書かれている（「11時半まで」）ので、確認は出ない
+        errands: [errand({ title: '病院', startTime: null, endTime: '11:30' })],
         stops: [],
         departureTime: '10:00',
       }),
     });
-    const response = await post('10時に家を出て東京駅の病院に行く');
+    const response = await post('10時に家を出て東京駅の病院に行く。11時半まで');
     expect(response.statusCode).toBe(201);
     const body = response.json();
     expect(schemaErrors('Plan', body)).toEqual([]);
     expect(body).toMatchObject({
       status: 'completed',
       departureTime: '2026-11-25T10:00:00+09:00',
-      assumptions: ['「病院」の所要時間を 60 分と仮定しました'],
+      assumptions: [],
       warnings: [],
     });
     expect(body.items[0]).toMatchObject({

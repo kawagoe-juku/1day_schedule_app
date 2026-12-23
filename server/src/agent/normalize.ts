@@ -46,6 +46,40 @@ export function isVaguePlace(place: string): boolean {
   return VAGUE_PREFIX.test(name) || GENERIC_PLACES.has(name);
 }
 
+/** 一般名詞のうち、施設の種類ではないもの（地名と組み合わせて検索しても、行き先の候補にならない） */
+const NOT_FACILITY = new Set(['会社', '職場', '駅', '最寄り駅', '最寄駅']);
+/** 施設の一般名詞。長い語を先に見る（「歯医者」を「歯科」より先に、など） */
+const FACILITIES = [...GENERIC_PLACES]
+  .filter((word) => !NOT_FACILITY.has(word))
+  .sort((a, b) => b.length - a.length);
+
+/**
+ * 用事の件名に含まれる、施設の一般名詞（「病院」「内科受診」→ 内科、「新宿の内科」→ 内科）。無ければ undefined。
+ * 場所が地名だけ（「新宿」）で、検索の結果が地域になったとき、「地名＋この語」で探し直すのに使う。
+ * 返すのは、プログラムの表の語だけ（利用者の文は返さない）
+ */
+export function facilityIn(title: string): string | undefined {
+  const name = title.replace(/\s/g, '');
+  return FACILITIES.find((word) => name.includes(word));
+}
+
+/**
+ * 地名だけの場所（place）の検索の先頭が、地域（googleName）だったとき、確認なしで使えるなら、表示する名前を返す。
+ * 使えるのは、検索の結果の名前が、書かれた地名そのものか、それに「区」を付けたもののときだけ：
+ * - 「新宿」と「新宿区」→「新宿」（Google の名前から、末尾の「区」を除いたもの）
+ * - 「池袋」と「池袋」、「渋谷区」と「渋谷区」→ Google の名前
+ * - 都道府県・市・郡の大きさ（「東京」と「東京都」、「横浜市」と「横浜市」）、名前が合わないもの → undefined
+ *   （広すぎる地域の代表点を、確認なしで行き先にしない。いままでどおり、候補の確認などに回す）
+ * 返す文字列は、Google の名前から作ったものだけ（AI が書いた場所の文字列は、返さない）。空白は除いて比べる
+ */
+export function areaName(place: string, googleName: string): string | undefined {
+  const written = place.replace(/\s/g, '');
+  const found = googleName.replace(/\s/g, '');
+  if (!written || !found) return undefined;
+  if (found === `${written}区`) return found.slice(0, -1);
+  return found === written && !/[都道府県市郡]$/.test(found) ? found : undefined;
+}
+
 /** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
 const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);
@@ -89,6 +123,36 @@ export function normalizePatch(errand: PatchTarget, patch: ErrandPatch): ErrandP
     startTime: fresh(patch.startTime, errand.startTime),
     endTime: fresh(patch.endTime, errand.endTime),
   };
+}
+
+/** 長さの書き方：「1時間」「1.5時間」「1時間半」「1時間30分」、または「30分」 */
+const LENGTH = /(\d+(?:\.\d+)?)\s*時間\s*(?:(半)|(\d{1,3})\s*分)?|(\d{1,3})\s*分/g;
+
+/**
+ * 「何時ごろまでか」への回答から、長さ（分）を読む（「1時間くらい」「30分」「1時間半」「1.5時間」）。読めなければ undefined。
+ * 出発から開始を決める用事では、開始が未定なので、AI（差分の読み取り）は長さから終了の時刻を作れない。
+ * そのときだけ、プログラムが数字と単位（時間・半・分）を取り出す。利用者の文は、数字のほかは通さない。
+ * - 長さの書き方が、ちょうど 1 つで、その外に数字が残っていないときだけ読む。範囲・並べ書き（「30分〜1時間」
+ *   「2、3時間」）は読まない（足したり、片方を採ったりしない。答えた長さとして仮定に出さないので、あいまいなら読まない）
+ * - 時刻が書かれている回答（「11時まで」「11:30」「十一時まで」）は、長さとして読まない
+ * - 漢数字の長さ（「一時間」）は読まない。算用数字と混ざった長さ（「一時間30分」）も、読まない
+ * - 5 分〜12 時間の範囲だけ使う
+ */
+export function durationIn(answer: string): number | undefined {
+  const text = answer.normalize('NFKC');
+  // 時刻の書き方（漢数字の「十一時」も）があれば、読まない（AI が読んだ終了を使う）
+  if (/[\d〇零一二三四五六七八九十]\s*時(?!間)|\d\s*:\s*\d/.test(text)) return undefined;
+  const found = [...text.matchAll(LENGTH)];
+  const [match] = found;
+  if (!match || found.length !== 1) return undefined;
+  const rest = text.slice(0, match.index) + text.slice(match.index + match[0].length);
+  // 外に、数字・漢数字の長さ（「一時間30分」の「一時間」）が残っていたら、長さの一部だけを拾っているので、読まない
+  if (/\d|[〇零一二三四五六七八九十百半]\s*(?:時間|分)/.test(rest)) return undefined;
+  const [, hours, half, extra, minutes] = match;
+  const total = hours
+    ? Math.round(Number(hours) * 60) + (half ? 30 : 0) + (extra ? Number(extra) : 0)
+    : Number(minutes);
+  return total >= 5 && total <= 720 ? total : undefined;
 }
 
 /** 立寄りの候補のうち、前後を決めるのに使う項目（本番の StoreCandidate も、モデル比較の候補も、この形を持つ） */

@@ -109,6 +109,11 @@ export interface ComposeStop {
   /** 置く場所：home、または用事の ID（計画に無い用事の ID は、home として扱う） */
   anchor: string;
   when: 'before' | 'after';
+  /**
+   * 置く用事が終わったら、すぐに寄る（「歯医者のあとドラッグストア」）。同じ外出の中に次の用事があるときだけ効く：
+   * 印が無ければ、次の用事の開始から逆算した時刻（次の用事へ向かう直前）に寄る
+   */
+  rightAfter?: boolean;
   /** 店の候補。先頭が選んだ店で、残りは営業時間外だったときの替え */
   options: Store[];
 }
@@ -210,6 +215,11 @@ interface Segment {
   points: Point[];
   /** 時刻に合わせて探す「主な移動」の番号。それ以外は、近くの移動（徒歩など） */
   main: number;
+  /**
+   * 出発地の用事の終了から、順に置く立寄りの件数（points の 1〜soon 番。rightAfter の立寄り）。
+   * 到着から逆算する区間（arriveBy）だけで使う。0 なら、すべて逆算
+   */
+  soon: number;
   arriveBy?: Date;
   departAt?: Date;
   /** 出発を departAt ちょうどに固定する（家を出る時刻の指定。乗換の発車までの待ちは、移動に含める） */
@@ -230,6 +240,12 @@ interface Routed {
   arr: Date[];
   start: Date;
   end: Date;
+  /**
+   * 到着に間に合う、いちばん遅い出発（逆算した出発）。ふつうは start と同じ。
+   * 出発地の用事の直後に寄る立寄り（soon）があるときは、start は用事の終了で、latest はそれより後になる
+   * （latest が、出られる時刻より前なら、立寄りを入れると間に合わない）
+   */
+  latest: Date;
 }
 
 /** 取り直しのたびに変わる部分 */
@@ -257,9 +273,21 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
     if (current.length > 0) outings.push(current);
     current = [];
   };
-  // 出発から開始を決める用事は、仮の開始がほかの用事より後になっても、最初に回る用事のままにする
-  const order = (a: ComposeErrand, b: ComposeErrand) =>
-    Number(b.floating ?? false) - Number(a.floating ?? false) || byStart(a, b);
+  // 出発から開始を決める用事は、仮の開始がほかの用事より後になっても、場所へ行く用事の中で、最初に回る用事のままにする
+  // （時刻では比べない。家を出る時刻が過ぎていて「現在＋準備時間」に出るときも、先頭のまま）。
+  // 家を出る時刻までに終わる、場所へ行かない用事（朝食など）だけは、その前に並べる
+  // （後ろに並べると、そこで外出が区切られて、午後の用事が別の外出になってしまう）
+  // 「家を出る時刻まで」は、書かれた時刻（shoppingTime）で見る。fixedDeparture は、書かれた時刻が過ぎていると
+  // 「現在＋準備時間」にずれるので、それで見ると、書かれた出発より後の予定（外出先で迎える予定など）まで前に並ぶ
+  // （出発を固定する条件 floatingErrand と同じ：書かれた出発までに終わる用事だけ）
+  const { fixedDeparture } = input;
+  const written =
+    fixedDeparture && input.shoppingTime
+      ? new Date(atJst(input.date, input.shoppingTime))
+      : fixedDeparture;
+  const rank = (e: ComposeErrand) =>
+    written && e.at !== 'place' && e.end <= written ? 0 : e.floating ? 1 : 2;
+  const order = (a: ComposeErrand, b: ComposeErrand) => rank(a) - rank(b) || byStart(a, b);
   for (const errand of [...input.errands].sort(order)) {
     const previous = current.at(-1);
     if (errand.at === 'place' && errand.location) {
@@ -309,7 +337,7 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
     const base = `${from?.errand.id ?? 'home'}>${to?.errand.id ?? 'home'}`;
     const hurry = state.hurry.has(base);
     // 出発地側の立寄り（近い順）と、到着地側の立寄り（到着地に近いものを最後に）
-    const near = hurry
+    const nearest = hurry
       ? []
       : side(
           (s) =>
@@ -317,6 +345,15 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
             (from ? whenOf(s) === 'after' : first && (shopping || whenOf(s) === 'before')),
           from?.location ?? input.home,
         );
+    // 用事 → 次の用事の区間：「その用事のあと」と指された立寄りを先に並べ、用事の終了から順に置く
+    // （用事 → 自宅の区間は、もともと用事の終了から順に置くので、並べ替えない）
+    const soonOf = (p: Point) =>
+      from !== undefined &&
+      to !== undefined &&
+      p.stop?.rightAfter === true &&
+      !state.later.has(p.id);
+    const near = [...nearest.filter(soonOf), ...nearest.filter((p) => !soonOf(p))];
+    const soon = nearest.filter(soonOf).length;
     const far =
       hurry || shopping
         ? []
@@ -341,6 +378,7 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
       points,
       // 買い物だけの外出は、すべて近くの移動
       main: shopping ? -1 : near.length,
+      soon: time.arriveBy ? soon : 0,
       ...time,
       source: from,
       target: to,
@@ -359,7 +397,10 @@ function outline(input: ComposeInput, state: State, shoppingStart: Date) {
   return { segments, places };
 }
 
-/** 区間の移動を取得し、時刻を置く。到着の指定があれば逆算、出発の指定があれば順に計算する */
+/**
+ * 区間の移動を取得し、時刻を置く。到着の指定があれば逆算、出発の指定があれば順に計算する。
+ * 逆算する区間でも、出発地の用事の直後に寄る立寄り（先頭の soon 件）は、用事の終了から順に置く
+ */
 async function route(seg: Segment, mode: Mode, travel: Travel): Promise<Routed> {
   const { points } = seg;
   const count = points.length - 1;
@@ -377,13 +418,31 @@ async function route(seg: Segment, mode: Mode, travel: Travel): Promise<Routed> 
   const legs: Leg[] = [];
   const dep: Date[] = [];
   const arr: Date[] = [];
+  let latest: Date | undefined;
   if (seg.arriveBy) {
+    const soon = seg.source ? seg.soon : 0;
     let cursor = seg.arriveBy;
-    for (let i = count - 1; i >= 0; i--) {
+    for (let i = count - 1; i >= soon; i--) {
       const leg = (legs[i] = await (pending[i] ?? request(i, { arriveBy: cursor })));
       arr[i] = leg.arrival ?? cursor;
       dep[i] = leg.departure ?? add(arr[i]!, -leg.minutes);
       cursor = add(dep[i]!, -points[i]!.dwell);
+    }
+    if (soon > 0 && seg.source) {
+      // cursor は、最後の「直後の立寄り」に着いていなければならない時刻。そこまでは、用事の終了から順に置く。
+      // 「用事の終了」は、その場所を出られる時刻（同じ場所でそのまま迎える予定（stay）が続くなら、その終了）。
+      // 指された用事の終了からにすると、立寄りのあと、続く予定のために元の場所へ戻る移動と、その時間の確認が要る
+      // （区間は、出発地 → 立寄り → 到着地の一方向で組んでいる）ので、そうしていない
+      // （近くの移動なので、時刻表は無い）
+      const deadline = cursor;
+      let clock = seg.source.end;
+      for (let i = 0; i < soon; i++) {
+        const leg = (legs[i] = await pending[i]!);
+        dep[i] = clock;
+        arr[i] = add(clock, leg.minutes);
+        clock = add(arr[i]!, points[i + 1]!.dwell);
+      }
+      latest = new Date(deadline.getTime() - (arr[soon - 1]!.getTime() - seg.source.end.getTime()));
     }
   } else if (seg.departAt) {
     let cursor = seg.departAt;
@@ -395,7 +454,7 @@ async function route(seg: Segment, mode: Mode, travel: Travel): Promise<Routed> 
       cursor = add(arr[i]!, points[i + 1]!.dwell);
     }
   }
-  return { seg, legs, dep, arr, start: dep[0]!, end: arr[count - 1]! };
+  return { seg, legs, dep, arr, start: dep[0]!, end: arr[count - 1]!, latest: latest ?? dep[0]! };
 }
 
 /**
@@ -420,8 +479,9 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
     // 逆算した出発が、出られる時刻（自宅なら現在、用事ならその終了）より前：立寄りを外す。
     // 主な移動だけでも（便を待つ分の余裕を見て）間に合わないなら、出られる時刻に出る経路に切り替える。
     // 取り直したあとも残れば注意
+    // （用事の直後に寄る立寄りがある区間は、立寄りを入れたうえで間に合う、いちばん遅い出発で見る）
     const earliest = seg.source?.end ?? input.now;
-    if (seg.arriveBy && r.start < earliest) {
+    if (seg.arriveBy && r.latest < earliest) {
       if (fix) {
         const direct = add(seg.arriveBy, -(r.legs[seg.main]?.minutes ?? 0) - WAIT_MINUTES);
         if (seg.points.every((p) => !p.stop) || direct < earliest) state.hurry.add(seg.base);
@@ -430,7 +490,7 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
         return;
       }
       warnings.push(
-        `${seg.points[0]!.name}を出る時刻（${hhmm(r.start)}）に、約${minutesBetween(r.start, earliest)}分間に合いません`,
+        `${seg.points[0]!.name}を出る時刻（${hhmm(r.latest)}）に、約${minutesBetween(r.latest, earliest)}分間に合いません`,
       );
     }
     if (!seg.source && r.start >= input.now && r.start < add(input.now, input.preparationMinutes)) {
@@ -443,6 +503,8 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
         `「${seg.target.errand.title}」に、約${minutesBetween(seg.target.errand.start, r.end)}分遅れる見込みです`,
       );
       // 遅れの波及（再計算はしない）
+      // 次の区間の、実際の出発（start）と比べる。用事の直後に寄る立寄りがある区間は、用事の終了に出るので、
+      // 間に合う、いちばん遅い出発（latest）と比べると、数時間あとになって、波及を見逃す
       if (next?.seg.source?.errand.id === seg.target.errand.id && r.end > next.start) {
         warnings.push('遅れにより、そのあとの予定にも影響が出る可能性があります');
       }
@@ -452,7 +514,8 @@ function review(routed: Routed[], input: ComposeInput, state: State, fix: boolea
       if (!point.stop || !point.store) return;
       // 営業時間が分からない店（ほかに候補が無いときだけ入る）は確かめられない。注意は planner が出す
       if (!point.store.openingPeriods) return;
-      const from = seg.arriveBy ? add(r.dep[i]!, -point.dwell) : r.arr[i - 1]!;
+      // 逆算で置いた立寄りは「次の移動の出発 − 滞在」、順に置いた立寄り（用事の直後を含む）は、到着の時刻
+      const from = seg.arriveBy && i > seg.soon ? add(r.dep[i]!, -point.dwell) : r.arr[i - 1]!;
       const open = (store: Store) => isOpenDuring(store, from, add(from, point.dwell)) === true;
       if (open(point.store)) return;
       if (!fix) {
@@ -580,7 +643,8 @@ function toItems(routed: Routed[], input: ComposeInput, places: Places): Compose
           itemType: point.stop.category === 'restaurant' ? 'meal' : 'stopover',
           title: clip(name, 100),
           start: r.arr[i]!,
-          end: r.dep[i + 1]!,
+          // 用事の直後に寄った立寄りは、滞在が済んだら終わり（次の移動の出発まで、店にいるわけではない）
+          end: i < seg.soon ? add(r.arr[i]!, point.dwell) : r.dep[i + 1]!,
           locationName: name,
           location: point.location,
           store: { placeId, name, address, pointProgramCode },

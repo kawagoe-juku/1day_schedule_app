@@ -41,6 +41,11 @@ export interface Place {
   name: string;
   address?: string;
   location?: LatLng;
+  /**
+   * 場所の種類（Places API (New) の種類名。例：restaurant、locality、political）。
+   * 区・市・町名などの地域は political を含む
+   */
+  types?: string[];
   /** 今営業しているか（営業時間の情報が無い場所は undefined） */
   openNow?: boolean;
   /**
@@ -191,6 +196,7 @@ const PlaceResponse = z.object({
   displayName: z.object({ text: z.string() }).optional(),
   formattedAddress: z.string().optional(),
   location: z.object({ latitude: z.number(), longitude: z.number() }).optional(),
+  types: z.array(z.string()).optional(),
   currentOpeningHours: z
     .object({
       openNow: z.boolean().optional(),
@@ -215,7 +221,9 @@ const RoutesResponse = z.object({
     .default([]),
 });
 
-const BASIC_FIELDS = ['id', 'displayName', 'formattedAddress', 'location'];
+// types は、名前・住所・位置と同じ料金の区分（Text Search Pro）。足しても区分は上がらない
+// （営業時間は、1つ上の区分 Text Search Enterprise。Google の Text Search (New) の FieldMask の表で確認：2026-12-23）
+const BASIC_FIELDS = ['id', 'displayName', 'formattedAddress', 'location', 'types'];
 const PLACE_FIELDS = [
   ...BASIC_FIELDS,
   'currentOpeningHours.openNow',
@@ -252,6 +260,7 @@ const toPlace = (p: z.infer<typeof PlaceResponse>): Place => ({
   name: p.displayName?.text ?? '',
   address: p.formattedAddress,
   location: p.location ? { lat: p.location.latitude, lng: p.location.longitude } : undefined,
+  types: p.types,
   openNow: p.currentOpeningHours?.openNow,
   openingPeriods: toOpeningPeriods(p.currentOpeningHours?.periods),
 });

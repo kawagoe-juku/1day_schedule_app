@@ -24,9 +24,18 @@ import {
 import { pointProgramOf } from './point-chains.js';
 import { STORE_LABEL, STORE_TYPE, type StoreCategory } from './prompts.js';
 
-export type Spot = Omit<Store, 'openingPeriods' | 'pointProgramCode'>;
+export type Spot = Omit<Store, 'openingPeriods' | 'pointProgramCode'> & {
+  /** 施設ではなく、地域（区・市・町名など）。位置は、その地域の代表点 */
+  area?: true;
+};
 
-/** 場所を探す（用事の場所の確定と、場所の候補）。near に近い順ではなく、Google の順のまま返す */
+/** 地域（区・市・町名など）を表す、場所の種類 */
+const AREA_TYPE = 'political';
+
+/**
+ * 場所を探す（用事の場所の確定と、場所の候補）。near に近い順ではなく、Google の順のまま返す。
+ * 「新宿」のような地名だけの検索では、施設ではなく地域（「新宿区」）が返ることがある。その結果には area を付ける
+ */
 export async function findPlaces(
   maps: GoogleMapsClient,
   query: string,
@@ -40,8 +49,18 @@ export async function findPlaces(
     maxResults: limit,
     fields: 'basic',
   });
-  return places.flatMap(({ placeId, name, address, location }) =>
-    location && name ? [{ placeId, name, address, location }] : [],
+  return places.flatMap(({ placeId, name, address, location, types }) =>
+    location && name
+      ? [
+          {
+            placeId,
+            name,
+            address,
+            location,
+            ...(types?.includes(AREA_TYPE) && { area: true as const }),
+          },
+        ]
+      : [],
   );
 }
 
