@@ -1165,3 +1165,196 @@ describe('composePlan：家を出る時刻を固定する（出発から順に�
     ]);
   });
 });
+
+describe('composePlan：用事の直後に寄る立寄り（rightAfter。「歯医者のあとドラッグストア」）', () => {
+  const two = [errand('e1', '10:00', '11:00'), errand('e2', '15:00', '16:00')];
+  const soon = (id: string, options: Store[]): ComposeStop => ({
+    ...stop(id, 'e1', 'after', options),
+    rightAfter: true,
+  });
+  const itemOf = (items: ComposedItem[], sourceId: string) =>
+    items.find((i) => i.sourceId === sourceId)!;
+
+  it('前の用事が終わったら、すぐに寄る。滞在が済んだら終わり。次の用事へは、いままでどおり逆算した便で向かう', async () => {
+    const plan = await composePlan(
+      input({ errands: two, stops: [soon('s1', [store('店D', TOKYO)])] }),
+      fakeTravel().travel,
+    );
+    expect(lines(plan.items).slice(3, 7)).toEqual([
+      '11:00 move MAIN 徒歩で店Dへ',
+      '11:10 stopover MAIN 店D',
+      // 10 分前（14:50）に着く便：14:48 着・14:18 発
+      '14:18 move MAIN 電車で新宿駅へ',
+      '15:00 errand MAIN 用事e2',
+    ]);
+    expect(itemOf(plan.items, 's1').end).toEqual(at('11:40'));
+    expect(plan.warnings).toEqual([]);
+    // 遅刻厳禁でなければ、5 分前（14:55）に着く便
+    const relaxed = await composePlan(
+      input({ errands: two, stops: [soon('s1', [store('店D', TOKYO)])], priority: 'save_money' }),
+      fakeTravel().travel,
+    );
+    expect(lines(relaxed.items).slice(3, 6)).toEqual([
+      '11:00 move MAIN 徒歩で店Dへ',
+      '11:10 stopover MAIN 店D',
+      '14:23 move MAIN 電車で新宿駅へ',
+    ]);
+  });
+
+  it('印のある立寄りが先（用事の直後）、印の無い立寄りは、次の用事へ向かう直前のまま', async () => {
+    const plan = await composePlan(
+      input({
+        errands: two,
+        stops: [
+          // 近いのは店F だが、印のある店D を先に回る
+          stop('s2', 'e1', 'after', [store('店F', TOKYO, 0.0005)]),
+          soon('s1', [store('店D', TOKYO, 0.002)]),
+        ],
+      }),
+      fakeTravel().travel,
+    );
+    expect(lines(plan.items).slice(3, 9)).toEqual([
+      '11:00 move MAIN 徒歩で店Dへ',
+      '11:10 stopover MAIN 店D',
+      '13:38 move MAIN 徒歩で店Fへ',
+      '13:48 stopover MAIN 店F',
+      '14:18 move MAIN 電車で新宿駅へ',
+      '15:00 errand MAIN 用事e2',
+    ]);
+    expect(itemOf(plan.items, 's1').end).toEqual(at('11:40'));
+    expect(itemOf(plan.items, 's2').end).toEqual(at('14:18'));
+  });
+
+  it('立寄りを入れると次の用事に間に合わなければ、いままでと同じ注意で、立寄りを外す', async () => {
+    const plan = await composePlan(
+      input({
+        errands: [errand('e1', '10:00', '11:00'), errand('e2', '12:00', '13:00')],
+        stops: [soon('s1', [store('店D', TOKYO)])],
+      }),
+      fakeTravel().travel,
+    );
+    expect(plan.items.some((i) => i.itemType === 'stopover')).toBe(false);
+    expect(plan.warnings).toEqual(['移動の時間が足りないため、「店D」への立寄りを外しました']);
+    expect(lines(plan.items)[3]).toBe('11:18 move MAIN 電車で新宿駅へ');
+  });
+
+  it('ちょうど間に合うときは、立寄りを入れる（用事の終了 → 徒歩 → 滞在 → 便の出発）', async () => {
+    // 11:00 終了 → 11:10 着 → 11:40 まで。12:30 の 10 分前（12:20）に着く便は 12:18 着・11:48 発
+    const plan = await composePlan(
+      input({
+        errands: [errand('e1', '10:00', '11:00'), errand('e2', '12:30', '13:00')],
+        stops: [soon('s1', [store('店D', TOKYO)])],
+      }),
+      fakeTravel().travel,
+    );
+    expect(lines(plan.items).slice(3, 6)).toEqual([
+      '11:00 move MAIN 徒歩で店Dへ',
+      '11:10 stopover MAIN 店D',
+      '11:48 move MAIN 電車で新宿駅へ',
+    ]);
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it('営業時間は、着く時刻（用事の直後）で確かめる：閉まっていれば次の候補に替える。無ければ外す', async () => {
+    // 店D は 12 時から（逆算の時刻なら開いているが、11:10 には閉まっている）
+    const closed = store('店D', TOKYO, 0.001, ['12:00', '20:00']);
+    const replaced = await composePlan(
+      input({ errands: two, stops: [soon('s1', [closed, store('店G', TOKYO, 0.002)])] }),
+      fakeTravel().travel,
+    );
+    expect(lines(replaced.items).slice(3, 5)).toEqual([
+      '11:00 move MAIN 徒歩で店Gへ',
+      '11:10 stopover MAIN 店G',
+    ]);
+    expect(replaced.warnings).toEqual([]);
+    const dropped = await composePlan(
+      input({ errands: two, stops: [soon('s1', [closed])] }),
+      fakeTravel().travel,
+    );
+    expect(dropped.items.some((i) => i.itemType === 'stopover')).toBe(false);
+    expect(dropped.warnings).toEqual([
+      '到着する時刻に営業していないため、「店D」への立寄りを外しました',
+    ]);
+    // 印が無ければ、いままでどおり、逆算の時刻（13:48）で確かめるので、寄れる
+    const late = await composePlan(
+      input({ errands: two, stops: [stop('s1', 'e1', 'after', [closed])] }),
+      fakeTravel().travel,
+    );
+    expect(lines(late.items)[4]).toBe('13:48 stopover MAIN 店D');
+  });
+
+  it('用事が1件・最後の用事のあと・「いったん帰宅する」の前は、印があっても変わらない（もともと用事の終了から順に置く）', async () => {
+    const cases: Partial<ComposeInput>[] = [
+      { stops: [stop('s1', 'e1', 'after', [store('店D', TOKYO)])] },
+      {
+        errands: two,
+        stops: [stop('s1', 'e2', 'after', [store('店E', SHINJUKU)])],
+      },
+      {
+        errands: two,
+        homeBetween: ['e1'],
+        stops: [
+          stop('s1', 'e1', 'after', [store('店D', TOKYO, 0.002)]),
+          stop('s2', 'e1', 'after', [store('店F', TOKYO, 0.0005)]),
+        ],
+      },
+    ];
+    for (const base of cases) {
+      const plain = await composePlan(input(base), fakeTravel().travel);
+      const marked = await composePlan(
+        input({ ...base, stops: base.stops!.map((s, i) => ({ ...s, rightAfter: i === 0 })) }),
+        fakeTravel().travel,
+      );
+      expect(lines(marked.items)).toEqual(lines(plain.items));
+      expect(marked.items.map((i) => i.end)).toEqual(plain.items.map((i) => i.end));
+      expect(marked.warnings).toEqual(plain.warnings);
+    }
+  });
+
+  it('前の用事が、出発から決めた用事（floating）のときは、置き直した終了の直後に寄る', async () => {
+    const plan = await composePlan(
+      input({
+        errands: [
+          errand('e1', '09:20', '10:20', { floating: true }),
+          errand('e2', '14:00', '15:00'),
+        ],
+        fixedDeparture: at('09:00'),
+        stops: [soon('s1', [store('店D', TOKYO)])],
+      }),
+      fakeTravel().travel,
+    );
+    // 09:00 に出て 09:33 に着く。用事は 10:33 まで
+    expect(lines(plan.items).slice(0, 7)).toEqual([
+      '09:00 departure DEPARTURE 自宅を出発',
+      '09:00 move OUTBOUND 電車で東京駅へ',
+      '09:33 errand MAIN 用事e1',
+      '10:33 move MAIN 徒歩で店Dへ',
+      '10:43 stopover MAIN 店D',
+      '13:18 move MAIN 電車で新宿駅へ',
+      '14:00 errand MAIN 用事e2',
+    ]);
+    expect(itemOf(plan.items, 's1').end).toEqual(at('11:13'));
+  });
+
+  it('後に回した立寄り（前には開いていなかった店）には、効かない', async () => {
+    // e2 の前に寄る指定の店が、前には閉まっている → e2 の後に回る（印があっても、直後の扱いにしない）
+    const plan = await composePlan(
+      input({
+        errands: two,
+        stops: [
+          {
+            ...stop('s1', 'e2', 'before', [store('店E', SHINJUKU, 0.001, ['16:00', '20:00'])]),
+            rightAfter: true,
+          },
+        ],
+      }),
+      fakeTravel().travel,
+    );
+    expect(lines(plan.items).slice(-4)).toEqual([
+      '16:00 move RETURN 徒歩で店Eへ',
+      '16:10 stopover RETURN 店E',
+      '16:43 move RETURN 電車で自宅へ',
+      '17:13 return RETURN 帰宅',
+    ]);
+  });
+});
