@@ -68,6 +68,7 @@ import {
 import {
   normalizeInterpretation,
   durationIn,
+  facilityIn,
   normalizePatch,
   settleStopover,
   targetAnchors,
@@ -456,16 +457,29 @@ async function advance(
     if (deps.remainingMs() <= 0) throw new ExternalApiError('agent', 'deadline', 'timeout');
   };
 
-  // 場所の確定：固有の名称で、検索で見つかれば、その先頭を使う。それ以外は候補として残す
+  // 場所の確定：固有の名称で、検索で見つかれば、その先頭を使う。それ以外は候補として残す。
+  // 検索の先頭が、施設ではなく地域（「新宿」→「新宿区」）のときは、AI が固有と読んだかによらず、プログラムが分ける：
+  // - 件名に施設の語がある（「病院」）：「地名＋その語」で探し直し、その結果を候補に出す（区の名前を候補にしない）
+  // - 施設の語が無い（「飲み会」）：確認なしで、その地域の代表点を使う（F4）。名前は、書かれた地名のまま
   checkDeadline();
   const candidates = new Map<string, Spot[]>();
+  // 候補には、地域の印を残さない（確認の選択肢として、下書きに保存される）
+  const plain = ({ area: _area, ...spot }: Spot): Spot => spot;
   await Promise.all(
     selectedErrands(draft)
       .filter((e) => e.at === 'place' && !e.spot && e.place)
       .map(async (errand) => {
-        const found = await findPlaces(deps.maps, errand.place ?? '', home);
-        if (errand.specific && found[0]) setSpot(errand, found[0], home);
-        else candidates.set(errand.id, found);
+        const place = errand.place ?? '';
+        const found = await findPlaces(deps.maps, place, home);
+        const [first] = found;
+        if (first?.area) {
+          const facility = facilityIn(errand.title);
+          if (!facility) return setSpot(errand, { ...first, name: place }, home);
+          const again = await findPlaces(deps.maps, `${place} ${facility}`, home);
+          const facilities = again.filter((s) => !s.area);
+          candidates.set(errand.id, (facilities.length > 0 ? facilities : found).map(plain));
+        } else if (errand.specific && first) setSpot(errand, first, home);
+        else candidates.set(errand.id, found.map(plain));
       }),
   );
 

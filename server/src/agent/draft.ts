@@ -425,6 +425,12 @@ export const assumptionsOf = (draft: Draft): string[] => [
         return value ? [`「${e.title}」${ASSUMED_LABEL[m]}${value}と仮定しました`] : [];
       }),
     ),
+    // 地名だけの場所を、確認なしで使った（位置は、その地域の代表点。駅から離れていることがある）
+    ...selectedErrands(draft).flatMap((e) =>
+      e.spot?.area && !e.assumed.includes('place')
+        ? [`「${e.title}」の場所は「${e.spot.name}」の中心付近として計画しました`]
+        : [],
+    ),
   ]),
 ];
 

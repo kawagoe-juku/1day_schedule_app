@@ -2358,3 +2358,159 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     expect(moved.outcome.draft.errands[0]).toMatchObject({ start: at('15:00'), end: at('16:00') });
   });
 });
+
+describe('場所が地名だけで、検索の結果が地域（区・市・町名）のとき', () => {
+  const AREA = { lat: 35.69, lng: 139.7 };
+  const area = (name: string) => ({
+    placeId: `p-${name}`,
+    name,
+    address: `東京都${name}`,
+    location: AREA,
+    types: ['locality', 'political'],
+  });
+  const facility = (name: string, lat = AREA.lat + 0.002) => ({
+    placeId: `p-${name}`,
+    name,
+    address: `${name}の住所`,
+    location: { lat, lng: AREA.lng },
+    types: ['hospital', 'health'],
+  });
+  const basic = (searches: { fields?: string; query: string }[]) =>
+    searches.filter((s) => s.fields === 'basic').map((s) => s.query);
+  const only = (overrides: Record<string, unknown>) =>
+    intent({ errands: [errand(overrides)], stops: [] });
+
+  it('件名に施設の語がある（「病院」）：「地名＋その語」で探し直し、その結果を候補に出す（区の名前を候補にしない）', async () => {
+    const { deps, searches } = setup(
+      { interpret: only({ title: '病院', place: '新宿', placeIsSpecific: false }) },
+      {
+        places: {
+          新宿: [area('新宿区')],
+          '新宿 病院': [facility('新宿中央病院'), facility('西新宿クリニック', AREA.lat + 0.004)],
+        },
+      },
+    );
+    const first = await startPlan(deps, context(), INPUT);
+    expect(basic(searches)).toEqual(['新宿', '新宿 病院']);
+    expect(first.status).toBe('clarifying');
+    expect(first.draft.pending).toMatchObject({
+      kind: 'place',
+      question: '「病院」の場所はどちらですか？',
+    });
+    expect(first.draft.pending?.options?.map((o) => o.name)).toEqual([
+      '新宿中央病院',
+      '西新宿クリニック',
+    ]);
+    // 選んだ病院で計画ができる（仮定は出ない）
+    const outcome = await answerPlan(deps, context(), saved(first), { selectedIds: ['p1'] });
+    expect(outcome.status).toBe('completed');
+    expect(titles(outcome)).toContain('電車で新宿中央病院へ');
+    expect(outcome.assumptions).toEqual([]);
+    expect(JSON.stringify(outcome.draft)).not.toMatch(/"area"|political/);
+  });
+
+  it('AI が固有と読んでいても（placeIsSpecific が true）、施設の語があれば、候補を出す（「新宿区」を確認なしで使わない）', async () => {
+    const { deps } = setup(
+      { interpret: only({ title: '内科受診', place: '新宿', placeIsSpecific: true }) },
+      { places: { 新宿: [area('新宿区')], '新宿 内科': [facility('新宿内科')] } },
+    );
+    const first = await startPlan(deps, context(), INPUT);
+    expect(first.status).toBe('clarifying');
+    expect(first.draft.pending?.options?.map((o) => o.name)).toEqual(['新宿内科']);
+  });
+
+  it('施設の語が無い（「飲み会」）：固有でないと読まれていても、確認なしで使う。名前は書かれた地名で、仮定に出す', async () => {
+    for (const placeIsSpecific of [false, true]) {
+      const { deps, searches, calls } = setup(
+        { interpret: only({ title: '飲み会', kind: 'party', place: '渋谷', placeIsSpecific }) },
+        { places: { 渋谷: [area('渋谷区'), facility('渋谷駅')] } },
+      );
+      const outcome = await startPlan(deps, context(), INPUT);
+      expect(outcome.status).toBe('completed');
+      expect(outcome.questions).toBe(0);
+      expect(basic(searches)).toEqual(['渋谷']);
+      expect(outcome.draft.errands[0]).toMatchObject({
+        spot: { placeId: 'p-渋谷区', name: '渋谷', location: AREA, area: true },
+        assumed: [],
+      });
+      expect(titles(outcome)).toContain('電車で渋谷へ');
+      expect(titles(outcome)).not.toContain('電車で渋谷区へ');
+      expect(outcome.assumptions).toEqual([
+        '「飲み会」の場所は「渋谷」の中心付近として計画しました',
+      ]);
+      // 判断（AI②）に渡す場所の名前も、書かれた地名
+      const sent = calls.find((c) => c.operation === 'decide')?.data as
+        { errands: { place: string }[] } | undefined;
+      expect(sent?.errands[0]?.place).toBe('渋谷');
+    }
+  });
+
+  it('確認なしで使った地名の仮定は、作り直し（立寄りの削除）でも出る。場所を変えたら消える', async () => {
+    const { deps } = setup(
+      {
+        interpret: intent({
+          errands: [errand({ title: '打ち合わせ', place: '池袋', placeIsSpecific: false })],
+        }),
+        revise: intent({
+          errands: [{ ...errand({ title: '打ち合わせ', place: '東京駅' }), id: 'e1' }],
+          stops: [],
+        }),
+      },
+      { places: { 池袋: [area('豊島区')] } },
+    );
+    const outcome = await startPlan(deps, context(), INPUT);
+    const NOTE = '「打ち合わせ」の場所は「池袋」の中心付近として計画しました';
+    expect(outcome.assumptions).toEqual([NOTE]);
+    const removed = await removeItem(deps, context(), saved(outcome), 's2');
+    expect(removed.assumptions).toEqual([NOTE]);
+    const revised = await revisePlan(deps, context(), saved(removed), {
+      instruction: '場所は東京駅',
+    });
+    expect(revised.status).toBe('completed');
+    expect(revised.draft.errands[0]?.spot).toMatchObject({ name: '東京駅' });
+    expect(revised.draft.errands[0]?.spot).not.toHaveProperty('area');
+    expect(revised.assumptions).toEqual([]);
+  });
+
+  it('検索の先頭が地域でなければ、いままでどおり（固有なら先頭を使い、固有でなければ候補を出す。探し直さない）', async () => {
+    const places = { 新宿: [facility('新宿駅'), area('新宿区')] };
+    const specific = setup(
+      { interpret: only({ title: '病院', place: '新宿', placeIsSpecific: true }) },
+      { places },
+    );
+    const used = await startPlan(specific.deps, context(), INPUT);
+    expect(used.status).toBe('completed');
+    expect(used.draft.errands[0]?.spot).toEqual({
+      placeId: 'p-新宿駅',
+      name: '新宿駅',
+      address: '新宿駅の住所',
+      location: { lat: AREA.lat + 0.002, lng: AREA.lng },
+    });
+    expect(basic(specific.searches)).toEqual(['新宿']);
+    expect(used.assumptions).toEqual([]);
+
+    const vague = setup(
+      { interpret: only({ title: '病院', place: '新宿', placeIsSpecific: false }) },
+      { places },
+    );
+    const asked = await startPlan(vague.deps, context(), INPUT);
+    expect(asked.status).toBe('clarifying');
+    expect(asked.draft.pending?.options?.map((o) => o.name)).toEqual(['新宿駅', '新宿区']);
+    expect(basic(vague.searches)).toEqual(['新宿']);
+    // 候補には、地域の印を残さない
+    expect(JSON.stringify(asked.draft)).not.toContain('"area"');
+  });
+
+  it('探し直しの結果が 0 件（または地域だけ）なら、元の候補のまま', async () => {
+    for (const again of [[], [area('新宿')]]) {
+      const { deps, searches } = setup(
+        { interpret: only({ title: '病院', place: '新宿', placeIsSpecific: false }) },
+        { places: { 新宿: [area('新宿区')], '新宿 病院': again } },
+      );
+      const first = await startPlan(deps, context(), INPUT);
+      expect(basic(searches)).toEqual(['新宿', '新宿 病院']);
+      expect(first.status).toBe('clarifying');
+      expect(first.draft.pending?.options?.map((o) => o.name)).toEqual(['新宿区']);
+    }
+  });
+});
