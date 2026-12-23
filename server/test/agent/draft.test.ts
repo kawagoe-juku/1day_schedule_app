@@ -451,6 +451,39 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(floatingErrand(atHome)).toBeUndefined();
   });
 
+  it('仮定：ほかの用事の開始を仮定で置く回は、出発を固定しないので、その用事の開始・終了も、ここで置く（計画から消えない）', () => {
+    // 今日 15:00。「9時半に家を出て病院に行く。10時に待ち合わせ」：待ち合わせの開始は過ぎている
+    const late = new Date(at('15:00'));
+    const meeting = errand({ title: '待ち合わせ', startTime: '10:00', endTime: '11:00' });
+    const draft = leaving({ errands: [hospital, meeting] });
+    for (const e of draft.errands) e.spot = TOKYO;
+    expect(floatingErrand(draft)?.title).toBe('病院');
+    assume(draft, new Map(), late, HOME);
+    const [first, second] = draft.errands;
+    for (const e of [first!, second!]) {
+      expect(e.selected, e.title).toBe(true);
+      expect(e.start, e.title).toBeDefined();
+      expect(e.end, e.title).toBeDefined();
+      expect(e.assumed, e.title).toContain('start');
+      expect(Date.parse(e.start!)).toBeGreaterThan(late.getTime());
+    }
+    // 時刻の無い用事が続くときと同じ：前の用事が終わってから、次の用事
+    const byStart = [...draft.errands].sort((a, b) => Date.parse(a.start!) - Date.parse(b.start!));
+    expect(Date.parse(byStart[1]!.start!)).toBeGreaterThanOrEqual(Date.parse(byStart[0]!.end!));
+    // 出発から決める用事ではなくなる（ほかの用事の開始が、仮定）
+    expect(floatingErrand(draft)).toBeUndefined();
+    expect(assumptionsOf(draft).filter((a) => a.includes('の開始を'))).toHaveLength(2);
+
+    // ほかの用事の開始が不足でないとき（開始が先の時刻）は、いままでどおり、その用事の開始は置かない
+    const fine = leaving({ errands: [hospital, meeting] });
+    for (const e of fine.errands) e.spot = TOKYO;
+    assume(fine, new Map(), NOW, HOME);
+    const visit = fine.errands.find((e) => e.title === '病院')!;
+    expect(visit.start).toBeUndefined();
+    expect(visit.assumed).toEqual(['end']);
+    expect(floatingErrand(fine)?.title).toBe('病院');
+  });
+
   it('placeFloating：書かれた終了（「12時まで」）は、開始を置き直しても動かさない。着くのが終了以後なら、既定の長さにして仮定に出す', () => {
     const until = () =>
       leaving({ errands: [errand({ startTime: null, endTime: '12:00' })] }).errands[0]!;

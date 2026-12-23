@@ -2247,6 +2247,34 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     }
   });
 
+  it('確認の上限のあと、ほかの用事の開始を仮定で置く回は、出発を固定せず、病院も仮定の開始で計画に入る（消えない）', async () => {
+    // 今日 15:00 に「10時に家を出て病院に行く。11時に待ち合わせ」：待ち合わせの開始は過ぎている。回答は、2回とも読めない
+    const late = new Date(at('15:00'));
+    const { deps: base } = prepare({
+      interpret: leaving({
+        errands: [hospital(), errand({ startTime: '11:00', endTime: '12:00' })],
+      }),
+    });
+    const deps = { ...base, now: () => late };
+    let outcome = await startPlan(deps, context(), INPUT);
+    expect(outcome.draft.pending?.kind).toBe('selection');
+    outcome = await answerPlan(deps, context(), saved(outcome), { selectedIds: ['e1', 'e2'] });
+    for (let i = 0; i < MAX_QUESTIONS && outcome.status === 'clarifying'; i++) {
+      expect(outcome.draft.pending?.kind).toBe('question');
+      outcome = await answerPlan(deps, context(), saved(outcome), { answer: '分かりません' });
+    }
+    expect(outcome.status).toBe('completed');
+    // 行動項目に、病院と待ち合わせの両方がある
+    expect(itemOf(outcome, 'e1')).toBeDefined();
+    expect(itemOf(outcome, 'e2')).toBeDefined();
+    expect(outcome.draft.errands.map((e) => e.selected)).toEqual([true, true]);
+    // 仮定に、両方の開始。注意に、家を出る時刻を使わなかったこと
+    expect(outcome.assumptions.filter((a) => /^「病院」の開始を/.test(a))).toHaveLength(1);
+    expect(outcome.assumptions.filter((a) => /^「待ち合わせ」の開始を/.test(a))).toHaveLength(1);
+    expect(outcome.warnings).toContain(UNUSED);
+    expect(outcome.draft.errands[0]).not.toHaveProperty('fromDeparture');
+  });
+
   it('家を出る時刻が過ぎていれば、「現在＋準備時間」に出て、仮定に出す', async () => {
     const { deps } = prepare({ interpret: leaving({ departureTime: '08:00' }) });
     const outcome = await begin(deps, context(), INPUT);

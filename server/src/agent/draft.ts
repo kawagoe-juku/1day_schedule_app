@@ -727,7 +727,14 @@ export function assume(
   let slot = jstDate(now) === draft.date ? soon : atTime(draft.date, '10:00');
   // 出発の時刻から開始を決める用事の開始・終了は、ここでは置かない（計画の組み立てが、到着の時刻から決める。
   // 終了が無ければ、既定の長さにして、仮定に出す）
-  const floating = floatingErrand(draft);
+  const candidate = floatingErrand(draft);
+  // ほかの用事の開始を仮定で置く回は、出発を固定しない（planner も固定をやめる）。
+  // その用事の開始・終了も、ほかの用事と同じ決まりで、ここで置く（開始が無いまま、計画から消えないように）
+  const floating = selectedErrands(draft).some(
+    (e) => e !== candidate && missingOf(e, now).includes('start'),
+  )
+    ? undefined
+    : candidate;
   for (const errand of selectedErrands(draft)) {
     const missing = missingOf(errand, now, floating);
     if (missing.includes('place')) {
