@@ -1234,6 +1234,54 @@ describe('どの用事の前後か（立寄りの前後の指定が、用事を�
     expect(revised.warnings).toEqual([]);
   });
 
+  it('「歯医者のあと」の立寄りは、歯医者の直後に寄る（飲み会へ向かう直前ではない）。立寄りの削除で作り直しても同じ', async () => {
+    const stopOf = (o: Outcome) => o.composed?.items.find((i) => i.sourceId === 's3');
+    const { outcome, deps, calls } = await plan({
+      interpret: intent({
+        errands: [dentist, party],
+        stops: [drugstore('after', '1'), { ...SUPERMARKET, perishable: false }],
+      }),
+    });
+    // 歯医者は 13:00 まで。徒歩 10 分で着き、30 分で済む
+    expect(stopOf(outcome)).toMatchObject({
+      start: new Date(at('13:10')),
+      end: new Date(at('13:40')),
+    });
+    expect(outcome.warnings).toEqual([]);
+    const before = calls.length;
+    const removed = await removeItem(deps, context(), saved(outcome), 's4');
+    expect(calls).toHaveLength(before);
+    expect(stopOf(removed)).toMatchObject({
+      start: new Date(at('13:10')),
+      end: new Date(at('13:40')),
+    });
+  });
+
+  it('どの用事かが書かれていない「あと」（「帰りにドラッグストア」）・「前に」は、いままでの時刻のまま', async () => {
+    const startOf = (o: Outcome) => o.composed?.items.find((i) => i.sourceId === 's3')?.start;
+    // 歯医者の近くの店を、後に選ぶ（どの用事かは書かれていない）：飲み会へ向かう直前に寄る
+    const plain = await plan({
+      interpret: intent({ errands: [dentist, party], stops: [drugstore('after', null)] }),
+      decide: (data) => {
+        const sent = data as Sent;
+        const near = sent.candidates.find((c) => c.stopId === 's3' && c.anchor === 'e1')!;
+        return {
+          ...decide(data),
+          stopovers: [{ stopId: 's3', candidate: near.candidate, when: 'after' }],
+        };
+      },
+    });
+    expect(plain.outcome.draft.stops[0]).toMatchObject({ anchor: 'e1', when: 'after' });
+    expect(plain.outcome.draft.stops[0]).not.toHaveProperty('timingErrandId');
+    expect(startOf(plain.outcome)!.getTime()).toBeGreaterThan(new Date(at('17:00')).getTime());
+    // 「飲み会の前に」：飲み会の直前
+    const before = await plan({
+      interpret: intent({ errands: [dentist, party], stops: [drugstore('before', '2')] }),
+    });
+    expect(before.outcome.draft.stops[0]).toMatchObject({ anchor: 'e2', when: 'before' });
+    expect(startOf(before.outcome)!.getTime()).toBeGreaterThan(new Date(at('17:00')).getTime());
+  });
+
   it('立寄りの削除（店と判断をそのまま使う）では、置き場所は変わらない', async () => {
     const { outcome, deps, calls } = await plan({
       interpret: intent({

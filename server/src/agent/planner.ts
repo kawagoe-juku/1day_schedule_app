@@ -807,7 +807,19 @@ async function advance(
       ),
       stops: stops.flatMap((s) =>
         s.options && s.anchor && s.when
-          ? [{ id: s.id, category: s.category, anchor: s.anchor, when: s.when, options: s.options }]
+          ? [
+              {
+                id: s.id,
+                category: s.category,
+                anchor: s.anchor,
+                when: s.when,
+                options: s.options,
+                // 「◯◯のあと」と指された用事の近くの店に、後で寄ると決まった：その用事の直後に寄る
+                // （次の用事へ向かう直前ではなく）。下書きの値だけで決まるので、店と判断をそのまま使う作り直しでも同じ
+                rightAfter:
+                  s.timing === 'after' && s.when === 'after' && s.anchor === s.timingErrandId,
+              },
+            ]
           : [],
       ),
       homeBetween: draft.homeBetween,
