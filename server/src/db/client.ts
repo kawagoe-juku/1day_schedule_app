@@ -39,8 +39,14 @@ export interface DbConnection extends DbChecker {
 
 /** 接続確認は長く待たない（停止中の Aurora の再開を待たずに ng を返す） */
 const PING_TIMEOUT_MS = 2000;
-/** 通常の処理は、自動停止した開発環境の Aurora が再開するまで待てるようにする（再開に十数秒かかる） */
-const CONNECTION_TIMEOUT_MS = 20_000;
+/**
+ * 通常の処理は、自動停止した開発環境の Aurora が再開するまで待てるようにする。
+ * 再開は十数秒のことが多いが、dev で約 25 秒かかった回があり、20 秒では最初の 1 回が 500 になった
+ * （2026-12-23。サインイン直後の GET /api/profile）。ALB の待ち（60 秒）より十分短い 28 秒にする。
+ * 画面は、プロファイルの取得を自動でやり直すので、利用者の待ちはほぼ変わらない（サーバに 500 を残さないための値）。
+ * DB が落ちているときは、エラーになるまでの待ちも同じだけ延びる
+ */
+const CONNECTION_TIMEOUT_MS = 28_000;
 
 export function createDb(databaseUrl: string, options: DbOptions = {}): DbConnection {
   const pool = new pg.Pool({
