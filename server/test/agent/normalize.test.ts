@@ -136,30 +136,52 @@ describe('normalizeInterpretation（読み取りの出力）', () => {
 });
 
 describe('durationIn（「何時ごろまでか」への回答から、長さを読む）', () => {
-  it('数字と単位（時間・半・分）だけを読む', () => {
-    expect(durationIn('1時間くらい')).toBe(60);
-    expect(durationIn('30分')).toBe(30);
-    expect(durationIn('1時間半')).toBe(90);
-    expect(durationIn('だいたい2時間30分かな')).toBe(150);
-    expect(durationIn('１時間')).toBe(60);
-    expect(durationIn('90 分ほど')).toBe(90);
+  it.each([
+    ['1時間くらい', 60],
+    ['30分', 30],
+    ['1時間半', 90],
+    ['1時間30分', 90],
+    ['１時間', 60],
+    ['1.5時間', 90],
+    ['0.5時間', 30],
+    ['30分後', 30],
+    ['だいたい2時間30分かな', 150],
+    ['90 分ほど', 90],
+    ['5分', 5],
+    ['12時間', 720],
+  ])('読む：「%s」→ %i 分', (answer, minutes) => {
+    expect(durationIn(answer)).toBe(minutes);
   });
 
-  it('読めない回答・時刻の回答・範囲の外は、読まない', () => {
-    expect(durationIn('たぶん長い')).toBeUndefined();
-    expect(durationIn('分かりません')).toBeUndefined();
-    expect(durationIn('')).toBeUndefined();
-    // 時刻（AI が終了として読むもの）は、長さにしない
-    expect(durationIn('11時まで')).toBeUndefined();
-    expect(durationIn('11時30分まで')).toBeUndefined();
-    expect(durationIn('11:30')).toBeUndefined();
-    expect(durationIn('3時から1時間')).toBeUndefined();
-    // 5 分〜12 時間
-    expect(durationIn('3分')).toBeUndefined();
-    expect(durationIn('5分')).toBe(5);
-    expect(durationIn('12時間')).toBe(720);
-    expect(durationIn('13時間')).toBeUndefined();
-    expect(durationIn('999分')).toBeUndefined();
+  it.each([
+    // 範囲・並べ書き（足したり、片方を採ったりしない）
+    '30分〜1時間',
+    '30分か1時間',
+    '2、3時間',
+    '2〜3時間',
+    '1,2時間',
+    '2時間半から3時間',
+    '1.5分',
+    // 数字でない・単位が違う
+    '一時間',
+    '半日',
+    '1h',
+    'たぶん長い',
+    '分かりません',
+    '',
+    // 時刻（AI が終了として読むもの）
+    '1時半まで',
+    '11時まで',
+    '11時30分まで',
+    '10:30',
+    '3時から1時間',
+    // 5 分〜12 時間の外
+    '3分',
+    '13時間',
+    '999分',
+    '12345分',
+  ])('読まない：「%s」', (answer) => {
+    expect(durationIn(answer)).toBeUndefined();
   });
 
   it('数字のほかは返さない（利用者の文を通さない）', () => {

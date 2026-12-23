@@ -1749,6 +1749,47 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     expect(itemOf(outcome, 'e1')?.end).toEqual(new Date(at('11:00')));
   });
 
+  it('範囲で答えたら（「30分〜1時間」）、長さは入れない（もう一度質問する。上限なら 60 分と仮定して、仮定に出す）', async () => {
+    const { deps } = prepare({ interpret: leaving() });
+    const first = await startPlan(deps, context(), INPUT);
+    const again = await answerPlan(deps, context(), saved(first), { answer: '30分〜1時間' });
+    expect(again.status).toBe('clarifying');
+    expect(again.draft.pending?.missing).toEqual(['end']);
+    expect(again.draft.errands[0]).not.toHaveProperty('minutes');
+    const outcome = await answerPlan(deps, context(), saved(again), { answer: '2、3時間' });
+    expect(outcome.status).toBe('completed');
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(outcome.assumptions).toEqual([ASSUMED]);
+  });
+
+  it('AI が長さから終了の時刻を作っても（「現在＋1時間」）、長さの回答なら、その終了は使わない（着いてから 60 分）', async () => {
+    // 現在は 09:00。AI が「1時間くらい」を 10:00 と読んだ（着くのは 10:30）
+    const { deps } = prepare({ interpret: leaving(), patch: { ...NO_PATCH, endTime: '10:00' } });
+    const first = await startPlan(deps, context(), INPUT);
+    const outcome = await answerPlan(deps, context(), saved(first), { answer: '1時間くらい' });
+    expect(outcome.status).toBe('completed');
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:30')),
+    });
+    expect(outcome.draft.errands[0]).not.toHaveProperty('endFixed');
+    expect(outcome.assumptions).toEqual([]);
+    // AI が開始も読んだときは、いままでどおり AI を優先する（出発の固定をやめる）
+    const both = prepare({
+      interpret: leaving(),
+      patch: { ...NO_PATCH, startTime: '11:00', endTime: '12:00' },
+    });
+    const asked = await startPlan(both.deps, context(), INPUT);
+    const fixed = await answerPlan(both.deps, context(), saved(asked), { answer: '1時間くらい' });
+    expect(itemOf(fixed, 'e1')).toMatchObject({
+      start: new Date(at('11:00')),
+      end: new Date(at('12:00')),
+    });
+  });
+
   it('答えた長さは、立寄りを足して到着が変わっても保つ', async () => {
     const { deps } = prepare({
       interpret: leaving(),

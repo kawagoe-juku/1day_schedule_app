@@ -241,16 +241,15 @@ export async function answerPlan(
       );
       // 用事のいまの値を写しただけの項目は、回答から分かったことではないので、反映の前に消す
       const fresh = normalizePatch(current, patch);
-      applyPatch(draft, errand.id, fresh);
       // 出発から開始を決める用事の「何時ごろまでか」に、長さで答えた（「1時間くらい」）：開始が未定なので、
-      // AI は終了の時刻を作れない。開始も終了も読めなかったときだけ、プログラムが回答から長さ（分）を読む
+      // AI は終了の時刻を正しく作れない。AI が開始を読まなかったときは、プログラムが回答から長さ（分）を読む。
+      // 長さが読めたら、AI が返した終了（「現在＋1時間」のような、長さから作った時刻かもしれない）は捨てる。
+      // 時刻の書き方がある回答（「11時まで」）は、長さとして読まないので、いままでどおり AI の終了を使う
       const length =
-        pending.missing?.includes('end') &&
-        !fresh.startTime &&
-        !fresh.endTime &&
-        errand === floatingErrand(draft)
+        pending.missing?.includes('end') && !fresh.startTime && errand === floatingErrand(draft)
           ? durationIn(request.answer)
           : undefined;
+      applyPatch(draft, errand.id, length ? { ...fresh, endTime: null } : fresh);
       if (length) errand.minutes = length;
     }
     summary = `自由入力 ${[...request.answer].length}文字`;

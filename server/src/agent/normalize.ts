@@ -91,20 +91,30 @@ export function normalizePatch(errand: PatchTarget, patch: ErrandPatch): ErrandP
   };
 }
 
+/** 長さの書き方：「1時間」「1.5時間」「1時間半」「1時間30分」、または「30分」 */
+const LENGTH = /(\d+(?:\.\d+)?)\s*時間\s*(?:(半)|(\d{1,3})\s*分)?|(\d{1,3})\s*分/g;
+
 /**
- * 「何時ごろまでか」への回答から、長さ（分）を読む（「1時間くらい」「30分」「1時間半」）。読めなければ undefined。
+ * 「何時ごろまでか」への回答から、長さ（分）を読む（「1時間くらい」「30分」「1時間半」「1.5時間」）。読めなければ undefined。
  * 出発から開始を決める用事では、開始が未定なので、AI（差分の読み取り）は長さから終了の時刻を作れない。
  * そのときだけ、プログラムが数字と単位（時間・半・分）を取り出す。利用者の文は、数字のほかは通さない。
- * 時刻が書かれている回答（「11時まで」「11:30」）は、長さとして読まない。5 分〜12 時間の範囲だけ使う
+ * - 長さの書き方が、ちょうど 1 つで、その外に数字が残っていないときだけ読む。範囲・並べ書き（「30分〜1時間」
+ *   「2、3時間」）は読まない（足したり、片方を採ったりしない。答えた長さとして仮定に出さないので、あいまいなら読まない）
+ * - 時刻が書かれている回答（「11時まで」「11:30」）は、長さとして読まない
+ * - 5 分〜12 時間の範囲だけ使う
  */
 export function durationIn(answer: string): number | undefined {
   const text = answer.normalize('NFKC');
   if (/\d\s*時(?!間)|\d\s*:\s*\d/.test(text)) return undefined;
-  const hours = /(\d{1,2})\s*時間(半)?/.exec(text);
-  const minutes = /(\d{1,3})\s*分/.exec(text);
-  if (!hours && !minutes) return undefined;
-  const total =
-    (hours ? Number(hours[1]) * 60 + (hours[2] ? 30 : 0) : 0) + (minutes ? Number(minutes[1]) : 0);
+  const found = [...text.matchAll(LENGTH)];
+  const [match] = found;
+  if (!match || found.length !== 1) return undefined;
+  const rest = text.slice(0, match.index) + text.slice(match.index + match[0].length);
+  if (/\d/.test(rest)) return undefined;
+  const [, hours, half, extra, minutes] = match;
+  const total = hours
+    ? Math.round(Number(hours) * 60) + (half ? 30 : 0) + (extra ? Number(extra) : 0)
+    : Number(minutes);
   return total >= 5 && total <= 720 ? total : undefined;
 }
 
