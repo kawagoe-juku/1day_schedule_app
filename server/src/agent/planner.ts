@@ -67,6 +67,7 @@ import {
 } from './lookup.js';
 import {
   normalizeInterpretation,
+  durationIn,
   normalizePatch,
   settleStopover,
   targetAnchors,
@@ -239,7 +240,18 @@ export async function answerPlan(
         }),
       );
       // 用事のいまの値を写しただけの項目は、回答から分かったことではないので、反映の前に消す
-      applyPatch(draft, errand.id, normalizePatch(current, patch));
+      const fresh = normalizePatch(current, patch);
+      applyPatch(draft, errand.id, fresh);
+      // 出発から開始を決める用事の「何時ごろまでか」に、長さで答えた（「1時間くらい」）：開始が未定なので、
+      // AI は終了の時刻を作れない。開始も終了も読めなかったときだけ、プログラムが回答から長さ（分）を読む
+      const length =
+        pending.missing?.includes('end') &&
+        !fresh.startTime &&
+        !fresh.endTime &&
+        errand === floatingErrand(draft)
+          ? durationIn(request.answer)
+          : undefined;
+      if (length) errand.minutes = length;
     }
     summary = `自由入力 ${[...request.answer].length}文字`;
   } else {

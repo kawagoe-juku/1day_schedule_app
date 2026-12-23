@@ -91,6 +91,23 @@ export function normalizePatch(errand: PatchTarget, patch: ErrandPatch): ErrandP
   };
 }
 
+/**
+ * 「何時ごろまでか」への回答から、長さ（分）を読む（「1時間くらい」「30分」「1時間半」）。読めなければ undefined。
+ * 出発から開始を決める用事では、開始が未定なので、AI（差分の読み取り）は長さから終了の時刻を作れない。
+ * そのときだけ、プログラムが数字と単位（時間・半・分）を取り出す。利用者の文は、数字のほかは通さない。
+ * 時刻が書かれている回答（「11時まで」「11:30」）は、長さとして読まない。5 分〜12 時間の範囲だけ使う
+ */
+export function durationIn(answer: string): number | undefined {
+  const text = answer.normalize('NFKC');
+  if (/\d\s*時(?!間)|\d\s*:\s*\d/.test(text)) return undefined;
+  const hours = /(\d{1,2})\s*時間(半)?/.exec(text);
+  const minutes = /(\d{1,3})\s*分/.exec(text);
+  if (!hours && !minutes) return undefined;
+  const total =
+    (hours ? Number(hours[1]) * 60 + (hours[2] ? 30 : 0) : 0) + (minutes ? Number(minutes[1]) : 0);
+  return total >= 5 && total <= 720 ? total : undefined;
+}
+
 /** 立寄りの候補のうち、前後を決めるのに使う項目（本番の StoreCandidate も、モデル比較の候補も、この形を持つ） */
 export interface StopoverOption {
   /** 候補の番号（c1, c2…） */

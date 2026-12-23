@@ -1707,6 +1707,71 @@ describe('家を出る時刻を固定する（「10時に家を出て病院に�
     });
   });
 
+  it('「何時ごろまでか」に長さで答えたら（「1時間くらい」「30分」「1時間半」）、着いてからの長さにする。質問は続かない', async () => {
+    for (const [answer, end] of [
+      ['1時間くらい', '11:30'],
+      ['30分', '11:00'],
+      ['1時間半', '12:00'],
+    ] as const) {
+      // 開始が未定なので、AI（差分の読み取り）は、長さから終了を作れない（何も返さない）
+      const { deps, calls } = prepare({ interpret: leaving() });
+      const first = await startPlan(deps, context(), INPUT);
+      const outcome = await answerPlan(deps, context(), saved(first), { answer });
+      expect(outcome.status, answer).toBe('completed');
+      expect(outcome.questions).toBe(1);
+      expect(itemOf(outcome, 'e1')).toMatchObject({
+        start: new Date(at('10:30')),
+        end: new Date(at(end)),
+      });
+      // 仮定ではない。下書きには、数字から作った時刻だけが残る（回答の文は残らない）
+      expect(outcome.assumptions).toEqual([]);
+      expect(outcome.draft.errands[0]).toMatchObject({ end: at(end), assumed: [] });
+      expect(outcome.draft.errands[0]).not.toHaveProperty('minutes');
+      expect(outcome.draft.errands[0]).not.toHaveProperty('endFixed');
+      expect(JSON.stringify(outcome.draft)).not.toContain(answer);
+      expect(calls.map((c) => c.operation)).toEqual(['interpret', 'patch', 'decide']);
+    }
+  });
+
+  it('長さとして読めない回答（「たぶん長い」）は、入れない（もう一度質問する）。AI が終了を読んだら、そちらを使う', async () => {
+    const { deps } = prepare({ interpret: leaving() });
+    const first = await startPlan(deps, context(), INPUT);
+    const again = await answerPlan(deps, context(), saved(first), { answer: 'たぶん長い' });
+    expect(again.status).toBe('clarifying');
+    expect(again.draft.pending?.missing).toEqual(['end']);
+    expect(again.draft.errands[0]).not.toHaveProperty('minutes');
+    // 「11時まで。30分くらい」：AI が終了（11:00）を読んだので、長さは読まない
+    const read = prepare({ interpret: leaving(), patch: { ...NO_PATCH, endTime: '11:00' } });
+    const asked = await startPlan(read.deps, context(), INPUT);
+    const outcome = await answerPlan(read.deps, context(), saved(asked), {
+      answer: '11時まで。30分くらい',
+    });
+    expect(itemOf(outcome, 'e1')?.end).toEqual(new Date(at('11:00')));
+  });
+
+  it('答えた長さは、立寄りを足して到着が変わっても保つ', async () => {
+    const { deps } = prepare({
+      interpret: leaving(),
+      revise: intent({
+        errands: [],
+        stops: [{ ...SUPERMARKET, perishable: false, timing: 'before' }],
+      }),
+    });
+    const first = await startPlan(deps, context(), INPUT);
+    const outcome = await answerPlan(deps, context(), saved(first), { answer: '45分' });
+    expect(itemOf(outcome, 'e1')).toMatchObject({
+      start: new Date(at('10:30')),
+      end: new Date(at('11:15')),
+    });
+    const revised = await revisePlan(deps, context(), saved(outcome), {
+      instruction: '行きにスーパーに寄る',
+    });
+    const visit = itemOf(revised, 'e1')!;
+    expect(visit.start.getTime()).toBeGreaterThan(new Date(at('10:30')).getTime());
+    expect(visit.end.getTime() - visit.start.getTime()).toBe(45 * 60_000);
+    expect(revised.assumptions).toEqual([]);
+  });
+
   it('確認の上限（2回）に達しているときは、質問せず、所要時間を 60 分と仮定する', async () => {
     const { deps, calls } = prepare({ interpret: leaving() });
     const first = await startPlan(deps, context(), INPUT);

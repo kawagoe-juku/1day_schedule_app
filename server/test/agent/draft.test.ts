@@ -487,6 +487,45 @@ describe('家を出る時刻と、出発から開始を決める用事', () => {
     expect(target).not.toHaveProperty('endFixed');
   });
 
+  it('答えた長さ（minutes）：終了を聞かず、着いてからの長さにする（仮定に出さない）。開始が決まったら、終了に直して消す', () => {
+    const draft = leaving();
+    const target = draft.errands[0]!;
+    target.spot = TOKYO;
+    target.minutes = 45;
+    expect(nextPending(draft, new Map(), NOW)).toBeUndefined();
+    placeFloating(target, new Date(at('10:30')), { provisional: true });
+    expect(target).toMatchObject({ start: at('10:30'), end: at('11:15'), assumed: [] });
+    expect(target).not.toHaveProperty('minutes');
+    // 実際の到着で置き直しても、長さを保つ
+    placeFloating(target, new Date(at('10:40')));
+    expect(target).toMatchObject({ start: at('10:40'), end: at('11:25'), assumed: [] });
+
+    // 出発から決める用事でなくなった（家を出る時刻が無い）：開始を聞き、終了は聞かない。開始が入ったら、終了に直す
+    const plain = leaving({ departureTime: null });
+    plain.errands[0]!.spot = TOKYO;
+    plain.errands[0]!.minutes = 45;
+    expect(nextPending(plain, new Map(), NOW)?.missing).toEqual(['start']);
+    applyPatch(plain, 'e1', {
+      place: null,
+      placeIsSpecific: false,
+      startTime: '14:00',
+      endTime: null,
+    });
+    expect(nextPending(plain, new Map(), NOW)).toBeUndefined();
+    expect(plain.errands[0]).toMatchObject({ start: at('14:00'), end: at('14:45'), assumed: [] });
+    expect(plain.errands[0]).not.toHaveProperty('minutes');
+    // 仮定で開始を置くときも、長さは答えたもの（所要時間は、仮定に出さない）
+    const assumedStart = leaving({ departureTime: null });
+    assumedStart.errands[0]!.spot = TOKYO;
+    assumedStart.errands[0]!.minutes = 45;
+    assume(assumedStart, new Map(), NOW, HOME);
+    expect(assumedStart.errands[0]).toMatchObject({
+      start: at('11:00'),
+      end: at('11:45'),
+      assumed: ['start'],
+    });
+  });
+
   it('placeFloating（概算の到着）：着くのが書かれた終了以後でも、印と仮定は変えず、仮の終了を置くだけにする', () => {
     const target = leaving({ errands: [errand({ startTime: null, endTime: '10:25' })] })
       .errands[0]!;
