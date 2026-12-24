@@ -618,6 +618,7 @@ describe('composePlan：営業時間（確定した時刻で確かめる）', ()
       '「閉まっている店」は、用事の前には営業していないため、後に寄る計画にしました',
     ]);
     expect(plan.droppedStopIds).toEqual([]);
+    expect(plan.laterStopIds).toEqual(['s1']);
   });
 
   it('滞在の途中で閉まる店も、営業時間外として扱う', async () => {

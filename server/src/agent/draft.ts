@@ -125,6 +125,12 @@ export interface DraftStop {
   options?: Store[];
   anchor?: string;
   when?: 'before' | 'after';
+  /**
+   * 組み立てで、営業時間のために、決めた「前」（when）から「後」に回された（実際には、後に寄る計画になった）。
+   * when は決めたときのまま持つ（店と判断をそのまま使う作り直しで、同じ組み立てになるように）。
+   * 付いている立寄りの置き場所は、次の修正では引き継がない。組み立てのたびに付け直す（以前の下書きには無い）
+   */
+  movedLater?: true;
   /** 選んだ店の営業時間を確かめられなかった（計画に入れたら、注意で確認を促す） */
   hoursUnknown?: boolean;
   /**
@@ -532,6 +538,17 @@ export function applyRevision(
   inputText = '',
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
+  // 立寄りの入れ替え（1 件外して、1 件足す）：外した立寄りの置き場所（anchor・when）を、足した立寄りに写す
+  // （「本屋に寄らず花屋に寄る」を、読み取りが「本屋を外して、花屋を足す」と返したとき）。
+  // 外した立寄り・足した立寄りが、ちょうど 1 件ずつのときだけ（どれと入れ替えたかを、決められるとき）。
+  // 入れ替えでない「外す・足す」（本屋をやめて、牛乳を足す）にも当たるので、前後の指定（timing・timingErrandId）は
+  // 写さない（書かれていない指定を、「指定」として残さない）。置き場所は、使う側（planner.ts の keepsPlace）が
+  // 確かめてから使う（生鮮品は、帰宅の近くでなければ引き継がない）
+  const dropped = draft.stops.filter((s) => s.selected && removed.has(s.id));
+  const addedStops = intent.stops.filter(
+    (s) => !(s.id && removed.has(s.id)) && !draft.stops.some((x) => x.selected && x.id === s.id),
+  );
+  const swapped = dropped.length === 1 && addedStops.length === 1 ? dropped[0] : undefined;
   removeFromDraft(draft, removed);
   // intent.errands と同じ並びで、今回新しく足した用事の ID（既存の用事・取りやめたものは空文字）。
   // 立寄りの timingRef の番号は、新しく足した用事を指すときだけ使う。修正で返ってくるのは変える用事だけなので、
@@ -582,10 +599,21 @@ export function applyRevision(
     const turned =
       existing?.timing !== undefined && s.timing !== null && s.timing !== existing.timing;
     if (existing && turned && !timingErrandId) delete existing.timingErrandId;
+    // この修正で前後の指定（向き・指す用事）が変わるか。変わったら、前の置き場所は引き継がない
+    const placed = existing && [existing.timing, existing.timingErrandId].join();
     const stop: DraftStop = existing
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
+    // 入れ替えで足した立寄り：AI が前後を返さなかったときは、外した立寄りの置き場所を写す
+    // （AI が前後を返したときは、その指定を使い、置き場所は写さない）。
+    // 外した立寄りが、指定どおりに置けていなかったとき（指定と違う前後に置いた・組み立てで後に回された）は、
+    // 写さない（足した立寄りには指定が無いので、写すと、置けなかった置き場所に固定してしまう）
+    if (!existing && swapped && s === addedStops[0] && !s.timing) {
+      const { anchor, when } = swapped;
+      const met = !(swapped.timing && swapped.timing !== when) && !swapped.movedLater;
+      if (anchor && when && met) Object.assign(stop, { anchor, when });
+    }
     // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。修正の文から店の言葉が決まれば替え、
     // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。
     // 品目の位置（itemAt）は、修正では付けない（修正の文は保存しないので、位置で持てない）。
@@ -606,6 +634,10 @@ export function applyRevision(
     }
     // 前後の指定が無い立寄りに、指す用事だけを持たせない
     if (!stop.timing) delete stop.timingErrandId;
+    if (existing && placed !== [stop.timing, stop.timingErrandId].join()) {
+      delete stop.anchor;
+      delete stop.when;
+    }
     return stop.id;
   });
   draft.mode = intent.mode ?? draft.mode;
