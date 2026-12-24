@@ -730,7 +730,15 @@ export function nextPending(
   fillDefaults(draft);
   // 出発の時刻から開始を決める用事には、開始を聞かない（場所と、何時ごろまでかを確かめる）
   const floating = floatingErrand(draft);
-  for (const errand of selectedErrands(draft)) {
+  const errands = selectedErrands(draft);
+  // 質問での呼び方。同じ題名の用事がほかにあるときだけ、どの用事かが分かるよう、開始の時刻（無ければ場所）を添える
+  // （「打ち合わせ」が 2 件 →「「打ち合わせ」（11:00 から）」）。題名が重ならなければ、いままでどおり題名だけ
+  const named = (errand: DraftErrand) => {
+    const shared = errands.some((e) => e !== errand && e.title === errand.title);
+    const hint = !shared ? undefined : errand.start ? `${hhmm(errand.start)} から` : errand.place;
+    return `「${errand.title}」${hint ? `（${hint}）` : ''}`;
+  };
+  for (const errand of errands) {
     const missing = missingOf(errand, now, floating);
     if (missing.length === 0) continue;
     if (missing.includes('place') && errand.place) {
@@ -738,7 +746,7 @@ export function nextPending(
       return {
         kind: 'place',
         errandId: errand.id,
-        question: `「${errand.title}」の場所はどちらですか？`,
+        question: `${named(errand)}の場所はどちらですか？`,
         options,
       };
     }
@@ -750,7 +758,7 @@ export function nextPending(
       missing,
       question: past
         ? `「${errand.title}」の開始の時刻（${hhmm(errand.start ?? '')}）は過ぎています。${asked}を教えてください`
-        : `「${errand.title}」について、${asked}を教えてください`,
+        : `${named(errand)}について、${asked}を教えてください`,
     };
   }
   return undefined;

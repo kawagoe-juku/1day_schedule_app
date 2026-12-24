@@ -924,6 +924,54 @@ describe('確認質問', () => {
     });
   });
 
+  it('同じ題名の用事がほかにあるときは、質問に開始の時刻を添える（開始が無ければ場所）。重ならなければ、題名だけ', () => {
+    // 「明日11時に渋谷で打ち合わせ、14時に新宿で別の打ち合わせ」（今日の 09:00 に入力）
+    const two = () =>
+      resolved(
+        draftOf(
+          intent({
+            date: 'tomorrow',
+            stops: [],
+            errands: [
+              errand({ title: '打ち合わせ', place: '渋谷', startTime: '11:00' }),
+              errand({ title: '打ち合わせ', place: '新宿', startTime: '14:00' }),
+            ],
+          }),
+        ),
+      );
+    const draft = two();
+    expect(nextPending(draft, new Map(), NOW)?.question).toBe(
+      '「打ち合わせ」（11:00 から）について、何時ごろまでかを教えてください',
+    );
+    draft.errands[0]!.end = at('12:00', '2026-11-26');
+    expect(nextPending(draft, new Map(), NOW)).toMatchObject({
+      errandId: 'e2',
+      question: '「打ち合わせ」（14:00 から）について、何時ごろまでかを教えてください',
+    });
+    // 場所の候補の質問も同じ
+    const unplaced = two();
+    delete unplaced.errands[1]!.spot;
+    unplaced.errands[1]!.specific = false;
+    unplaced.errands[0]!.end = at('12:00', '2026-11-26');
+    expect(nextPending(unplaced, new Map([['e2', [TOKYO]]]), NOW)).toMatchObject({
+      kind: 'place',
+      question: '「打ち合わせ」（14:00 から）の場所はどちらですか？',
+    });
+    // 開始が無ければ、場所を添える
+    const timeless = two();
+    delete timeless.errands[0]!.start;
+    timeless.errands[1]!.end = at('15:00', '2026-11-26');
+    expect(nextPending(timeless, new Map(), NOW)?.question).toBe(
+      '「打ち合わせ」（渋谷）について、開始の時刻と、何時ごろまでかを教えてください',
+    );
+    // 選ばれていない用事とは、重なりに数えない。題名が違えば、いままでどおり
+    const single = two();
+    single.errands[1]!.selected = false;
+    expect(nextPending(single, new Map(), NOW)?.question).toBe(
+      '「打ち合わせ」について、何時ごろまでかを教えてください',
+    );
+  });
+
   it('場所が1つに決まらない用事は、候補から選んでもらう', () => {
     const draft = draftOf(
       intent({ errands: [errand({ title: '歯医者', place: '歯医者', placeIsSpecific: false })] }),
