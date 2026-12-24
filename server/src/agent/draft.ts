@@ -331,7 +331,8 @@ export function createDraft(
     assumptions: intent.assumptions,
   };
   // 入力文に書かれた、立寄りの場所の指定（「帰りに家の近くのドラッグストアに寄る」）
-  setPlaceHints(draft, placeHints(inputText, draft));
+  // 最初の生成では、否定は読まないだけ（指定を付けない）
+  setPlaceHints(draft, { set: placeHints(inputText, draft).set });
   return draft;
 }
 
@@ -522,9 +523,10 @@ export const assumptionsOf = (draft: Draft, placed?: ReadonlyMap<string, string>
           ]
         : [];
     }),
-    // 場所の指定のとおりの地点に置いた（指定が効いたかどうかを、店の住所を見なくても分かるようにする）
+    // 場所の指定のとおりの地点に置いた（指定が効いたかどうかを、店の住所を見なくても分かるようにする）。
+    // 向きを守れないまま指定の地点に置いたとき（「寄れる店が見つからなかった」の注意が出ている）は、出さない
     ...selectedStops(draft).flatMap((s) =>
-      placed?.has(s.id) && s.near && s.near === s.anchor
+      placed?.has(s.id) && s.near && s.near === s.anchor && !s.nearNote
         ? [`「${stopLabel(s)}」は、ご指定のとおり、${nearLabel(draft, s.near)}の近くの店にしました`]
         : [],
     ),
@@ -547,14 +549,15 @@ export function removeFromDraft(draft: Draft, ids: ReadonlySet<string>): void {
 /**
  * 修正（AI①）の結果を反映する。ID のあるものは下書きの用事・立寄りを書き換え、ID の無いものは足し、
  * removedIds のものは外す。返されなかったものは、そのまま残す。
- * 戻り値は、注意と、intent.stops と同じ並びの立寄りの ID（外したものは空文字）
+ * 戻り値は、注意と、intent.stops と同じ並びの立寄りの ID（外したものは空文字）と、場所の指定の否定
+ * （「本屋は家の近くでなくていい」）で否定された地点（avoided）
  */
 export function applyRevision(
   draft: Draft,
   intent: Interpretation,
   instruction = '',
   inputText = '',
-): { warnings: string[]; stopIds: string[] } {
+): { warnings: string[]; stopIds: string[]; avoided: Map<string, string> } {
   const removed = new Set(intent.removedIds);
   // 立寄りの入れ替え（1 件外して、1 件足す）：外した立寄りの置き場所（anchor・when）を、足した立寄りに写す
   // （「本屋に寄らず花屋に寄る」を、読み取りが「本屋を外して、花屋を足す」と返したとき）。
@@ -691,7 +694,8 @@ export function applyRevision(
         ]
       : []),
   ];
-  return { warnings, stopIds };
+  // 否定された地点（立寄りの ID → 地点）。この修正の 1 回だけ、その地点の候補を外して選ばせる（下書きには持たない）
+  return { warnings, stopIds, avoided: hints.cleared };
 }
 
 /** 場所の候補から選んだ回答を反映する。候補に無い ID は 400 */
@@ -998,22 +1002,30 @@ const WORD_CHAR = /[\p{Script=Han}\p{Script=Katakana}ーA-Za-z0-9]/u;
 /**
  * 文に書かれた、立寄りの場所の指定（「家の近くの花屋にして」「花屋は池袋の近くにして」「池袋の花屋にして」）を、
  * どの立寄りの、どの地点（自宅、または用事）の指定かに決める。下書きは書き換えない（setPlaceHints で書く）。
- * - 地点：自宅、または、場所へ行く用事のうち最初か最後のもの（そこは、いつも店を探しているので、検索が増えない）。
- *   用事を指す言葉（「ランチの近く」）は、選ばれている用事の題名・書かれた場所・確定した場所名の、1 件だけに
- *   含まれるとき。「近く」の無い書き方（「池袋の花屋」）は、用事の書かれた場所と同じ言葉で、すぐ後ろが
- *   「の」＋立寄りの名前のときだけ
- * - 立寄り：言い回しの入っている節の中で、(1) 直前の「（立寄りの名前）は／を／も／だけ」、(2) 言い回しのあとで
- *   最初に出てくる名前（計画に無い店の言葉なら、結び付けない。間に用事の言葉があっても、結び付けない）、
- *   (3) 名前が無ければ、修正では、この修正で書かれた立寄り（touched）が 1 件ならそれ、無ければ、立寄りが 1 件だけなら
- *   それ。最初の生成では、立寄りが 1 件だけで、節に「買」「寄」があり、用事の言葉が無いとき
- * - 否定（「家の近くではなく」）は、その立寄りの指定を消す（cleared）
- * unbound は、どの立寄りか決められなかった指定の、地点の呼び名（「自宅の近く」。修正の注意の文にする）
+ * 書いていない指定を付けるほうが、読めないより害が大きいので、読むのは、次の形に当てはまる文だけ（迷う形は読まない）。
+ * 言い回し＝「家の近く」「ランチの近く」（placePhrasesIn）と、用事の書かれた場所（「池袋」。F1 だけ）。
+ * 名前＝選ばれている立寄りの、チェーン名／探す言葉／種類の呼び名／言い換え。節＝「、」「。」改行で区切った 1 かたまり
+ * - F1：言い回し＋「の／にある」＋すぐ名前（「家の近くの花屋にして」「池袋の花屋にして」「家から近いドラッグストア」）
+ * - F3：言い回し＋「で」＋すぐ名前（「家の近くでスーパーに寄る」）
+ *   F1・F3 は、名前のあとが、節の終わり／「に・へ・で・がいい・を追加・だけ」のときだけ（「は・と・や」が続けば、読まない）
+ * - F2：名前＋「は／を／も／だけ」＋すぐ言い回し＋指定の終わり方（「花屋は家の近くにして」）。
+ *   名前の前が「（別の立寄りの名前）も／と／や」なら、読まない（「花屋も薬局も家の近くにして」）
+ * - F0：名前なし。修正だけ。節が、言い回し＋指定の終わり方だけ（「家の近くにして」「家の近くの店にして」）。
+ *   立寄りは、この修正で書かれた 1 件（touched）、無ければ、計画に 1 件だけのとき
+ * 地点：自宅、または、場所へ行く用事のうち最初か最後のもの（そこは、いつも店を探しているので、検索が増えない）。
+ * 用事を指す言葉は、選ばれている用事の題名・書かれた場所・確定した場所名の、1 件だけに含まれるとき。
+ * 否定は 2 段：
+ * - すぐ後ろの否定（F1・F3 は名前の、F2・F0 は言い回しのすぐ後ろ。「ではなく」「にはしないで」「は嫌」）：指定として読まない。
+ *   立寄りが決まれば、その立寄りと、否定された地点を cleared に返す（指定を消し、その修正では、その地点を避けて選ばせる）
+ * - 同じ節のあとのほうの、否定・取りやめの言葉（「花屋は家の近くにして本屋はやめる」）：何もしない
+ * unbound は、修正の注意の文にする地点の呼び名（「自宅の近く」）。入れるのは、F1・F3 のすぐ後ろが計画に無い店の言葉／
+ * 同じ名前の立寄りが 2 件以上で決められない／F0 で立寄りが 2 件以上で決められない、のときだけ
  */
 export function placeHints(
   text: string,
   draft: Draft,
   options: { revision?: boolean; touched?: readonly string[] } = {},
-): { set: Map<string, string>; cleared: string[]; unbound: string[] } {
+): { set: Map<string, string>; cleared: Map<string, string>; unbound: string[] } {
   const plain = text.normalize('NFKC');
   const stops = selectedStops(draft);
   const errands = selectedErrands(draft).filter((e) => e.at === 'place');
@@ -1030,23 +1042,23 @@ export function placeHints(
     ];
     for (const name of own) if (name) names.set(name, [...(names.get(name) ?? []), stop]);
   }
+  const byLength = [...names.keys()].sort((a, b) => b.length - a.length);
   /** 同じ名前の立寄りが 2 件以上なら、この修正で書かれた立寄りが 1 件だけのとき、それ */
-  const oneOf = (found: DraftStop[]) => {
+  const oneOf = (found: readonly DraftStop[]) => {
     if (found.length === 1) return found[0];
     const written = found.filter((s) => touched.includes(s.id));
     return written.length === 1 ? written[0] : undefined;
   };
-  const errandWords = errands.flatMap((e) => [e.title, e.place ?? '']).filter((w) => w.length > 0);
-  const mentionsErrand = (part: string) => errandWords.some((w) => part.includes(w));
 
-  type Found = {
+  interface Hint {
     near: string;
-    negated: boolean;
     start: number;
     end: number;
     clause: { start: number; end: number };
-  };
-  const found: Found[] = [];
+    /** 「近く」の無い書き方（用事の書かれた場所だけ）。F1 でだけ読む */
+    bare?: true;
+  }
+  const found: Hint[] = [];
   for (const phrase of placePhrasesIn(plain)) {
     const { target } = phrase;
     if (target === 'home') {
@@ -1066,82 +1078,120 @@ export function placeHints(
     if (errands.filter((e) => e.place?.normalize('NFKC') === place).length !== 1) continue;
     for (let at = plain.indexOf(place); at >= 0; at = plain.indexOf(place, at + 1)) {
       const end = at + place.length;
-      const named = [...names.keys()].some((name) => plain.startsWith(`の${name}`, end));
+      const named = byLength.some((name) => plain.startsWith(`の${name}`, end));
       if (!named || (at > 0 && WORD_CHAR.test(plain[at - 1]!))) continue;
       const before = plain.slice(0, at).search(/[^、。\n,]*$/u);
       const rest = plain.slice(end).search(/[、。\n,]|$/u);
       found.push({
         near: errand.id,
-        negated: false,
         start: at,
         end,
         clause: { start: before, end: end + rest },
+        bare: true,
       });
     }
   }
   found.sort((a, b) => a.start - b.start);
 
-  const result = new Map<string, string | null>();
+  /** 立寄りごとの結果（後ろの指定が勝つ）。near＝指定、avoid＝否定された地点 */
+  const result = new Map<string, { near: string } | { avoid: string }>();
   const unbound: string[] = [];
   for (const hint of found) {
     const head = plain.slice(hint.clause.start, hint.start);
-    const tail = plain.slice(hint.end, hint.clause.end);
-    let stop: DraftStop | undefined;
-    let decided = false;
-    // (1) 直前の名前：「花屋は家の近くにして」
-    const lead = [...names.keys()]
-      .filter((name) => new RegExp(`${escapeRegExp(name)}(?:は|を|も|だけは?)$`, 'u').test(head))
-      .sort((a, b) => b.length - a.length)[0];
+    const tail = plain.slice(hint.end, hint.clause.end).trimEnd();
+    const place = `${nearLabel(draft, hint.near)}の近く`;
+    /** 決まった立寄りに、指定（否定なら、指定を消す）を書く。決められなければ、注意（指定のときだけ） */
+    const settle = (stop: DraftStop | undefined, denied: boolean, warn: boolean) => {
+      if (stop) result.set(stop.id, denied ? { avoid: hint.near } : { near: hint.near });
+      else if (warn && !denied && options.revision) unbound.push(place);
+    };
+    /** すぐ後ろの否定なら否定、あとのほうに否定の言葉があれば何もしない（undefined）、どちらでもなければ指定 */
+    const denial = (rest: string) =>
+      DENIED_AT_ONCE.test(rest) ? true : DENIED_LATER.test(rest) ? undefined : false;
+
+    // F1・F3：言い回し＋「の／にある／で」＋すぐ名前
+    // （「家から近い」は、そのまま名前が続く：「家から近いドラッグストア」）
+    const close = plain.slice(hint.start, hint.end).endsWith('近い');
+    const link = (close ? /^/u : /^(?:の|にある|で)/u).exec(tail)?.[0];
+    if (link !== undefined) {
+      const named = tail.slice(link.length);
+      const name = byLength.find((n) => named.startsWith(n));
+      // 計画に無い店の言葉（「家の近くの花屋にして」で、計画が本屋のまま）
+      const unknown = name
+        ? undefined
+        : shopWordsIn(named, options).find((word) => named.startsWith(word));
+      const word = name ?? unknown;
+      if (word !== undefined) {
+        const rest = named.slice(word.length);
+        const denied = denial(rest);
+        if (denied === undefined || (!denied && !NAME_END.test(rest))) continue;
+        settle(name ? oneOf(names.get(name)!) : undefined, denied, true);
+        continue;
+      }
+    }
+    if (hint.bare) continue;
+    const denied = denial(tail);
+    if (denied === undefined || (!denied && !PLACE_END.test(tail))) continue;
+    // F2：名前＋「は／を／も／だけ」＋すぐ言い回し＋指定の終わり方
+    const lead = byLength.find((name) =>
+      new RegExp(`${escapeRegExp(name)}(?:は|を|も|だけは?)$`, 'u').test(head),
+    );
     if (lead) {
-      stop = oneOf(names.get(lead)!);
-      decided = true;
-    }
-    // (2) 直後の名前：言い回しのあとで、最初に出てくる名前（立寄りの名前か、店の言葉）
-    if (!decided) {
-      const at = (word: string) => tail.indexOf(word);
-      const mine = [...names.keys()].filter((name) => at(name) >= 0);
-      const others = shopWordsIn(tail, options).filter((word) => !names.has(word));
-      const first = [...mine, ...others].sort((a, b) => at(a) - at(b) || b.length - a.length)[0];
-      if (first !== undefined) {
-        decided = true;
-        // 計画に無い店の言葉・間に用事の言葉があるときは、結び付けない
-        if (names.has(first) && !mentionsErrand(tail.slice(0, at(first)))) {
-          stop = oneOf(names.get(first)!);
-        }
+      // 立寄りを 2 つ並べた指定（「花屋も薬局も家の近くにして」）は、読まない
+      const front = head.replace(new RegExp(`${escapeRegExp(lead)}(?:は|を|も|だけは?)$`, 'u'), '');
+      if (byLength.some((name) => new RegExp(`${escapeRegExp(name)}[もとや]$`, 'u').test(front))) {
+        continue;
       }
+      settle(oneOf(names.get(lead)!), denied, true);
+      continue;
     }
-    // (3) 名前が無い：「家の近くにして」「帰りに家の近くで牛乳を買う」「家の近くの店にして」
-    //     「家の近くの歯医者に行く」（「の」＋店以外の言葉）は、立寄りの指定にしない
-    if (!decided && !/^の(?!(?:お店|店|ところ))/u.test(tail)) {
-      if (options.revision) {
-        stop = touched.length === 1 ? stops.find((s) => s.id === touched[0]) : undefined;
-        stop ??= touched.length === 0 && stops.length === 1 ? stops[0] : undefined;
-      } else if (
-        stops.length === 1 &&
-        /[買寄]/u.test(head + tail) &&
-        !mentionsErrand(plain.slice(hint.clause.start, hint.clause.end))
-      ) {
-        stop = stops[0];
-      }
-    }
-    if (stop) result.set(stop.id, hint.negated ? null : hint.near);
-    else if (!hint.negated) unbound.push(`${nearLabel(draft, hint.near)}の近く`);
+    // F0：名前なし。修正だけ。節が、言い回し＋指定の終わり方だけ
+    if (!options.revision || !BARE_HEAD.test(head.trim())) continue;
+    const stop =
+      touched.length === 1
+        ? stops.find((s) => s.id === touched[0])
+        : touched.length === 0 && stops.length === 1
+          ? stops[0]
+          : undefined;
+    settle(stop, denied, stops.length >= 2);
   }
-  return {
-    set: new Map([...result].flatMap(([id, near]) => (near ? [[id, near] as const] : []))),
-    cleared: [...result].flatMap(([id, near]) => (near ? [] : [id])),
-    unbound: [...new Set(unbound)],
-  };
+  const of = <K extends 'near' | 'avoid'>(key: K) =>
+    new Map(
+      [...result].flatMap(([id, value]) =>
+        key in value ? [[id, (value as Record<K, string>)[key]] as const] : [],
+      ),
+    );
+  return { set: of('near'), cleared: of('avoid'), unbound: [...new Set(unbound)] };
 }
+
+/** 名前のあとに続いてよいもの（F1・F3）：節の終わり／「に・へ・で・がいい・が良い・を追加・を入れ・だけ」 */
+const NAME_END = /^(?:$|に|へ|で|がいい|が良い|を追加|を入れ|だけ)/u;
+/**
+ * 指定の終わり方（F2・F0）：（「の店・のお店・のところ」）＋「にして・にする・に変えて・に替えて・に変更・がいい・が良い・
+ * でお願い・で・に」＋（「ください・ほしい」など）で、節が終わる。または、言い回しで節が終わる
+ */
+const PLACE_END =
+  /^(?:の(?:お店|店|ところ))?(?:(?:にして|にする|にしたい|に変えて|に替えて|に変更|がいい|が良い|でお願い|で|に)(?:して|します|したい|ください|下さい|ほしい|欲しい|です|ね|よ)*)?!?$/u;
+/** F0 の節の頭：空、または、これだけ */
+const BARE_HEAD = /^(?:やっぱり|やはり|帰りに|店は|お店は|場所は)?$/u;
+/** すぐ後ろの否定：「では（じゃ・で）な〜」「以外」「に（は）しな〜」「に（は）こだわらな〜」「は／を＋やめ・止め・避け・嫌・いや・なし」 */
+const DENIED_AT_ONCE =
+  /^(?:の(?:お店|店|ところ))?(?:では?な[くいけ]|じゃな[くいけ]|以外|には?しな|には?こだわらな|[はを](?:やめ|止め|避け|さけ|嫌|いや|なし))/u;
+/** 同じ節のあとのほうにあれば、指定として読まない言葉（否定・取りやめ） */
+const DENIED_LATER =
+  /ない|なく|なし|ず|やめ|止め|避け|さけ|嫌|いや|不要|こだわら|別の|ほかの|他の|以外/u;
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** 場所の指定を、下書きの立寄りに書く（新しい指定で替える・否定で消す） */
-function setPlaceHints(draft: Draft, hints: ReturnType<typeof placeHints>): void {
+function setPlaceHints(
+  draft: Draft,
+  hints: Pick<ReturnType<typeof placeHints>, 'set'> & { cleared?: ReadonlyMap<string, string> },
+): void {
   for (const stop of draft.stops) {
     const near = hints.set.get(stop.id);
     if (near) stop.near = near;
-    else if (hints.cleared.includes(stop.id)) delete stop.near;
+    else if (hints.cleared?.has(stop.id)) delete stop.near;
   }
 }
 

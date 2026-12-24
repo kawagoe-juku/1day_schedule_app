@@ -127,9 +127,15 @@ export interface StoreStop {
    * 寄れる店があれば、その中からだけ候補を作る。ポイント優先・場所ごとの件数（3件）より先に絞るので、
    * ほかの場所にポイントの対象の店があっても、近い3件がその向きで寄れなくても、ここに寄れる店は落ちない。
    * 1件も無ければ、いままでどおり、すべての置き場所から候補を作る。
-   * timing を省くと、向きは見ない（場所の指定だけがある立寄り：「家の近くの花屋」）
+   * timing を省くと、向きは見ない（場所の指定だけがある立寄り：「家の近くの花屋」）。
+   * 並びで渡すと、先頭から見て、寄れる店がある最初の置き方を使う（場所の指定 → 指す用事のすぐ前後）
    */
-  prefer?: { timing?: 'before' | 'after'; anchors: readonly string[] };
+  prefer?: StorePrefer | readonly StorePrefer[];
+}
+
+export interface StorePrefer {
+  timing?: 'before' | 'after';
+  anchors: readonly string[];
 }
 
 export interface StoreCandidate {
@@ -272,14 +278,17 @@ export async function findStores(
       const open = all.filter((c) => !c.hoursUnknown);
       const usable = open.length > 0 ? open : all;
       // 先に探す置き方（prefer）に合う店があれば、その中だけで、ポイント優先・件数の絞り込みをする
-      const { prefer } = stop;
-      const aimed = prefer
-        ? usable.filter(
-            (c) =>
-              prefer.anchors.includes(c.anchor) &&
-              (!prefer.timing || c.when.includes(prefer.timing)),
+      const prefers = [stop.prefer ?? []].flat();
+      const aimed =
+        prefers
+          .map((prefer) =>
+            usable.filter(
+              (c) =>
+                prefer.anchors.includes(c.anchor) &&
+                (!prefer.timing || c.when.includes(prefer.timing)),
+            ),
           )
-        : [];
+          .find((list) => list.length > 0) ?? [];
       const found = aimed.length > 0 ? aimed : usable;
       const targets = found.filter((c) => c.store.pointProgramCode);
       const pool = options.pointsFirst && targets.length > 0 ? targets : found;
