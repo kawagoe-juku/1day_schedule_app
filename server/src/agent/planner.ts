@@ -668,8 +668,9 @@ async function advance(
      * - 前の置き方が、いまの前後の指定と合っている（前に指定どおりに置けなかった立寄りは、選び直す）
      * - 前の地点が、いまも同じ役割の地点である：自宅、または、修正の前も後も最初（最後）の用事。
      *   用事が外れた・順番が変わったら、引き継がない
-     * - 前後の指定が無い生鮮品は、前の置き場所が帰宅の近く（自宅か最後の用事の、後）のときだけ
-     *   （生鮮品の決まりを先に守る）
+     * - 生鮮品は、前の置き場所が帰宅の近く（自宅か最後の用事の、後）のときだけ（生鮮品の決まりを先に守る。
+     *   指定が「後」の生鮮品も、帰宅の近くに寄れる店ができたら、そこへ替えられるようにする）。
+     *   指定が「前」の生鮮品だけは除く（帰宅の近くには置けない指定なので、引き継いでよい）
      */
     const keepsPlace = (stop: DraftStop): boolean => {
       const { anchor, when } = stop;
@@ -681,7 +682,7 @@ async function advance(
         (anchor === last?.id) === (anchor === keep.lastId);
       if (anchor !== 'home' && !(edge && same)) return false;
       const late = (anchor === 'home' || anchor === last?.id) && when === 'after';
-      return !(stop.perishable && !stop.timing && last !== undefined && !late);
+      return !(stop.perishable && stop.timing !== 'before' && last !== undefined && !late);
     };
     // 立寄りごとの候補。前後の指定が用事を指していれば、その用事のすぐ前後に置ける候補だけに絞る
     // （AI は、絞った中から店を選ぶだけ）。そこに寄れる店が無ければ、絞らずに、あとで注意を出す
@@ -706,8 +707,12 @@ async function advance(
       // （どの地点の近くか・前後）に寄れる候補があれば、その中からだけ選ばせる（店は、選び直す）。
       // 修正のたびに、判断（AI②）が別の地点（自宅の近く ⇔ 用事の近く）を選び直さないようにする。
       // 同じ置き場所に候補が無ければ、絞らない（いままでどおり）
+      // 前後も引き継ぐ：候補の前後を、前の前後 1 つだけにして渡す（前後の指定が無い立寄りでも、
+      // AI が逆の前後を返したら、settleStopover が前の前後に直す）
       const same = keepsPlace(stop)
-        ? pool.filter((c) => c.anchor === stop.anchor && c.when.includes(stop.when!))
+        ? pool
+            .filter((c) => c.anchor === stop.anchor && c.when.includes(stop.when!))
+            .map((c) => ({ ...c, when: [stop.when!] }))
         : [];
       offered.set(stop.id, same.length > 0 ? same : pool);
     }
