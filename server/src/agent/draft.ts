@@ -11,6 +11,7 @@ import { clip } from './ai.js';
 import type { Mode, Store } from './compose.js';
 import type { PlanContext } from './context.js';
 import type { Spot } from './lookup.js';
+import { itemWord, shopWordsIn } from './normalize.js';
 import {
   STORE_LABEL,
   type ErrandPatch,
@@ -96,6 +97,11 @@ export interface DraftStop {
   id: string;
   category: StoreCategory;
   chain?: string;
+  /**
+   * 店を探す言葉（「本屋」「甘いもの」）。店の種類の一覧に無い店（other）で、チェーン名が無い立寄りにだけ付く。
+   * 検索語と、注意の文・一覧の呼び名にだけ使う（AI への入力には足さない）。無ければ、探さない（以前の下書きにも無い）
+   */
+  word?: string;
   perishable: boolean;
   /** 入力文に書かれた、前後の指定（「その前に」＝before、「帰りに」＝after）。無ければ、書かれていない（以前の下書きにも無い） */
   timing?: 'before' | 'after';
@@ -211,7 +217,12 @@ export function refToErrandId(
  * 読み取り（AI①）の結果と、その日の予定から、下書きを作る。
  * 入力と同じ予定（sameAs）は入力の用事にまとめ、残りの予定は用事として並べる
  */
-export function createDraft(intent: Interpretation, events: PlanEvent[], now: Date): Draft {
+export function createDraft(
+  intent: Interpretation,
+  events: PlanEvent[],
+  now: Date,
+  inputText = '',
+): Draft {
   const date = jstDate(intent.date === 'tomorrow' ? new Date(now.getTime() + 24 * 3600_000) : now);
   const today = events.filter((e) => e.date === date);
   let nextId = 1;
@@ -278,10 +289,12 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
     errands,
     stops: intent.stops.map((s, index) => {
       const timingErrandId = target(s);
+      const word = stopWord(s, intent, inputText);
       return {
         id: `s${nextId++}`,
         category: s.category,
         chain: s.chain ?? undefined,
+        ...(word && { word }),
         perishable: s.perishable,
         ...(s.timing && { timing: s.timing }),
         ...(timingErrandId && { timingErrandId }),
@@ -455,6 +468,7 @@ export function removeFromDraft(draft: Draft, ids: ReadonlySet<string>): void {
 export function applyRevision(
   draft: Draft,
   intent: Interpretation,
+  instruction = '',
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
   removeFromDraft(draft, removed);
@@ -510,6 +524,11 @@ export function applyRevision(
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
+    // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。今回の品目・修正の文から決まれば替え、
+    // 決まらなければ、前の言葉のまま。一覧にある種類・チェーン名ありになったら、消す
+    const word = stopWord(s, intent, instruction);
+    if (word) stop.word = word;
+    else if (s.category !== 'other' || s.chain) delete stop.word;
     // 前後の指定が無い立寄りに、指す用事だけを持たせない
     if (!stop.timing) delete stop.timingErrandId;
     return stop.id;
@@ -812,9 +831,34 @@ export function reconcile(draft: Draft, ctx: Pick<PlanContext, 'user' | 'events'
   }
 }
 
-/** 立寄りの呼び名（品目名は使わない） */
-export const stopLabel = (stop: Pick<DraftStop, 'category' | 'chain'>) =>
-  stop.chain ?? (stop.category === 'restaurant' ? '食事' : STORE_LABEL[stop.category]);
+/** 立寄りの呼び名：チェーン名、無ければ探す言葉（一覧に無い店だけ）、無ければ種類の名前 */
+export const stopLabel = (stop: Pick<DraftStop, 'category' | 'chain' | 'word'>) =>
+  stop.chain ?? stop.word ?? (stop.category === 'restaurant' ? '食事' : STORE_LABEL[stop.category]);
+
+type IntentStop = Interpretation['stops'][number];
+/** 一覧に無い店（other）で、チェーン名が無い立寄り（書かれた言葉で探す対象） */
+const unlisted = (stop: IntentStop) => stop.category === 'other' && !stop.chain;
+
+/**
+ * 一覧に無い店（other・チェーン名なし）の立寄りを探す言葉。決まらなければ undefined（探さない）。
+ * - 品目があれば、先頭の品目（「甘いもの」）
+ * - 品目が無ければ、入力文（修正では、修正の文）から取り出した店の言葉（「本屋」）。用事の題名・場所、
+ *   チェーン名に含まれる言葉は除く。言葉が 1 つで、品目の無い対象の立寄りも 1 件のときだけ使う
+ *   （どの立寄りの言葉かを、決められるときだけ）
+ */
+function stopWord(stop: IntentStop, intent: Interpretation, text: string): string | undefined {
+  if (!unlisted(stop)) return undefined;
+  const [item] = stop.items;
+  if (item !== undefined) return itemWord(item);
+  if (intent.stops.filter((s) => unlisted(s) && s.items.length === 0).length !== 1)
+    return undefined;
+  const taken = [
+    ...intent.errands.flatMap((e) => [e.title, e.place ?? '']),
+    ...intent.stops.map((s) => s.chain ?? ''),
+  ];
+  const words = shopWordsIn(text).filter((word) => !taken.some((t) => t.includes(word)));
+  return words.length === 1 ? words[0] : undefined;
+}
 
 /** API 仕様（openapi.yaml）の Clarification にする。count は、これまでの質問の回数 */
 export function toClarification(draft: Draft, count: number) {

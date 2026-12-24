@@ -80,6 +80,64 @@ export function areaName(place: string, googleName: string): string | undefined 
   return found === written && !/[都道府県市郡]$/.test(found) ? found : undefined;
 }
 
+/** 探す言葉に使える文字：文字・数字・長音・中点・空白だけ（記号・改行を含まない）。40 文字まで */
+const SEARCH_WORD = /^[\p{L}\p{N}ー・ ]{1,40}$/u;
+
+/**
+ * 品目（AI が読み取った、買う物）を、店を探す言葉にする（「甘いもの」）。使えなければ undefined。
+ * 文字・数字だけの、40 文字までの言葉に限る（記号・改行を含むものは使わない）
+ */
+export function itemWord(item: string): string | undefined {
+  const word = item
+    .normalize('NFKC')
+    .trim()
+    .replace(/[ \t]+/g, ' ');
+  return SEARCH_WORD.test(word) ? word : undefined;
+}
+
+/** 店の言葉：漢字・カタカナの 1〜10 文字＋「屋／店／ショップ／ストア」（本屋、花屋、文房具店、ペットショップ） */
+const SHOP_WORD = /[\p{Script=Han}\p{Script=Katakana}ー]{1,10}(?:屋|店|ショップ|ストア)/gu;
+/** 店の言葉の前に、漢字で続けて書かれやすい、時・位置の言葉（「明日本屋に寄る」の「明日」）。取り除く */
+const SHOP_PREFIX =
+  /^(?:今日|明日|明後日|本日|午前|午後|夕方|朝|昼|夜|駅前|近所|最寄り?|帰宅前|帰宅後|途中|帰り?)+/u;
+/** 店の言葉ではないもの・店の種類の一覧にあるもの（一覧にある店は、種類で探す） */
+const NOT_SHOP_WORD = new Set([
+  '部屋',
+  '名古屋',
+  '小屋',
+  '母屋',
+  '楽屋',
+  '閉店',
+  '開店',
+  '来店',
+  '入店',
+  '出店',
+  '本店',
+  '支店',
+  '当店',
+  '同店',
+  '専門店',
+  'チェーン店',
+  '飲食店',
+  '居酒屋',
+  'パン屋',
+  'ドラッグストア',
+  'コンビニエンスストア',
+]);
+
+/**
+ * 入力文から、店の言葉を取り出す（「そのあと本屋に寄る」→ 本屋）。重なりは 1 つにまとめる。
+ * 店の種類の一覧に無い店（other）で、品目も読み取れなかった立寄りを、書かれた言葉で探すために使う。
+ * 決まりごとによる割り切り：「〜屋／〜店／〜ショップ／〜ストア」で終わる、漢字・カタカナの言葉だけ
+ * （「本を見に行く」は拾えない）。返す言葉は、漢字・カタカナだけ（記号・改行・英数字を含まない）で、14 文字まで
+ */
+export function shopWordsIn(text: string): string[] {
+  const words = [...text.normalize('NFKC').matchAll(SHOP_WORD)]
+    .map(([match]) => match.replace(SHOP_PREFIX, ''))
+    .filter((word) => /^.+(?:屋|店|ショップ|ストア)$/u.test(word) && !NOT_SHOP_WORD.has(word));
+  return [...new Set(words)];
+}
+
 /** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
 const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);

@@ -169,7 +169,7 @@ export async function startPlan(
   if (intent.rejected) throw invalid('inputText', '外出の用事や買い物を入力してください');
   if (intent.date === 'other') throw invalid('inputText', '今日か明日の計画だけ作れます');
 
-  const draft = createDraft(intent, ctx.events, now);
+  const draft = createDraft(intent, ctx.events, now, inputText);
   draft.calendarFailed = ctx.calendarFailed || undefined;
   // AI が書いた仮定に、入力にも予定にも無い駅名があれば、その文を捨てる
   const written = [inputText, ...ctx.events.flatMap((e) => [e.title, e.place ?? ''])].join('\n');
@@ -325,7 +325,7 @@ export async function revisePlan(
     ),
   );
   if (intent.rejected) throw invalid('instruction', '計画の修正の内容を入力してください');
-  const revised = applyRevision(draft, intent);
+  const revised = applyRevision(draft, intent, request.instruction);
   refuseStarted(draft, started, now);
   if (intent.date && intent.date !== date) {
     revised.warnings.push('対象日は変更できません。日付はそのままで作り直しました');
@@ -621,6 +621,8 @@ async function advance(
         id: stop.id,
         category: stop.category,
         chain: stop.chain,
+        // 一覧に無い店を探す言葉（検索語にだけ使う。判断（AI②）には渡さない）
+        ...(stop.word && { word: stop.word }),
         ...(target &&
           stop.timing && {
             prefer: {

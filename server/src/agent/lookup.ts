@@ -66,6 +66,38 @@ export async function findPlaces(
 
 // ---- 店舗の候補
 
+/**
+ * 店・飲食店を表す、場所の種類（Places API (New) の Place Types。2026-12-24 に公式の表で確認）。
+ * - store（Table A「Shopping」）と food（Table B）は、店・飲食店に広く付く種類
+ * - そのほか、Table A の「Shopping」「Food and Drink」の主な種類と、一覧の店の種類（STORE_TYPE）、薬局・花屋
+ * - 名前が _store・_shop・_restaurant で終わる種類（book_store、gift_shop、ramen_restaurant など）
+ * 地域（political・locality）、駅、施設（establishment・point_of_interest だけ）は、当てはまらない
+ */
+const SHOP_TYPES = new Set<string>([
+  'store',
+  'food',
+  ...Object.values(STORE_TYPE),
+  'restaurant',
+  'cafe',
+  'cafeteria',
+  'bakery',
+  'confectionery',
+  'deli',
+  'food_court',
+  'tea_house',
+  'meal_takeaway',
+  'market',
+  'grocery_store',
+  'department_store',
+  'shopping_mall',
+  'pharmacy',
+  'florist',
+]);
+const SHOP_SUFFIX = /_(?:store|shop|restaurant)$/;
+/** 場所の種類に、店・飲食店の種類があるか。種類が分からない場所は、店として扱わない */
+const isShop = (types: readonly string[] | undefined) =>
+  types?.some((type) => SHOP_TYPES.has(type) || SHOP_SUFFIX.test(type)) ?? false;
+
 const STORE_RADIUS_METERS = 1000;
 const STORES_PER_ANCHOR = 3;
 
@@ -88,6 +120,8 @@ export interface StoreStop {
   id: string;
   category: StoreCategory;
   chain?: string | null;
+  /** 探す言葉（一覧に無い店（other）で、チェーン名が無いときに使う。「本屋」「甘いもの」） */
+  word?: string;
   /**
    * 先に探す置き方（前後の指定が、用事を指している立寄り）：この置き場所（anchors）に、この向き（timing）で
    * 寄れる店があれば、その中からだけ候補を作る。ポイント優先・場所ごとの件数（3件）より先に絞るので、
@@ -122,6 +156,8 @@ export interface StoreSearchStats {
   closed: number;
   /** チェーン名を付けて探したか */
   chain: boolean;
+  /** 言葉だけで探した結果のうち、店・飲食店の種類を持たない（言葉で探したときだけ付く） */
+  notShop?: number;
 }
 
 export interface StoreSearchOptions {
@@ -154,13 +190,20 @@ export async function findStores(
   const stats: Record<string, StoreSearchStats> = {};
   const perStop = await Promise.all(
     stops.map(async (stop) => {
-      // 種類の分からない買い物（other）は、チェーン名があるときだけ探す
+      // 種類の分からない買い物（other）は、チェーン名か、探す言葉（書かれた店の言葉・品目）があるときだけ探す
       const label = stop.category === 'other' ? undefined : STORE_LABEL[stop.category];
-      const query = [stop.chain, label].filter(Boolean).join(' ');
+      const byWord = stop.category === 'other' && !stop.chain && !!stop.word;
+      const query = [stop.chain, byWord ? stop.word : label].filter(Boolean).join(' ');
       if (!query) return [];
       // チェーン名があっても種類で絞る（同じ名前の別の業種・店ではない地点を除く）
       const includedType = STORE_TYPE[stop.category];
-      const stat = { returned: 0, far: 0, noHours: 0, closed: 0, chain: !!stop.chain };
+      const stat: StoreSearchStats = {
+        returned: 0,
+        far: 0,
+        noHours: 0,
+        closed: 0,
+        chain: !!stop.chain,
+      };
       stats[stop.id] = stat;
       // この立寄りを置ける場所
       const places = anchors.filter((a) => !a.only || a.only.includes(stop.id));
@@ -185,6 +228,11 @@ export async function findStores(
         stat.returned += result.value.length;
         return result.value.flatMap((place) => {
           if (!place.location || !place.name) return [];
+          // 言葉だけで探した結果は、店・飲食店の種類を持つものだけを使う（地域・駅・施設などを、店として使わない）
+          if (byWord && !isShop(place.types)) {
+            stat.notShop = (stat.notShop ?? 0) + 1;
+            return [];
+          }
           const distance = distanceMeters(anchor.location, place.location);
           if (distance > STORE_RADIUS_METERS) {
             stat.far += 1;
