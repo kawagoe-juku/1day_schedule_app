@@ -125,6 +125,12 @@ export interface DraftStop {
   options?: Store[];
   anchor?: string;
   when?: 'before' | 'after';
+  /**
+   * 組み立てで、営業時間のために、決めた「前」（when）から「後」に回された（実際には、後に寄る計画になった）。
+   * when は決めたときのまま持つ（店と判断をそのまま使う作り直しで、同じ組み立てになるように）。
+   * 付いている立寄りの置き場所は、次の修正では引き継がない。組み立てのたびに付け直す（以前の下書きには無い）
+   */
+  movedLater?: true;
   /** 選んだ店の営業時間を確かめられなかった（計画に入れたら、注意で確認を促す） */
   hoursUnknown?: boolean;
   /**
@@ -600,10 +606,13 @@ export function applyRevision(
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
     // 入れ替えで足した立寄り：AI が前後を返さなかったときは、外した立寄りの置き場所を写す
-    // （AI が前後を返したときは、その指定を使い、置き場所は写さない）
+    // （AI が前後を返したときは、その指定を使い、置き場所は写さない）。
+    // 外した立寄りが、指定どおりに置けていなかったとき（指定と違う前後に置いた・組み立てで後に回された）は、
+    // 写さない（足した立寄りには指定が無いので、写すと、置けなかった置き場所に固定してしまう）
     if (!existing && swapped && s === addedStops[0] && !s.timing) {
       const { anchor, when } = swapped;
-      if (anchor && when) Object.assign(stop, { anchor, when });
+      const met = !(swapped.timing && swapped.timing !== when) && !swapped.movedLater;
+      if (anchor && when && met) Object.assign(stop, { anchor, when });
     }
     // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。修正の文から店の言葉が決まれば替え、
     // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。

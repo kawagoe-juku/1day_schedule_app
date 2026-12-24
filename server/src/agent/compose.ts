@@ -167,6 +167,8 @@ export interface Composed {
   assumptions: string[];
   /** 計画に入れられなかった立寄り。候補が無くて外したものは、注意に入れていない（呼び出し側が入れる） */
   droppedStopIds: string[];
+  /** 営業時間のために、決めた「前」から「後」に回して計画に入れた立寄り */
+  laterStopIds: string[];
   stations: string[];
 }
 
@@ -819,6 +821,7 @@ export async function composePlan(given: ComposeInput, travel: Travel): Promise<
         ? [`出発を ${hhmm(shoppingStart)} と仮定しました`]
         : [],
     droppedStopIds: [...state.dropped],
+    laterStopIds: [...state.later].filter((id) => !state.dropped.has(id)),
     stations: [...new Set(routed.flatMap((r) => r.legs.flatMap((leg) => leg.stations ?? [])))],
   };
 }

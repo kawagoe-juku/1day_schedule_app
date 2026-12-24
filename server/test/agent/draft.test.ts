@@ -1561,6 +1561,22 @@ describe('applyRevision（修正の反映）', () => {
       expect(draft.stops[0]).not.toHaveProperty('timingErrandId');
     });
 
+    it('外して足す：外した立寄りが、指定どおりに置けていなかったときは、置き場所を写さない', () => {
+      // 指定は「後」なのに、前に置いていた
+      const unmet = placed({ when: 'before' });
+      applyRevision(unmet, intent({ errands: [], stops: [flower()], removedIds: ['s2'] }));
+      expect(unmet.stops[0]).toMatchObject({ id: 's3', category: 'other' });
+      expect(unmet.stops[0]).not.toHaveProperty('anchor');
+      expect(unmet.stops[0]).not.toHaveProperty('when');
+      // 組み立てで、営業時間のために後に回されていた（指定が無くても、写さない）
+      const moved = placed({ timing: undefined, when: 'before', movedLater: true });
+      applyRevision(moved, intent({ errands: [], stops: [flower()], removedIds: ['s2'] }));
+      expect(moved.stops[0]).toMatchObject({ id: 's3', category: 'other' });
+      expect(moved.stops[0]).not.toHaveProperty('anchor');
+      expect(moved.stops[0]).not.toHaveProperty('when');
+      expect(moved.stops[0]).not.toHaveProperty('movedLater');
+    });
+
     it('外して足す：AI が前後を返したときは、その指定を使い、置き場所は写さない', () => {
       const draft = placed();
       applyRevision(

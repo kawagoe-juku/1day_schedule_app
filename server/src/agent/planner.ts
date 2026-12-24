@@ -665,7 +665,8 @@ async function advance(
      * 前の置き場所（anchor・when）を引き継いでよい立寄りか。
      * - 修正である（keep がある）。前の置き場所がある（この修正で前後の指定が変わった立寄りは、
      *   applyRevision が置き場所を消している）
-     * - 前の置き方が、いまの前後の指定と合っている（前に指定どおりに置けなかった立寄りは、選び直す）
+     * - 前の置き方が、いまの前後の指定と合っている（前に指定どおりに置けなかった立寄りは、選び直す）。
+     *   組み立てで、営業時間のために「前」から「後」に回された立寄り（movedLater）も、選び直す
      * - 前の地点が、いまも同じ役割の地点である：自宅、または、修正の前も後も最初（最後）の用事。
      *   用事が外れた・順番が変わったら、引き継がない
      * - 生鮮品は、前の置き場所が帰宅の近く（自宅か最後の用事の、後）のときだけ（生鮮品の決まりを先に守る。
@@ -675,7 +676,7 @@ async function advance(
     const keepsPlace = (stop: DraftStop): boolean => {
       const { anchor, when } = stop;
       if (!keep || !anchor || !when) return false;
-      if (stop.timing && stop.timing !== when) return false;
+      if (stop.movedLater || (stop.timing && stop.timing !== when)) return false;
       const edge = anchor === first?.id || anchor === last?.id;
       const same =
         (anchor === first?.id) === (anchor === keep.firstId) &&
@@ -920,6 +921,9 @@ async function advance(
     placeFloating(floating, placed.start);
   }
   for (const stop of stops) {
+    // 営業時間のために後に回された立寄りに、印を付ける（次の修正で、置き場所を引き継がない）
+    if (composed.laterStopIds.includes(stop.id)) stop.movedLater = true;
+    else delete stop.movedLater;
     if (composed.droppedStopIds.includes(stop.id))
       Object.assign(stop, { options: undefined, selected: false });
     else if (stop.options?.[0] && stop.hoursUnknown) {

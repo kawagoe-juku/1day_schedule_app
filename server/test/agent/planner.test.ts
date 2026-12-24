@@ -3281,4 +3281,69 @@ describe('修正では、前から入っていた立寄りの置き場所（ど�
     expect(anchorsOf(ai.seen[2])).toEqual(['home', 'e1']);
     expect(removed.draft.stops[0]).toMatchObject({ anchor: 'e1', when: 'after' });
   });
+
+  describe('組み立てで、営業時間のために「前」から「後」に回された立寄り', () => {
+    const BEFORE = { ...AFTER, timing: 'before' };
+    /** 用事（13時）の近くの店は、12:55 に開く：候補の目安（13時）では「前」に寄れるが、実際に着く時刻には閉まっている */
+    const lateOpening = {
+      stores: ({ near = HOME }: { near?: { lat: number; lng: number } }) => [
+        {
+          placeId: `p-${near.lat}`,
+          name: near.lat === HOME.lat ? 'サンプルスーパー自宅前店' : 'サンプルスーパー駅前店',
+          location: { lat: near.lat + 0.001, lng: near.lng },
+          openingPeriods:
+            near.lat === HOME.lat ? allDay : [{ open: at('12:55'), close: at('22:00') }],
+        },
+      ],
+    };
+    const NOTE =
+      '「サンプルスーパー駅前店」は、用事の前には営業していないため、後に寄る計画にしました';
+
+    it('次の修正では、置き場所を引き継がず、選び直す（指定の「前」に寄れる、自宅の近くの候補も渡す）', async () => {
+      const ai = choosing(['e1', 'before'], ['home', 'before']);
+      const { deps } = setup(
+        { interpret: intent({ stops: [BEFORE] }), revise: NOTHING, decide: ai.decide },
+        lateOpening,
+      );
+      const first = await startPlan(deps, context(), INPUT);
+      expect(first.status).toBe('completed');
+      // 下書きの when は決めたときのまま。後に回されたことは、印で持つ
+      expect(first.draft.stops[0]).toMatchObject({
+        anchor: 'e1',
+        when: 'before',
+        movedLater: true,
+      });
+      expect(first.warnings).toContain(NOTE);
+      const revised = await revisePlan(deps, context(), saved(first), {
+        instruction: 'そのままで',
+      });
+      expect(revised.status).toBe('completed');
+      expect(anchorsOf(ai.seen[1])).toEqual(['home', 'e1']);
+      expect(revised.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'before' });
+      expect(revised.draft.stops[0]).not.toHaveProperty('movedLater');
+      expect(stopover(revised)).toBe('サンプルスーパー自宅前店');
+      expect(revised.warnings).not.toContain(NOTE);
+    });
+
+    it('印の無い、以前の下書き（when は「前」のまま）は、これまでどおり引き継ぐ', async () => {
+      const ai = choosing(['e1', 'before'], ['home', 'before']);
+      const { deps } = setup(
+        { interpret: intent({ stops: [BEFORE] }), revise: NOTHING, decide: ai.decide },
+        lateOpening,
+      );
+      const first = await startPlan(deps, context(), INPUT);
+      const plan = saved(first);
+      delete plan.draft.stops[0]!.movedLater;
+      const revised = await revisePlan(deps, context(), plan, { instruction: 'そのままで' });
+      expect(revised.status).toBe('completed');
+      expect(anchorsOf(ai.seen[1])).toEqual(['e1']);
+      // 組み立てで、また後に回り、印が付く
+      expect(revised.draft.stops[0]).toMatchObject({
+        anchor: 'e1',
+        when: 'before',
+        movedLater: true,
+      });
+      expect(revised.warnings).toContain(NOTE);
+    });
+  });
 });
