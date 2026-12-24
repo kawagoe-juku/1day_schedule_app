@@ -6,6 +6,7 @@ import {
   durationIn,
   facilityIn,
   itemWord,
+  placePhrasesIn,
   shopWordsIn,
   normalizePatch,
   settleStopover,
@@ -259,6 +260,77 @@ describe('shopWordsIn（入力文から、店の言葉を取り出す）', () =>
       expect([...word].length).toBeLessThanOrEqual(16);
       expect(word).toMatch(/^[\d\p{Script=Han}\p{Script=Katakana}ー]+$/u);
     }
+  });
+});
+
+describe('placePhrasesIn（文から、立寄りの場所の指定の言い回しを取り出す）', () => {
+  const read = (text: string) =>
+    placePhrasesIn(text).map((p) => [
+      p.target === 'home' ? 'home' : p.target.word,
+      p.negated,
+      text.slice(p.start, p.end),
+    ]);
+
+  it.each([
+    ['家の近くの花屋にして', 'home', '家の近く'],
+    ['自宅近くのスーパー', 'home', '自宅近く'],
+    ['帰りに家の近くで牛乳を買う', 'home', '家の近く'],
+    ['花屋は家の近くにして', 'home', '家の近く'],
+    ['家から近いドラッグストア', 'home', '家から近い'],
+    ['自宅に一番近いコンビニ', 'home', '自宅に一番近い'],
+    ['その後家の近くで', 'home', '家の近く'],
+    ['うちの近所のパン屋', 'home', 'うちの近所'],
+    ['我が家のそばのスーパー', 'home', '我が家のそば'],
+    ['自宅の最寄りのコンビニ', 'home', '自宅の最寄り'],
+    ['ランチの近くの花屋', 'ランチ', 'ランチの近く'],
+    ['池袋の近くで本屋に寄る', '池袋', '池袋の近く'],
+    ['明日13時池袋付近で本屋に寄る', '池袋', '池袋付近'],
+  ])('読む：「%s」→ %s', (text, target, phrase) => {
+    expect(read(text)).toEqual([[target, false, phrase]]);
+  });
+
+  it.each([
+    '実家の近くの花屋',
+    '友人の家の近く',
+    '家具屋に寄る',
+    '駅前の花屋',
+    '近所のスーパー',
+    '近くの花屋にして',
+    '最寄りのコンビニ',
+    '家の最寄り駅の近く',
+    '家の近くの駅で待ち合わせ',
+    'そのうち花屋に寄る',
+    '13時近くに出る',
+    '1時間近くかかる',
+    '駅の近くの花屋',
+  ])('読まない：「%s」', (text) => {
+    expect(read(text)).toEqual([]);
+  });
+
+  it.each([
+    '家の近くではなく',
+    '家の近くじゃなくて',
+    '家の近くでなく',
+    '家の近く以外で',
+    '家の近くはやめて',
+    '家の近くは避けて',
+    '家の近くの店はやめて',
+  ])('否定：「%s」', (text) => {
+    expect(read(text)).toEqual([['home', true, '家の近く']]);
+  });
+
+  it('「家の近くでなにか買う」は、否定ではない', () => {
+    expect(read('家の近くでなにか買う')).toEqual([['home', false, '家の近く']]);
+  });
+
+  it('1 つの文に 2 つあれば、書かれた順に返す。節（「、」「。」改行で区切った 1 かたまり）の位置も返す', () => {
+    const text = '花屋は家の近く、本屋は池袋の近く';
+    const phrases = placePhrasesIn(text);
+    expect(phrases.map((p) => p.target)).toEqual(['home', { word: '池袋' }]);
+    expect(phrases.map((p) => text.slice(p.clause.start, p.clause.end))).toEqual([
+      '花屋は家の近く',
+      '本屋は池袋の近く',
+    ]);
   });
 });
 
