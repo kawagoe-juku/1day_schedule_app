@@ -555,6 +555,127 @@ void main() {
     });
   });
 
+  group('計画の削除', () {
+    bool isPlanDelete(RequestOptions r) =>
+        r.method == 'DELETE' && r.uri.path == _path;
+
+    testWidgets('確認で「いいえ」なら送らない', (tester) async {
+      final env = await _pump(tester);
+
+      await _tap(tester, 'plan-delete');
+      expect(find.text('この計画を削除しますか？ 削除すると元に戻せません'), findsOneWidget);
+      await tester.tap(find.text('いいえ'));
+      await tester.pumpAndSettle();
+      expect(_sent(env), isEmpty);
+      expectScreen('行動計画');
+      expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+    });
+
+    testWidgets('「はい」で DELETE を呼び、ホームへ移って知らせを出す。覚え書きを消し、計画を取り直さない', (
+      tester,
+    ) async {
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.stored['plan.purchaseItems.12'] =
+          '[{"sourceId":"s1","items":["パン"]}]';
+      env.stored['plan.purchaseItems.13'] = '[]';
+      env.stored['home.pendingPlanId'] = 12;
+      env.planHandler = (r) => isPlanDelete(r)
+          ? ResponseBody.fromString('', 204)
+          : planResponse(r, _plan());
+      await pumpApp(tester, env: env, initialLocation: '/plans/12');
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      final request = _sent(env).single;
+      expect((request.method, request.uri.path), ('DELETE', _path));
+      expectScreen('ホーム');
+      expect(find.text('計画を削除しました'), findsOneWidget);
+      expect(await PlanStore.purchaseItems(12), isNull);
+      expect(await PlanStore.purchaseItems(13), isNotNull);
+      expect(await PlanStore.pendingPlanId(), isNull);
+      // 消した計画を取り直さない（「計画が見つかりません」を出さない）
+      expect(env.planRequests.last.method, 'DELETE');
+    });
+
+    testWidgets('すでに消えている計画（404）も、成功と同じに扱う', (tester) async {
+      await _pump(
+        tester,
+        handler: (r) => isPlanDelete(r)
+            ? errorResponse(404, 'NOT_FOUND', '対象が見つかりません')
+            : null,
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('ホーム');
+      expect(find.text('計画を削除しました'), findsOneWidget);
+    });
+
+    testWidgets('失敗したら、計画はそのまま。エラーを出し、再試行で送り直せる', (tester) async {
+      var failing = true;
+      final env = await _pump(
+        tester,
+        handler: (r) => !isPlanDelete(r)
+            ? null
+            : failing
+            ? errorResponse(500, 'INTERNAL_ERROR', 'サーバでエラーが発生しました')
+            : ResponseBody.fromString('', 204),
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('行動計画');
+      expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+      expect(find.text(LoadErrorView.retryLabel), findsOneWidget);
+      expect(find.text('計画を削除しました'), findsNothing);
+
+      failing = false;
+      await tester.ensureVisible(find.text(LoadErrorView.retryLabel));
+      await tester.tap(find.text(LoadErrorView.retryLabel));
+      await tester.pumpAndSettle();
+      expect(_sent(env), hasLength(2));
+      expectScreen('ホーム');
+      expect(find.text('計画を削除しました'), findsOneWidget);
+    });
+
+    testWidgets('対象日を過ぎた計画でも、削除は押せる', (tester) async {
+      final env = await _pump(
+        tester,
+        handler: (r) => r.method == 'POST'
+            ? errorResponse(409, 'CONFLICT', '現在の状態では実行できません', {
+                'PLAN_EXPIRED': '対象日を過ぎた計画です。新しく作り直してください',
+              })
+            : isPlanDelete(r)
+            ? ResponseBody.fromString('', 204)
+            : null,
+      );
+
+      await _revise(tester, '14時に変更');
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('revise-submit')))
+            .onPressed,
+        isNull,
+      );
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expect(_sent(env).last.method, 'DELETE');
+      expectScreen('ホーム');
+    });
+
+    testWidgets('見つからない・確認の途中・作れなかった計画の表示には、ボタンを出さない', (tester) async {
+      await _pump(
+        tester,
+        plan: planJson(status: 'error', items: const []),
+      );
+      expect(find.byKey(const Key('plan-delete')), findsNothing);
+    });
+  });
+
   testWidgets('生成回数が上限なら、修正は押せない。削除は押せる', (tester) async {
     await _pump(tester, plan: _plan(used: 20));
 

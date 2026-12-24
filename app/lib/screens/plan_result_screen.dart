@@ -23,7 +23,7 @@ import '../widgets/plan_timeline.dart';
 /// 地図とタイムラインの見せ方
 enum PlanView { map, balanced, list }
 
-/// 2.2.3 行動計画結果画面。地図・タイムラインを出し、自然文での修正と項目の削除ができる。
+/// 2.2.3 行動計画結果画面。地図・タイムラインを出し、自然文での修正、項目の削除、計画の削除ができる。
 class PlanResultScreen extends ConsumerStatefulWidget {
   const PlanResultScreen({super.key, required this.planId});
 
@@ -119,6 +119,59 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
       ),
       done: '項目を削除しました',
     );
+  }
+
+  /// 計画そのものを削除する。確認のあと送り、成功したらホームへ戻る。
+  /// すでに消えている計画（404）も、成功と同じに扱う。失敗したら、計画はそのままにしてエラーを出す。
+  Future<void> _confirmDeletePlan(Plan plan) async {
+    final ok = await confirmDialog(context, 'この計画を削除しますか？ 削除すると元に戻せません');
+    if (!ok || !mounted) return;
+    await _deletePlan(plan.id);
+  }
+
+  Future<void> _deletePlan(int planId) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _reviseError = null;
+      _failure = null;
+      _retry = () => _deletePlan(planId);
+    });
+    // ホームへ移ったあとに知らせを出すので、先に取っておく
+    final messenger = ScaffoldMessenger.of(context);
+    final router = GoRouter.of(context);
+    try {
+      final token = CancelToken();
+      await _plans
+          .deletePlan(planId: planId, cancelToken: token)
+          .timeout(
+            planRequestTimeout,
+            onTimeout: () {
+              token.cancel();
+              throw const ApiException(
+                kind: ApiErrorKind.timeout,
+                message: ApiException.timeoutMessage,
+              );
+            },
+          );
+    } on Object catch (error) {
+      final failure = ApiException.from(error);
+      if (failure.kind != ApiErrorKind.notFound) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          // ログイン切れは、共通の仕組みがログイン画面へ送る
+          if (failure.kind != ApiErrorKind.unauthorized) _failure = failure;
+        });
+        return;
+      }
+    }
+    // ブラウザに残した覚え書き（買う品目・確認の途中の計画 ID）も消す
+    ref.read(purchaseItemsProvider).remove(planId);
+    await PlanStore.forget(planId);
+    // 計画は取り直さない（「計画が見つかりません」を出さずに、先にホームへ移る）
+    router.go(AppRoutes.home);
+    messenger.showSnackBar(const SnackBar(content: Text('計画を削除しました')));
   }
 
   /// 修正・削除を送り、応答の計画に差し替える。失敗したら、計画はそのままにしてエラーを出す。
@@ -430,6 +483,17 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
         const SizedBox(height: 8),
         // 延期／再計画は準備のみ（押せない状態で出す）
         const OutlinedButton(onPressed: null, child: Text('延期／再計画（準備中）')),
+        const SizedBox(height: 8),
+        // 計画の削除は、対象日を過ぎた計画でもできる
+        OutlinedButton(
+          key: const Key('plan-delete'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: AppColors.danger,
+            side: const BorderSide(color: AppColors.danger),
+          ),
+          onPressed: _busy ? null : () => _confirmDeletePlan(plan),
+          child: const Text('計画を削除'),
+        ),
         const SizedBox(height: 8),
         Text(
           '本日の生成回数 ${quota.used}/${quota.limit}'

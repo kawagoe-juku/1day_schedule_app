@@ -54,6 +54,21 @@ void main() {
     expect(left.containsKey('flutter.home.pendingPlanId'), isFalse);
   });
 
+  test('forget は、その計画の買う品目と、同じ計画の確認の途中の ID だけを消す', () async {
+    await PlanStore.savePurchaseItems(12, const []);
+    await PlanStore.savePurchaseItems(13, const []);
+    await PlanStore.setPendingPlanId(13);
+
+    await PlanStore.forget(12);
+    expect(await PlanStore.purchaseItems(12), isNull);
+    expect(await PlanStore.purchaseItems(13), isNotNull);
+    expect(await PlanStore.pendingPlanId(), 13);
+
+    await PlanStore.forget(13);
+    expect(await PlanStore.purchaseItems(13), isNull);
+    expect(await PlanStore.pendingPlanId(), isNull);
+  });
+
   test('clear は、計画の覚え書きだけを消す', () async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('other', 'x');
