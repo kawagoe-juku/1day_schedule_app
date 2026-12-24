@@ -183,6 +183,23 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [plans]
+      operationId: deletePlan
+      summary: 行動計画を削除する（物理削除）
+      description: |
+        本人の計画を削除する。計画の状態（確認中・完成・エラー）と対象日は問わない。
+        行動項目・スロット評価・AI との対話の記録・出発の記録も、一緒に消える。
+        生成回数は戻らない。無い計画・他の利用者の計画は `404`（2回目の削除も `404`）。
+      responses:
+        '204':
+          description: 削除した
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /agent/plans/{planId}/clarify:
     parameters:
       - $ref: '#/components/parameters/PlanId'
@@ -233,6 +250,7 @@ paths:
         完成した計画（status=completed）だけを修正できる。確認はせず、足りない項目は仮定で埋める。
         成功したら生成回数を1回数える。失敗したとき（400・409・429・502）は、計画を変えない。
         対象日は変えられない（指示にあっても無視し、`warnings` に入れる）。
+        用事・立寄りがすべて無くなる修正は `400`（外出を中止する場合は、計画の削除（`deletePlan`）を案内する）。
         サーバ処理は13秒で打ち切り（画面側のタイムアウト15秒より短くする）、`502 EXTERNAL_SERVICE_ERROR` を返す。打ち切った場合は生成回数に数えない。
       requestBody:
         required: true
@@ -270,7 +288,8 @@ paths:
       description: |
         完成した計画（status=completed）の、用事・立寄り・食事の項目を削除して、計画を作り直す
         （項目の ID は振り直される）。出発・移動・帰宅の項目と、用事も立寄りも残らなくなる削除は
-        `409`（`NOT_DELETABLE`）。生成回数には数えない。失敗したときは、計画を変えない。
+        `409`（`NOT_DELETABLE`。最後の用事・立寄りのときは、計画の削除（`deletePlan`）を案内する）。
+        生成回数には数えない。失敗したときは、計画を変えない。
       responses:
         '200':
           description: 再評価後の計画
