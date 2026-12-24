@@ -5,6 +5,7 @@ import {
   applySelection,
   assume,
   assumptionsOf,
+  cleanAssumptions,
   createDraft,
   stopLabel,
   eventPlace,
@@ -1101,6 +1102,67 @@ describe('確認質問', () => {
     );
     assume(draft, new Map(), NOW, HOME);
     expect(draft.errands[0]).toMatchObject({ start: at('10:00', '2026-11-26') });
+  });
+});
+
+describe('cleanAssumptions（AI が書いた仮定の文を整える）', () => {
+  const ORIGIN = '出発地の指定には対応していません。自宅から出発する計画です';
+
+  it('内部の項目名を含む文は、捨てる', () => {
+    expect(
+      cleanAssumptions([
+        '本屋は種類が不明のため stops に入れました',
+        'ランチはerrandsとして扱いました',
+        'category を other にしました',
+        '場所は null としました',
+        'ｓｔｏｐｓ に入れました',
+        'departureTime は 9:00 と解釈しました',
+      ]),
+    ).toEqual([]);
+  });
+
+  it('「未設定」を含む文は、捨てる', () => {
+    expect(cleanAssumptions(['「駅」がどの駅か不明のため、場所は未設定にしました'])).toEqual([]);
+  });
+
+  it('「出発地」を含む文は、決まった文に置き換える（同じ文は 1 つ）', () => {
+    expect(cleanAssumptions(['出発地を横浜と解釈しました', '出発地は横浜駅としました'])).toEqual([
+      ORIGIN,
+    ]);
+  });
+
+  it('ふつうの仮定は、そのまま残す。同じ文は 1 つにまとめる', () => {
+    const kept = [
+      '「駅前」は最寄り駅前のスーパーと解釈しました',
+      '夕方は 17:00 と解釈しました',
+      'JR で移動すると解釈しました',
+      '出発を 10:00 と仮定しました',
+      '買い物のあとに立ち寄ると解釈しました',
+    ];
+    expect(cleanAssumptions([...kept, kept[0]!])).toEqual(kept);
+  });
+
+  it('assumptionsOf：AI の文だけを整える（プログラムが作る文は、そのまま）', () => {
+    const draft = resolved(
+      draftOf(
+        intent({
+          stops: [],
+          assumptions: [
+            '場所は未設定のため stops に入れました',
+            '出発地を横浜としました',
+            '夕方は 17:00 と解釈しました',
+          ],
+        }),
+      ),
+    );
+    assume(draft, new Map(), NOW, HOME);
+    expect(assumptionsOf(draft)).toEqual([
+      ORIGIN,
+      '夕方は 17:00 と解釈しました',
+      '「待ち合わせ」の所要時間を 60 分と仮定しました',
+    ]);
+    // 下書きの中の文は、書き換えない（出すときに整える）
+    expect(draft.assumptions).toHaveLength(3);
   });
 });
 
