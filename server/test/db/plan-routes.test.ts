@@ -418,6 +418,8 @@ describe('POST /agent/plans/{planId}/clarify', () => {
       'compose',
     ]);
     expect(await plansOf()).toHaveLength(1);
+    // 入力文は、作成のあとに変わらない（下書きの品目の位置（itemAt）は、この文の中の位置）
+    expect((await plansOf())[0]?.inputText).toBe(INPUT);
   });
 
   it('予定の一覧 → 回答 → 完成（一覧は質問の回数に数えない）', async () => {
@@ -604,6 +606,8 @@ describe('POST /agent/plans/{planId}/revise', () => {
       'compose',
     ]);
     expect(await plansOf()).toHaveLength(1);
+    // 入力文は、作成のあとに変わらない（下書きの品目の位置（itemAt）は、この文の中の位置）
+    expect((await plansOf())[0]?.inputText).toBe(INPUT);
   });
 
   it('確認中の計画は 409（STATE_MISMATCH）。他の利用者の計画は 404。入力の誤りは 400', async () => {
@@ -676,6 +680,8 @@ describe('DELETE /agent/plans/{planId}/items/{itemId}', () => {
     expect(calls).toEqual([]);
     expect(await repos.planItems.listByPlan(first.id)).toHaveLength(5);
     expect(await repos.generationQuotas.getUsedCount(U1, TODAY)).toBe(1);
+    // 入力文は、作成のあとに変わらない（下書きの品目の位置（itemAt）は、この文の中の位置）
+    expect((await plansOf())[0]?.inputText).toBe(INPUT);
   });
 
   it('1日の上限に達していても、削除はできる', async () => {

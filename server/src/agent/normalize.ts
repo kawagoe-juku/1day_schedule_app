@@ -83,16 +83,33 @@ export function areaName(place: string, googleName: string): string | undefined 
 /** 探す言葉に使える文字：文字・数字・長音・中点・空白だけ（記号・改行を含まない）。40 文字まで */
 const SEARCH_WORD = /^[\p{L}\p{N}ー・ ]{1,40}$/u;
 
+/** 店を探す言葉にならない、広い言葉（「買い物」で探すと、関係のない店が入る） */
+const BROAD_WORD = new Set([
+  '買い物',
+  '買物',
+  'お買い物',
+  'ショッピング',
+  '用事',
+  '寄り道',
+  'いろいろ',
+  '色々',
+  'もの',
+  '物',
+  '何か',
+  'なにか',
+]);
+
 /**
  * 品目（AI が読み取った、買う物）を、店を探す言葉にする（「甘いもの」）。使えなければ undefined。
- * 文字・数字だけの、40 文字までの言葉に限る（記号・改行を含むものは使わない）
+ * 文字・数字だけの、40 文字までの言葉に限る（記号・改行を含むものは使わない）。
+ * 広い言葉（「買い物」「いろいろ」）は使わない
  */
 export function itemWord(item: string): string | undefined {
   const word = item
     .normalize('NFKC')
     .trim()
     .replace(/[ \t]+/g, ' ');
-  return SEARCH_WORD.test(word) ? word : undefined;
+  return SEARCH_WORD.test(word) && !BROAD_WORD.has(word) ? word : undefined;
 }
 
 /**

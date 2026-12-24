@@ -267,6 +267,14 @@ describe('itemWord（品目を、店を探す言葉にする）', () => {
     expect(itemWord('<b>本</b>')).toBeUndefined();
     expect(itemWord('あ'.repeat(41))).toBeUndefined();
   });
+
+  it('広い言葉（「買い物」「いろいろ」）は使わない。「甘いもの」は使う', () => {
+    for (const broad of ['買い物', '買物', 'ショッピング', '用事', '寄り道', 'いろいろ', '色々'])
+      expect(itemWord(broad)).toBeUndefined();
+    for (const broad of ['もの', '物', '何か', ' 買い物 ']) expect(itemWord(broad)).toBeUndefined();
+    expect(itemWord('甘いもの')).toBe('甘いもの');
+    expect(itemWord('買い物かご')).toBe('買い物かご');
+  });
 });
 
 describe('facilityIn（件名に含まれる、施設の一般名詞）', () => {

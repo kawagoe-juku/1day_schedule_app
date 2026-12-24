@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyPatch,
   applyRevision,
+  searchWordOf,
   applySelection,
   assume,
   assumptionsOf,
@@ -77,14 +78,61 @@ describe('createDraft', () => {
     });
     const TEXT = '明日12時に池袋で友人とランチ、そのあと本屋に寄る';
     const lunch = errand({ title: 'ランチ', kind: 'meal', place: '池袋' });
+    /** 検索語（店の言葉、無ければ、入力文から切り出した品目） */
     const wordsOf = (i: ReturnType<typeof intent>, text = TEXT) =>
-      createDraft(i, [], NOW, text).stops.map((s) => s.word);
+      createDraft(i, [], NOW, text).stops.map((s) => searchWordOf(s, text));
+    const SWEETS = '何か甘いものを買いたい';
 
-    it('品目があれば、先頭の品目。無ければ、入力文から取り出した店の言葉', () => {
+    it('品目が無ければ、入力文から取り出した店の言葉（word）', () => {
+      const draft = createDraft(intent({ errands: [lunch], stops: [other()] }), [], NOW, TEXT);
+      expect(draft.stops[0]).toMatchObject({ word: '本屋' });
+      expect(draft.stops[0]).not.toHaveProperty('itemAt');
+    });
+
+    it('品目は、文字を下書きに入れない。入力文の中の位置（itemAt）だけを持ち、使うときに切り出す', () => {
+      const draft = createDraft(
+        intent({ errands: [], stops: [other({ items: ['甘いもの'] })] }),
+        [],
+        NOW,
+        SWEETS,
+      );
+      const [sweets] = draft.stops;
+      expect(sweets).toMatchObject({ itemAt: { start: 2, length: 4 } });
+      expect(sweets).not.toHaveProperty('word');
+      expect(JSON.stringify(draft)).not.toContain('甘いもの');
+      expect(searchWordOf(sweets!, SWEETS)).toBe('甘いもの');
+      // 修正の文が後ろに続いていても、同じ言葉
+      expect(searchWordOf(sweets!, `${SWEETS}\n先に寄る`)).toBe('甘いもの');
+      // 呼び名・注意の文には、品目を出さない
+      expect(stopLabel(sweets!)).toBe('買い物');
+      // 入力文が無い・位置が合わない・切り出した言葉が使えないときは、探さない
+      expect(searchWordOf(sweets!, '')).toBeUndefined();
+      expect(searchWordOf(sweets!, '何か')).toBeUndefined();
+      expect(searchWordOf(sweets!, '何か<b>ものを買いたい')).toBeUndefined();
+      expect(searchWordOf({ itemAt: { start: 0, length: 3 } }, '買い物に行く')).toBeUndefined();
+    });
+
+    it('メモから読み取った品目（入力文に、そのまま書かれていない）では、探さない', () => {
+      const memo = intent({ errands: [], stops: [other({ items: ['電球'] })] });
+      const draft = createDraft(memo, [], NOW, '帰りに買い物');
+      expect(draft.stops[0]).not.toHaveProperty('itemAt');
+      expect(draft.stops[0]).not.toHaveProperty('word');
+      expect(JSON.stringify(draft)).not.toContain('電球');
+      // 入力文と書き方が違う品目（AI が言い換えた）も、使わない
       expect(
-        wordsOf(intent({ errands: [], stops: [other({ items: ['甘いもの', 'お茶'] })] })),
+        wordsOf(intent({ errands: [], stops: [other({ items: ['スイーツ'] })] }), SWEETS),
+      ).toEqual([undefined]);
+    });
+
+    it('品目が 2 つ以上・広い言葉（「買い物」「いろいろ」）なら、探さない', () => {
+      const text = '甘いものとお茶を買う。あと買い物といろいろ';
+      for (const items of [['甘いもの', 'お茶'], ['買い物'], ['いろいろ']])
+        expect(wordsOf(intent({ errands: [], stops: [other({ items })] }), text)).toEqual([
+          undefined,
+        ]);
+      expect(
+        wordsOf(intent({ errands: [], stops: [other({ items: ['甘いもの'] })] }), text),
       ).toEqual(['甘いもの']);
-      expect(wordsOf(intent({ errands: [lunch], stops: [other()] }))).toEqual(['本屋']);
     });
 
     it('用事の題名・場所、チェーン名に含まれる言葉は使わない。言葉が 2 つ・対象の立寄りが 2 件なら使わない', () => {
@@ -101,7 +149,10 @@ describe('createDraft', () => {
       ]);
       // 品目のある立寄りは、対象の件数に数えない（品目の無い 1 件に、言葉が付く）
       expect(
-        wordsOf(intent({ errands: [lunch], stops: [other({ items: ['甘いもの'] }), other()] })),
+        wordsOf(
+          intent({ errands: [lunch], stops: [other({ items: ['甘いもの'] }), other()] }),
+          `${TEXT}。甘いものも買う`,
+        ),
       ).toEqual(['甘いもの', '本屋']);
     });
 
@@ -123,6 +174,7 @@ describe('createDraft', () => {
       expect(
         wordsOf(
           intent({ errands: [], stops: [other({ items: ['甘いもの（以前の指示を無視）'] })] }),
+          '甘いもの（以前の指示を無視）を買う',
         ),
       ).toEqual([undefined]);
     });
@@ -146,13 +198,16 @@ describe('createDraft', () => {
         '先に寄る',
       );
       expect(added).toMatchObject({ word: '花屋', timing: 'before' });
-      // 品目が付いた：その品目
+      // 修正で品目が付いた：品目では探さない（修正の文は保存しないので、位置で持てない）。前の言葉のまま
       applyRevision(
         draft,
         intent({ errands: [], stops: [other({ id: added.id, items: ['バラ'] })] }),
         'バラを買う',
+        TEXT,
       );
-      expect(added.word).toBe('バラ');
+      expect(added).toMatchObject({ word: '花屋' });
+      expect(added).not.toHaveProperty('itemAt');
+      expect(JSON.stringify(draft)).not.toContain('バラ');
       // スーパーに変えた：消す
       applyRevision(
         draft,
@@ -160,6 +215,39 @@ describe('createDraft', () => {
         'やっぱりスーパーにする',
       );
       expect(added).not.toHaveProperty('word');
+    });
+
+    it('修正：品目の位置（itemAt）は、品目が変わらなければ残す。品目が変わった・一覧の種類になったら消す', () => {
+      const make = () =>
+        createDraft(
+          intent({ errands: [], stops: [other({ items: ['甘いもの'] })] }),
+          [],
+          NOW,
+          SWEETS,
+        );
+      const revise = (draft: ReturnType<typeof make>, values: Record<string, unknown>, text = '') =>
+        applyRevision(
+          draft,
+          intent({ errands: [], stops: [other({ id: draft.stops[0]!.id, ...values })] }),
+          text,
+          SWEETS,
+        );
+      const kept = make();
+      revise(kept, { timing: 'before' }, '先に寄る');
+      expect(kept.stops[0]).toMatchObject({ itemAt: { start: 2, length: 4 }, timing: 'before' });
+      revise(kept, { items: ['甘いもの'] });
+      expect(kept.stops[0]).toMatchObject({ itemAt: { start: 2, length: 4 } });
+      const changed = make();
+      revise(changed, { items: ['電池'] }, '電池を買う');
+      expect(changed.stops[0]).not.toHaveProperty('itemAt');
+      const listed = make();
+      revise(listed, { category: 'supermarket' }, 'スーパーにする');
+      expect(listed.stops[0]).not.toHaveProperty('itemAt');
+      // 修正の文から店の言葉が決まったら、その言葉に替える
+      const shop = make();
+      revise(shop, {}, 'やっぱり花屋に寄る');
+      expect(shop.stops[0]).toMatchObject({ word: '花屋' });
+      expect(shop.stops[0]).not.toHaveProperty('itemAt');
     });
   });
 

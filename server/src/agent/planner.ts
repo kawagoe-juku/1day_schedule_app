@@ -52,6 +52,7 @@ import {
   selectedErrands,
   selectedStops,
   setSpot,
+  searchWordOf,
   stopLabel,
   hhmm,
   type Draft,
@@ -325,7 +326,7 @@ export async function revisePlan(
     ),
   );
   if (intent.rejected) throw invalid('instruction', '計画の修正の内容を入力してください');
-  const revised = applyRevision(draft, intent, request.instruction);
+  const revised = applyRevision(draft, intent, request.instruction, plan.inputText);
   refuseStarted(draft, started, now);
   if (intent.date && intent.date !== date) {
     revised.warnings.push('対象日は変更できません。日付はそのままで作り直しました');
@@ -627,7 +628,8 @@ async function advance(
         category: stop.category,
         chain: stop.chain,
         // 一覧に無い店を探す言葉（検索語にだけ使う。判断（AI②）には渡さない）
-        ...(stop.word && { word: stop.word }),
+        // 品目で探すときは、入力文から切り出す（品目の文字は、下書きに持たない）
+        word: searchWordOf(stop, inputText),
         ...(target &&
           stop.timing && {
             prefer: {

@@ -2,7 +2,8 @@
  * 計画の下書き（plan.draft）。途中経過と、作り直しに必要な情報を持つ。
  * ここにあるのは、下書きを書き換える規則だけ（外部 API も DB も呼ばない）：
  * 予定の仕分けとまとめ、予定の一覧、回答の反映、不足の判定と質問文、仮定での穴埋め、設定の変更での見直し。
- * 品目名・入力の原文・プロンプトは、下書きに入れない。
+ * 品目名・入力の原文・プロンプトは、下書きに入れない
+ * （品目で店を探すときも、品目の文字は持たない。入力文（plan.input_text）の中の位置だけを持つ → DraftStop.itemAt）。
  */
 import type { LatLng } from '../adapters/google-maps.js';
 import { distanceMeters } from '../adapters/google-maps.js';
@@ -98,10 +99,19 @@ export interface DraftStop {
   category: StoreCategory;
   chain?: string;
   /**
-   * 店を探す言葉（「本屋」「甘いもの」）。店の種類の一覧に無い店（other）で、チェーン名が無い立寄りにだけ付く。
-   * 検索語と、注意の文・一覧の呼び名にだけ使う（AI への入力には足さない）。無ければ、探さない（以前の下書きにも無い）
+   * 店を探す言葉（「本屋」）。入力文・修正の文から取り出した、店の言葉（漢字・カタカナ・数字だけ）。
+   * 店の種類の一覧に無い店（other）で、チェーン名が無い立寄りにだけ付く。
+   * 検索語と、注意の文・一覧の呼び名にだけ使う（AI への入力には足さない）。無ければ、探さない（以前の下書きにも無い）。
+   * 品目（買う物）は、ここに入れない（品目は保存しない決まり）
    */
   word?: string;
+  /**
+   * 店を探す言葉にする品目の、入力文（plan.input_text）の中の位置（「何か甘いものを買いたい」の「甘いもの」）。
+   * 品目の文字は持たない。入力文にそのまま書かれた品目が 1 つだけのときに付く（メモから読み取った品目・
+   * 修正の文だけにある品目には付かない）。使うたびに入力文から切り出して確かめ直す（searchWordOf）。
+   * 検索語にだけ使い、注意の文・呼び名・AI への入力には出さない
+   */
+  itemAt?: { start: number; length: number };
   perishable: boolean;
   /** 入力文に書かれた、前後の指定（「その前に」＝before、「帰りに」＝after）。無ければ、書かれていない（以前の下書きにも無い） */
   timing?: 'before' | 'after';
@@ -289,12 +299,11 @@ export function createDraft(
     errands,
     stops: intent.stops.map((s, index) => {
       const timingErrandId = target(s);
-      const word = stopWord(s, intent, inputText);
       return {
         id: `s${nextId++}`,
         category: s.category,
         chain: s.chain ?? undefined,
-        ...(word && { word }),
+        ...stopSearch(s, intent, inputText, 'input'),
         perishable: s.perishable,
         ...(s.timing && { timing: s.timing }),
         ...(timingErrandId && { timingErrandId }),
@@ -492,6 +501,7 @@ export function applyRevision(
   draft: Draft,
   intent: Interpretation,
   instruction = '',
+  inputText = '',
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
   removeFromDraft(draft, removed);
@@ -547,11 +557,24 @@ export function applyRevision(
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
-    // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。今回の品目・修正の文から決まれば替え、
-    // 決まらなければ、前の言葉のまま。一覧にある種類・チェーン名ありになったら、消す
-    const word = stopWord(s, intent, instruction);
-    if (word) stop.word = word;
-    else if (s.category !== 'other' || s.chain) delete stop.word;
+    // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。修正の文から店の言葉が決まれば替え、
+    // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。
+    // 品目の位置（itemAt）は、修正では付けない（修正の文は保存しないので、位置で持てない）。
+    // AI が返した品目が、位置の指す品目と違うときは、消す
+    const { word } = stopSearch(s, intent, instruction, 'revision');
+    if (word) {
+      stop.word = word;
+      delete stop.itemAt;
+    } else if (!unlisted(s)) {
+      delete stop.word;
+      delete stop.itemAt;
+    } else if (
+      stop.itemAt &&
+      s.items.length > 0 &&
+      !(s.items.length === 1 && itemAtIn(inputText, s.items[0]!)?.start === stop.itemAt.start)
+    ) {
+      delete stop.itemAt;
+    }
     // 前後の指定が無い立寄りに、指す用事だけを持たせない
     if (!stop.timing) delete stop.timingErrandId;
     return stop.id;
@@ -871,24 +894,59 @@ type IntentStop = Interpretation['stops'][number];
 const unlisted = (stop: IntentStop) => stop.category === 'other' && !stop.chain;
 
 /**
- * 一覧に無い店（other・チェーン名なし）の立寄りを探す言葉。決まらなければ undefined（探さない）。
- * - 品目があれば、先頭の品目（「甘いもの」）
- * - 品目が無ければ、入力文（修正では、修正の文）から取り出した店の言葉（「本屋」）。用事の題名・場所、
+ * 品目が、入力文にそのまま書かれていて、店を探す言葉にできるとき、その位置。できなければ undefined。
+ * メモから読み取った品目（入力文に無い）・記号を含む品目・広い言葉（「買い物」）は、使わない
+ */
+function itemAtIn(inputText: string, item: string): DraftStop['itemAt'] {
+  const start = item.length > 0 ? inputText.indexOf(item) : -1;
+  return start >= 0 && itemWord(item) !== undefined ? { start, length: item.length } : undefined;
+}
+
+/**
+ * 立寄りの店を探す言葉（検索語）。店の言葉（word）、無ければ、入力文から切り出した品目（itemAt）。
+ * inputText は、計画の入力文（plan.input_text。後ろに修正の文が続いていてもよい）。
+ * 切り出した言葉は、使うたびに確かめ直す（位置が合わない・使えない言葉なら、探さない）
+ */
+export function searchWordOf(
+  stop: Pick<DraftStop, 'word' | 'itemAt'>,
+  inputText: string,
+): string | undefined {
+  if (stop.word) return stop.word;
+  if (!stop.itemAt) return undefined;
+  const { start, length } = stop.itemAt;
+  const item = inputText.slice(start, start + length);
+  return item.length === length ? itemWord(item) : undefined;
+}
+
+/**
+ * 一覧に無い店（other・チェーン名なし）の立寄りを、何で探すか。決まらなければ空（探さない）。
+ * - 品目があるとき：品目が 1 つだけで、入力文にそのまま書かれていれば、その位置（itemAt。「甘いもの」）。
+ *   品目が 2 つ以上・広い言葉・メモ由来（入力文に無い）なら、探さない。修正（revision）では、品目では探さない
+ * - 品目が無いとき：入力文（修正では、修正の文）から取り出した店の言葉（word。「本屋」）。用事の題名・場所、
  *   チェーン名に含まれる言葉は除く。言葉が 1 つで、品目の無い対象の立寄りも 1 件のときだけ使う
  *   （どの立寄りの言葉かを、決められるときだけ）
  */
-function stopWord(stop: IntentStop, intent: Interpretation, text: string): string | undefined {
-  if (!unlisted(stop)) return undefined;
-  const [item] = stop.items;
-  if (item !== undefined) return itemWord(item);
-  if (intent.stops.filter((s) => unlisted(s) && s.items.length === 0).length !== 1)
-    return undefined;
+function stopSearch(
+  stop: IntentStop,
+  intent: Interpretation,
+  text: string,
+  source: 'input' | 'revision',
+): Pick<DraftStop, 'word' | 'itemAt'> {
+  if (!unlisted(stop)) return {};
+  if (stop.items.length > 0) {
+    const itemAt =
+      source === 'input' && stop.items.length === 1 ? itemAtIn(text, stop.items[0]!) : undefined;
+    return itemAt ? { itemAt } : {};
+  }
+  if (intent.stops.filter((s) => unlisted(s) && s.items.length === 0).length !== 1) return {};
   const taken = [
     ...intent.errands.flatMap((e) => [e.title, e.place ?? '']),
     ...intent.stops.map((s) => s.chain ?? ''),
   ];
-  const words = shopWordsIn(text).filter((word) => !taken.some((t) => t.includes(word)));
-  return words.length === 1 ? words[0] : undefined;
+  const words = shopWordsIn(text, { revision: source === 'revision' }).filter(
+    (word) => !taken.some((t) => t.includes(word)),
+  );
+  return words.length === 1 ? { word: words[0] } : {};
 }
 
 /** API 仕様（openapi.yaml）の Clarification にする。count は、これまでの質問の回数 */

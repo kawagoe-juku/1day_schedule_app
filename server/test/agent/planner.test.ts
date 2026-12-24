@@ -2685,6 +2685,84 @@ describe('一覧に無い店（other・チェーン名なし）を、書かれ�
     expect(outcome.composed?.items.find((i) => i.itemType === 'stopover')?.title).toBe(
       '洋菓子みどり',
     );
+    // 品目の文字は、下書き（保存するもの）に入れない。入力文の中の位置だけを持つ
+    expect(JSON.stringify(outcome.draft)).not.toContain('甘いもの');
+    expect(outcome.draft.stops[0]).toMatchObject({ itemAt: { start: 2, length: 4 } });
+    expect(outcome.purchaseItems).toEqual([
+      { sourceId: outcome.draft.stops[0]?.id, items: ['甘いもの'] },
+    ]);
+  });
+
+  it('品目で探して見つからないとき、注意の文に品目を出さない（呼び名は「買い物」）', async () => {
+    const { deps, searches } = setup(
+      { interpret: intent({ errands: [], stops: [other({ items: ['甘いもの'], timing: null })] }) },
+      { stores: () => [] },
+    );
+    const outcome = await startPlan(deps, context(), '何か甘いものを買いたい').catch(
+      (error: unknown) => error,
+    );
+    expect(storeQueries(searches)).toEqual(['甘いもの']);
+    expect(JSON.stringify(outcome)).not.toContain('甘いもの」');
+  });
+
+  it('メモから読み取った品目（入力文に無い）・2 つ以上の品目・広い品目では、探さない', async () => {
+    for (const [text, items] of [
+      ['12時に池袋でランチ、帰りに買い物', ['電球']],
+      ['12時に池袋でランチ、帰りに電球と電池を買う', ['電球', '電池']],
+      ['12時に池袋でランチ、帰りに買い物', ['買い物']],
+    ] as const) {
+      const { deps, searches } = setup({
+        interpret: intent({ errands: [lunch], stops: [other({ items: [...items] })] }),
+      });
+      const outcome = await startPlan(deps, context(), text);
+      expect(storeQueries(searches)).toEqual([]);
+      expect(outcome.warnings).toEqual([
+        '寄れる店が見つからなかったため、「買い物」への立寄りを外しました',
+      ]);
+      expect(JSON.stringify(outcome.draft)).not.toContain('電球');
+    }
+  });
+
+  it('「13時に東京駅で土屋さんとランチ、そのあと少し買い物」：人名は店の言葉にしない（探さずに外す）', async () => {
+    const { deps, searches } = setup({
+      interpret: intent({ errands: [lunch], stops: [other()] }),
+    });
+    const outcome = await startPlan(
+      deps,
+      context(),
+      '13時に東京駅で土屋さんとランチ、そのあと少し買い物',
+    );
+    expect(storeQueries(searches)).toEqual([]);
+    expect(outcome.draft.stops[0]).not.toHaveProperty('word');
+    expect(outcome.warnings).toEqual([
+      '寄れる店が見つからなかったため、「買い物」への立寄りを外しました',
+    ]);
+  });
+
+  it('品目で探した立寄りは、修正のあとも、入力文から切り出した言葉で探す（修正の文が続いても同じ）', async () => {
+    const { deps, searches } = setup(
+      {
+        interpret: intent({
+          errands: [lunch],
+          stops: [other({ items: ['甘いもの'], timing: null })],
+        }),
+        revise: intent({
+          errands: [{ ...lunch, startTime: '13:00', endTime: '14:00' }],
+          stops: [],
+        }),
+      },
+      { stores: ({ near = HOME }) => [shop('洋菓子みどり', ['dessert_shop', 'food'], near)] },
+    );
+    const text = '12時に池袋でランチ。何か甘いものを買いたい';
+    const first = await startPlan(deps, context(), text);
+    searches.length = 0;
+    const plan = { ...saved(first), inputText: text };
+    const revised = await revisePlan(deps, context(), plan, {
+      instruction: 'ランチを13時からにする',
+    });
+    expect(revised.status).toBe('completed');
+    expect(storeQueries(searches)).toEqual(['甘いもの']);
+    expect(JSON.stringify(revised.draft)).not.toContain('甘いもの');
   });
 
   it('言葉が決まらない（「本を見に行く」）ときは、いままでどおり、探さずに外す', async () => {
