@@ -1534,7 +1534,7 @@ describe('applyRevision（修正の反映）', () => {
       ...overrides,
     });
 
-    it('外して足す（1 件ずつ）：外した立寄りの前後の指定と置き場所を、足した立寄りに写す', () => {
+    it('外して足す（1 件ずつ）：外した立寄りの置き場所だけを、足した立寄りに写す。前後の指定は写さない', () => {
       const draft = placed();
       expect(draft.stops[0]).toMatchObject({ id: 's2', timing: 'after', timingErrandId: 'e1' });
       applyRevision(draft, intent({ errands: [], stops: [flower()], removedIds: ['s2'] }));
@@ -1542,11 +1542,23 @@ describe('applyRevision（修正の反映）', () => {
       expect(draft.stops[0]).toMatchObject({
         id: 's3',
         category: 'other',
-        timing: 'after',
-        timingErrandId: 'e1',
         anchor: 'e1',
         when: 'after',
       });
+      // 書かれていない前後の指定を、「指定」として残さない
+      expect(draft.stops[0]).not.toHaveProperty('timing');
+      expect(draft.stops[0]).not.toHaveProperty('timingErrandId');
+    });
+
+    it('外して足す：入れ替えでない「外す・足す」（本屋をやめて、生鮮品を足す）でも、前後の指定は写さない', () => {
+      const draft = placed({ timing: 'before', when: 'before' });
+      applyRevision(
+        draft,
+        intent({ errands: [], stops: [{ ...stop(), perishable: true }], removedIds: ['s2'] }),
+      );
+      expect(draft.stops[0]).toMatchObject({ perishable: true, anchor: 'e1', when: 'before' });
+      expect(draft.stops[0]).not.toHaveProperty('timing');
+      expect(draft.stops[0]).not.toHaveProperty('timingErrandId');
     });
 
     it('外して足す：AI が前後を返したときは、その指定を使い、置き場所は写さない', () => {
@@ -1577,20 +1589,6 @@ describe('applyRevision（修正の反映）', () => {
       expect(none.stops[1]).not.toHaveProperty('timing');
       // 前からの立寄りは、そのまま
       expect(none.stops[0]).toMatchObject({ anchor: 'e1', when: 'after', timing: 'after' });
-    });
-
-    it('外した立寄りが指していた用事も外れたときは、指す用事は写さない（向きと置き場所だけ）', () => {
-      const draft = placed();
-      applyRevision(
-        draft,
-        intent({
-          errands: [errand({ title: '打ち合わせ', place: '渋谷駅' })],
-          stops: [flower()],
-          removedIds: ['s2', 'e1'],
-        }),
-      );
-      expect(draft.stops[0]).toMatchObject({ timing: 'after', anchor: 'e1', when: 'after' });
-      expect(draft.stops[0]).not.toHaveProperty('timingErrandId');
     });
 
     it('書き換えた立寄り：前後の指定が変わらなければ、置き場所を残す。変わったら、消す', () => {

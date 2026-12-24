@@ -532,9 +532,12 @@ export function applyRevision(
   inputText = '',
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
-  // 立寄りの入れ替え（1 件外して、1 件足す）：外した立寄りの前後の指定と置き場所を、足した立寄りに写す
+  // 立寄りの入れ替え（1 件外して、1 件足す）：外した立寄りの置き場所（anchor・when）を、足した立寄りに写す
   // （「本屋に寄らず花屋に寄る」を、読み取りが「本屋を外して、花屋を足す」と返したとき）。
-  // 外した立寄り・足した立寄りが、ちょうど 1 件ずつのときだけ（どれと入れ替えたかを、決められるとき）
+  // 外した立寄り・足した立寄りが、ちょうど 1 件ずつのときだけ（どれと入れ替えたかを、決められるとき）。
+  // 入れ替えでない「外す・足す」（本屋をやめて、牛乳を足す）にも当たるので、前後の指定（timing・timingErrandId）は
+  // 写さない（書かれていない指定を、「指定」として残さない）。置き場所は、使う側（planner.ts の keepsPlace）が
+  // 確かめてから使う（生鮮品は、帰宅の近くでなければ引き継がない）
   const dropped = draft.stops.filter((s) => s.selected && removed.has(s.id));
   const addedStops = intent.stops.filter(
     (s) => !(s.id && removed.has(s.id)) && !draft.stops.some((x) => x.selected && x.id === s.id),
@@ -596,15 +599,11 @@ export function applyRevision(
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
-    // 入れ替えで足した立寄り：AI が前後を返さなかったときは、外した立寄りの前後の指定と置き場所を写す
-    // （AI が前後を返したときは、その指定を使い、置き場所は写さない）。指す用事は、残っているときだけ
+    // 入れ替えで足した立寄り：AI が前後を返さなかったときは、外した立寄りの置き場所を写す
+    // （AI が前後を返したときは、その指定を使い、置き場所は写さない）
     if (!existing && swapped && s === addedStops[0] && !s.timing) {
-      const { timing, timingErrandId: aimed, anchor, when } = swapped;
-      Object.assign(stop, {
-        ...(timing && { timing }),
-        ...(timing && aimed && known.has(aimed) && { timingErrandId: aimed }),
-        ...(anchor && when && { anchor, when }),
-      });
+      const { anchor, when } = swapped;
+      if (anchor && when) Object.assign(stop, { anchor, when });
     }
     // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。修正の文から店の言葉が決まれば替え、
     // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。
