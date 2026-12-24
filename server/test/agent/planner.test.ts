@@ -1512,9 +1512,19 @@ describe('revisePlan（修正）', () => {
   });
 
   it('何も残らない修正・計画と関係のない指示は 400', async () => {
+    // 「今日の外出は中止」：計画を消す操作は無いので、そのままにするよう案内する
     await expect(
       revise({ errands: [], stops: [], removedIds: ['e1', 's2'] }),
-    ).rejects.toMatchObject({ statusCode: 400, details: [{ field: 'instruction' }] });
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      details: [
+        {
+          field: 'instruction',
+          message:
+            '外出を中止する場合、計画の修正は要りません。この計画は使わずに、そのままにしてください',
+        },
+      ],
+    });
     await expect(revise({ rejected: true, errands: [], stops: [] })).rejects.toMatchObject({
       statusCode: 400,
     });

@@ -331,7 +331,12 @@ export async function revisePlan(
     revised.warnings.push('対象日は変更できません。日付はそのままで作り直しました');
   }
   if (selectedErrands(draft).length + selectedStops(draft).length === 0) {
-    throw invalid('instruction', '用事か立寄りを1件以上残してください');
+    // 「今日の外出は中止」のように、すべてを取りやめる修正。計画そのものを消す操作は、API にも画面にも無いので、
+    // 「残してください」ではなく、できること（そのままにする）を案内する
+    throw invalid(
+      'instruction',
+      '外出を中止する場合、計画の修正は要りません。この計画は使わずに、そのままにしてください',
+    );
   }
   const sessions: Session[] = [
     {
