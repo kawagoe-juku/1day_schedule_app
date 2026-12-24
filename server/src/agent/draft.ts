@@ -2,7 +2,8 @@
  * 計画の下書き（plan.draft）。途中経過と、作り直しに必要な情報を持つ。
  * ここにあるのは、下書きを書き換える規則だけ（外部 API も DB も呼ばない）：
  * 予定の仕分けとまとめ、予定の一覧、回答の反映、不足の判定と質問文、仮定での穴埋め、設定の変更での見直し。
- * 品目名・入力の原文・プロンプトは、下書きに入れない。
+ * 品目名・入力の原文・プロンプトは、下書きに入れない
+ * （品目で店を探すときも、品目の文字は持たない。入力文（plan.input_text）の中の位置だけを持つ → DraftStop.itemAt）。
  */
 import type { LatLng } from '../adapters/google-maps.js';
 import { distanceMeters } from '../adapters/google-maps.js';
@@ -11,6 +12,7 @@ import { clip } from './ai.js';
 import type { Mode, Store } from './compose.js';
 import type { PlanContext } from './context.js';
 import type { Spot } from './lookup.js';
+import { itemWord, shopWordsIn } from './normalize.js';
 import {
   STORE_LABEL,
   type ErrandPatch,
@@ -96,6 +98,20 @@ export interface DraftStop {
   id: string;
   category: StoreCategory;
   chain?: string;
+  /**
+   * 店を探す言葉（「本屋」）。入力文・修正の文から取り出した、店の言葉（漢字・カタカナ・数字だけ）。
+   * 店の種類の一覧に無い店（other）で、チェーン名が無い立寄りにだけ付く。
+   * 検索語と、注意の文・一覧の呼び名にだけ使う（AI への入力には足さない）。無ければ、探さない（以前の下書きにも無い）。
+   * 品目（買う物）は、ここに入れない（品目は保存しない決まり）
+   */
+  word?: string;
+  /**
+   * 店を探す言葉にする品目の、入力文（plan.input_text）の中の位置（「何か甘いものを買いたい」の「甘いもの」）。
+   * 品目の文字は持たない。入力文にそのまま書かれた品目が 1 つだけのときに付く（メモから読み取った品目・
+   * 修正の文だけにある品目には付かない）。使うたびに入力文から切り出して確かめ直す（searchWordOf）。
+   * 検索語にだけ使い、注意の文・呼び名・AI への入力には出さない
+   */
+  itemAt?: { start: number; length: number };
   perishable: boolean;
   /** 入力文に書かれた、前後の指定（「その前に」＝before、「帰りに」＝after）。無ければ、書かれていない（以前の下書きにも無い） */
   timing?: 'before' | 'after';
@@ -211,7 +227,12 @@ export function refToErrandId(
  * 読み取り（AI①）の結果と、その日の予定から、下書きを作る。
  * 入力と同じ予定（sameAs）は入力の用事にまとめ、残りの予定は用事として並べる
  */
-export function createDraft(intent: Interpretation, events: PlanEvent[], now: Date): Draft {
+export function createDraft(
+  intent: Interpretation,
+  events: PlanEvent[],
+  now: Date,
+  inputText = '',
+): Draft {
   const date = jstDate(intent.date === 'tomorrow' ? new Date(now.getTime() + 24 * 3600_000) : now);
   const today = events.filter((e) => e.date === date);
   let nextId = 1;
@@ -282,6 +303,7 @@ export function createDraft(intent: Interpretation, events: PlanEvent[], now: Da
         id: `s${nextId++}`,
         category: s.category,
         chain: s.chain ?? undefined,
+        ...stopSearch(s, intent, inputText),
         perishable: s.perishable,
         ...(s.timing && { timing: s.timing }),
         ...(timingErrandId && { timingErrandId }),
@@ -409,11 +431,50 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
   errand.assumed = errand.assumed.filter((m) => !cleared.includes(m));
 }
 
-/** 仮定の文：AI が読み取りで書いたものと、不足を仮定で埋めた用事のもの（用事のいまの値から作る） */
-export const assumptionsOf = (draft: Draft): string[] => [
+/**
+ * 読み取りの出力の、内部の項目名（利用者に見せる文に出てはいけない語）。
+ * 項目名の書き方（小文字で始まる）のときだけ当てる（店名の「Bus Stop」「Chain店」は、当てない）
+ */
+const INTERNAL_WORD =
+  /\b(?:stops?|errands?|category|chain|timing|timingRef|departureTime|placeIsSpecific|startTime|endTime|items|removedIds|sameAs|perishable|assumptions|null)\b/;
+/**
+ * 出発地が「書かれていない」ことを言う節（「出発地の記載がないため、自宅から出発すると仮定しました」）。
+ * 「出発地」と同じ節（読点・句点まで）の中の否定だけを見る（ほかの節の「出発時刻の指定はありません」は、見ない）
+ */
+const NOT_GIVEN = /出発地[^、。,.\n]{0,15}?(?:ない|無い|なし|無し|ありません)/;
+/** 出発地の指定（「横浜から成田空港へ」）を、AI が仮定に書いたときの、決まった文 */
+export const ORIGIN_NOTE = '出発地の指定には対応していません。自宅から出発する計画です';
+
+/**
+ * AI が読み取りで書いた仮定の文を、画面に出す前に整える（AI への指示は変えない）：
+ * - 内部の項目名（stops、errands など）を含む文は捨てる（「stops に入れました」）
+ * - 「場所」と「未設定」を含む文は捨てる（「場所は未設定にしました」。計画ができた時点で、場所へ行く用事の場所は
+ *   すべて決まっている（決まらない用事は外れる）ので、事実と合わない）。場所のことでない文
+ *   （「移動手段が未設定のため、電車と仮定しました」）は、残す
+ * - 「出発地」を含む文は、決まった文に置き換える（出発は、いつも自宅。AI がこの語を書いたときだけ働く）。
+ *   出発地が書かれていないことを言う文（「記載がない」「指定がない」「書かれていない」「なし」）は、
+ *   利用者が出発地を指定していないので、置き換えずに残す
+ * ほかの文は、そのまま残す。同じ文は 1 つにまとめる
+ */
+export function cleanAssumptions(texts: readonly string[]): string[] {
+  const cleaned = texts.flatMap((text) => {
+    const plain = text.normalize('NFKC');
+    if (INTERNAL_WORD.test(plain)) return [];
+    if (plain.includes('未設定') && plain.includes('場所')) return [];
+    return [plain.includes('出発地') && !NOT_GIVEN.test(plain) ? ORIGIN_NOTE : text];
+  });
+  return [...new Set(cleaned)];
+}
+
+/**
+ * 仮定の文：AI が読み取りで書いたものと、不足を仮定で埋めた用事のもの（用事のいまの値から作る）。
+ * placed は、完成した計画に入った立寄りの、店の名前（立寄りの ID → 行動項目の店の名前）。
+ * 渡したときだけ、言葉で探して入れた立寄りの文を出す（下書きの第一候補ではなく、実際に入った店の名前を使う）
+ */
+export const assumptionsOf = (draft: Draft, placed?: ReadonlyMap<string, string>): string[] => [
   // 以前の形の下書き（プログラムの文も draft.assumptions に入っている）と重ならないよう、同じ文は1つにする
   ...new Set([
-    ...draft.assumptions,
+    ...cleanAssumptions(draft.assumptions),
     ...selectedErrands(draft).flatMap((e) =>
       e.assumed.flatMap((m) => {
         const value =
@@ -431,6 +492,18 @@ export const assumptionsOf = (draft: Draft): string[] => [
         ? [`「${e.title}」の場所は「${e.spot.name}」の中心付近として計画しました`]
         : [],
     ),
+    // 店の種類の一覧に無い店を、書かれた言葉で探して入れた（種類で絞っていないので、思った店と違うことがある）。
+    // 品目で探したときは、品目を出さない（どの立寄りかは、入れた店の名前で分かるようにする）
+    ...selectedStops(draft).flatMap((s) => {
+      const name = placed?.get(s.id);
+      if (!name || s.chain || s.category !== 'other') return [];
+      if (s.word) return [`「${s.word}」は、近くの店を探して計画に入れました`];
+      return s.itemAt
+        ? [
+            `種類の決まらない買い物は、書かれた言葉で近くの店を探して、「${name}」を計画に入れました`,
+          ]
+        : [];
+    }),
   ]),
 ];
 
@@ -455,6 +528,8 @@ export function removeFromDraft(draft: Draft, ids: ReadonlySet<string>): void {
 export function applyRevision(
   draft: Draft,
   intent: Interpretation,
+  instruction = '',
+  inputText = '',
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
   removeFromDraft(draft, removed);
@@ -489,6 +564,7 @@ export function applyRevision(
     }
   }
   const known = new Set(draft.errands.map((e) => e.id));
+  const shops = revisedWords(draft, intent, instruction);
   const stopIds = intent.stops.map((s) => {
     if (s.id && removed.has(s.id)) return '';
     // 前後の指定と、それが指す用事は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）。
@@ -510,6 +586,24 @@ export function applyRevision(
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
+    // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。修正の文から店の言葉が決まれば替え、
+    // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。
+    // 品目の位置（itemAt）は、修正では付けない（修正の文は保存しないので、位置で持てない）。
+    // AI が返した品目が、位置の指す品目と違うときは、消す
+    const word = shops.words.get(s);
+    if (word) {
+      stop.word = word;
+      delete stop.itemAt;
+    } else if (!unlisted(s)) {
+      delete stop.word;
+      delete stop.itemAt;
+    } else if (
+      stop.itemAt &&
+      s.items.length > 0 &&
+      !(s.items.length === 1 && sameItemAt(stop.itemAt, inputText, s.items[0]!))
+    ) {
+      delete stop.itemAt;
+    }
     // 前後の指定が無い立寄りに、指す用事だけを持たせない
     if (!stop.timing) delete stop.timingErrandId;
     return stop.id;
@@ -526,12 +620,15 @@ export function applyRevision(
     ...selectedStops(draft).slice(MAX_STOPS),
   ];
   for (const item of cut) item.selected = false;
-  const warnings =
-    cut.length > 0
+  const warnings = [
+    // 修正の文に店の言葉があるのに、どの立寄りの店を替えるのかを決められなかった
+    ...shops.kept.map((word) => `店の変更を読み取れなかったため、「${word}」のまま計画しました`),
+    ...(cut.length > 0
       ? [
           `用事は${MAX_ERRANDS}件、立寄りは${MAX_STOPS}件までのため、${cut.length}件を計画から外しました`,
         ]
-      : [];
+      : []),
+  ];
   return { warnings, stopIds };
 }
 
@@ -688,7 +785,15 @@ export function nextPending(
   fillDefaults(draft);
   // 出発の時刻から開始を決める用事には、開始を聞かない（場所と、何時ごろまでかを確かめる）
   const floating = floatingErrand(draft);
-  for (const errand of selectedErrands(draft)) {
+  const errands = selectedErrands(draft);
+  // 質問での呼び方。同じ題名の用事がほかにあるときだけ、どの用事かが分かるよう、開始の時刻（無ければ場所）を添える
+  // （「打ち合わせ」が 2 件 →「「打ち合わせ」（11:00 から）」）。題名が重ならなければ、いままでどおり題名だけ
+  const named = (errand: DraftErrand) => {
+    const shared = errands.some((e) => e !== errand && e.title === errand.title);
+    const hint = !shared ? undefined : errand.start ? `${hhmm(errand.start)} から` : errand.place;
+    return `「${errand.title}」${hint ? `（${hint}）` : ''}`;
+  };
+  for (const errand of errands) {
     const missing = missingOf(errand, now, floating);
     if (missing.length === 0) continue;
     if (missing.includes('place') && errand.place) {
@@ -696,7 +801,7 @@ export function nextPending(
       return {
         kind: 'place',
         errandId: errand.id,
-        question: `「${errand.title}」の場所はどちらですか？`,
+        question: `${named(errand)}の場所はどちらですか？`,
         options,
       };
     }
@@ -708,7 +813,7 @@ export function nextPending(
       missing,
       question: past
         ? `「${errand.title}」の開始の時刻（${hhmm(errand.start ?? '')}）は過ぎています。${asked}を教えてください`
-        : `「${errand.title}」について、${asked}を教えてください`,
+        : `${named(errand)}について、${asked}を教えてください`,
     };
   }
   return undefined;
@@ -812,9 +917,108 @@ export function reconcile(draft: Draft, ctx: Pick<PlanContext, 'user' | 'events'
   }
 }
 
-/** 立寄りの呼び名（品目名は使わない） */
-export const stopLabel = (stop: Pick<DraftStop, 'category' | 'chain'>) =>
-  stop.chain ?? (stop.category === 'restaurant' ? '食事' : STORE_LABEL[stop.category]);
+/** 立寄りの呼び名：チェーン名、無ければ探す言葉（一覧に無い店だけ）、無ければ種類の名前 */
+export const stopLabel = (stop: Pick<DraftStop, 'category' | 'chain' | 'word'>) =>
+  stop.chain ?? stop.word ?? (stop.category === 'restaurant' ? '食事' : STORE_LABEL[stop.category]);
+
+type IntentStop = Interpretation['stops'][number];
+/** 一覧に無い店（other）で、チェーン名が無い立寄り（書かれた言葉で探す対象） */
+const unlisted = (stop: IntentStop) => stop.category === 'other' && !stop.chain;
+
+/**
+ * 品目が、入力文にそのまま書かれていて、店を探す言葉にできるとき、その位置。できなければ undefined。
+ * メモから読み取った品目（入力文に無い）・記号を含む品目・広い言葉（「買い物」）は、使わない
+ */
+function itemAtIn(inputText: string, item: string): DraftStop['itemAt'] {
+  const start = item.length > 0 ? inputText.indexOf(item) : -1;
+  return start >= 0 && itemWord(item) !== undefined ? { start, length: item.length } : undefined;
+}
+
+/** 位置（itemAt）の指す入力文の文字が、この品目と同じか（開始だけでなく、長さも見る） */
+const sameItemAt = (at: NonNullable<DraftStop['itemAt']>, inputText: string, item: string) =>
+  item.length === at.length && inputText.slice(at.start, at.start + at.length) === item;
+
+/**
+ * 立寄りの店を探す言葉（検索語）。店の言葉（word）、無ければ、入力文から切り出した品目（itemAt）。
+ * inputText は、計画の入力文（plan.input_text。後ろに修正の文が続いていてもよい）。
+ * 切り出した言葉は、使うたびに確かめ直す（位置が合わない・使えない言葉なら、探さない）
+ */
+export function searchWordOf(
+  stop: Pick<DraftStop, 'word' | 'itemAt'>,
+  inputText: string,
+): string | undefined {
+  if (stop.word) return stop.word;
+  if (!stop.itemAt) return undefined;
+  const { start, length } = stop.itemAt;
+  const item = inputText.slice(start, start + length);
+  return item.length === length ? itemWord(item) : undefined;
+}
+
+/**
+ * 一覧に無い店（other・チェーン名なし）の立寄りを、何で探すか。決まらなければ空（探さない）。
+ * - 品目があるとき：品目が 1 つだけで、入力文にそのまま書かれていれば、その位置（itemAt。「甘いもの」）。
+ *   品目が 2 つ以上・広い言葉・メモ由来（入力文に無い）なら、探さない。修正（revision）では、品目では探さない
+ * - 品目が無いとき：入力文（修正では、修正の文）から取り出した店の言葉（word。「本屋」）。用事の題名・場所、
+ *   チェーン名に含まれる言葉は除く。言葉が 1 つで、品目の無い対象の立寄りも 1 件のときだけ使う
+ *   （どの立寄りの言葉かを、決められるときだけ）
+ */
+function stopSearch(
+  stop: IntentStop,
+  intent: Interpretation,
+  text: string,
+): Pick<DraftStop, 'word' | 'itemAt'> {
+  if (!unlisted(stop)) return {};
+  if (stop.items.length > 0) {
+    const itemAt = stop.items.length === 1 ? itemAtIn(text, stop.items[0]!) : undefined;
+    return itemAt ? { itemAt } : {};
+  }
+  if (intent.stops.filter((s) => unlisted(s) && s.items.length === 0).length !== 1) return {};
+  const taken = [
+    ...intent.errands.flatMap((e) => [e.title, e.place ?? '']),
+    ...intent.stops.map((s) => s.chain ?? ''),
+  ];
+  const words = shopWordsIn(text).filter((word) => !taken.some((t) => t.includes(word)));
+  return words.length === 1 ? { word: words[0] } : {};
+}
+
+/**
+ * 修正の文から取り出した店の言葉を、どの立寄りに付けるか（removeFromDraft のあとに呼ぶ）。
+ * 対象は、一覧に無い店（other・チェーン名なし）で、品目の無い立寄り。用事の題名・場所（いまの計画のものも）、
+ * チェーン名に含まれる言葉と、対象の立寄りがすでに持っている言葉は、新しい言葉に数えない。
+ * - 新しい言葉が 1 つで、探す言葉を持たない立寄り（足した立寄りなど）が 1 件：その立寄りに付ける（「帰りに花屋にも寄る」）
+ * - 修正の文の店の言葉が 1 つだけで、対象が、言葉を持つ立寄り 1 件だけ：その言葉に替える（「本屋はやめて花屋にする」）
+ * - それ以外で、新しい言葉があるとき（「本屋と花屋に寄る」、対象が 2 件以上）：決めない。
+ *   前の言葉のままにして、その言葉を kept に返す（注意の文にする）
+ */
+function revisedWords(
+  draft: Draft,
+  intent: Interpretation,
+  instruction: string,
+): { words: Map<IntentStop, string>; kept: string[] } {
+  const words = new Map<IntentStop, string>();
+  const removed = new Set(intent.removedIds);
+  const targets = intent.stops.filter(
+    (s) => unlisted(s) && s.items.length === 0 && !(s.id && removed.has(s.id)),
+  );
+  const before = (s: IntentStop) => draft.stops.find((x) => x.selected && x.id === s.id);
+  const held = targets.flatMap((s) => before(s)?.word ?? []);
+  const taken = [
+    ...[...intent.errands, ...draft.errands].flatMap((e) => [e.title, e.place ?? '']),
+    ...intent.stops.map((s) => s.chain ?? ''),
+  ];
+  const found = shopWordsIn(instruction, { revision: true }).filter(
+    (word) => !taken.some((t) => t.includes(word)),
+  );
+  const fresh = found.filter((word) => !held.includes(word));
+  if (fresh.length === 0) return { words, kept: [] };
+  const bare = targets.filter((s) => !before(s)?.word && !before(s)?.itemAt);
+  const [word] = fresh;
+  if (fresh.length === 1 && bare.length === 1) words.set(bare[0]!, word!);
+  else if (found.length === 1 && bare.length === 0 && targets.length === 1)
+    words.set(targets[0]!, word!);
+  else return { words, kept: held };
+  return { words, kept: [] };
+}
 
 /** API 仕様（openapi.yaml）の Clarification にする。count は、これまでの質問の回数 */
 export function toClarification(draft: Draft, count: number) {

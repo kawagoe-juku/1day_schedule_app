@@ -284,6 +284,87 @@ describe('findStores', () => {
     expect(candidates).toEqual([]);
   });
 
+  describe('一覧に無い店（other・チェーン名なし）を、言葉で探す', () => {
+    const byWord = [{ id: 's1', category: 'other' as const, chain: null, word: '本屋' }];
+    const typed = (
+      name: string,
+      types: string[] | undefined,
+      hours: [string, string] | null = allDay,
+    ) => ({
+      ...place(name, north(HOME, 100), hours ?? undefined),
+      types,
+    });
+
+    it('言葉で検索する（種類では絞らない）。言葉が無ければ、探さない', async () => {
+      const { maps, searches } = fakeMaps({
+        search: () => [typed('みどり書店', ['book_store', 'store', 'point_of_interest'])],
+      });
+      const found = await findStores(maps, byWord, [anchors[0]!], options);
+      expect(searches.map((s) => [s.query, s.includedType])).toEqual([['本屋', undefined]]);
+      expect(found.candidates.map((c) => c.store.name)).toEqual(['みどり書店']);
+      expect(found.candidates[0]?.store).not.toHaveProperty('types');
+
+      const none = fakeMaps({ search: () => [] });
+      await findStores(
+        none.maps,
+        [{ id: 's1', category: 'other', chain: null }],
+        [anchors[0]!],
+        options,
+      );
+      expect(none.searches).toEqual([]);
+    });
+
+    it('店・飲食店の種類を持たない結果（地域・駅・種類なし）は除く。件数は内訳に出す', async () => {
+      const { maps } = fakeMaps({
+        search: () => [
+          typed('本町', ['sublocality', 'political']),
+          typed('本屋駅', ['train_station', 'transit_station', 'point_of_interest']),
+          typed('種類なし', undefined),
+          typed('図書館', ['library', 'establishment']),
+          typed('甘味処', ['dessert_shop', 'food']),
+          typed('ラーメン店', ['ramen_restaurant']),
+          typed('書店', ['book_store']),
+          typed('雑貨', ['store']),
+          typed('花屋', ['florist']),
+        ],
+      });
+      const found = await findStores(maps, byWord, [anchors[0]!], options);
+      // 置き場所ごとに近い順で 3 件まで
+      expect(found.stats.s1).toMatchObject({ returned: 9, notShop: 4 });
+      expect(found.candidates.map((c) => c.store.name)).toEqual(['甘味処', 'ラーメン店', '書店']);
+    });
+
+    it('営業時間の分からない結果は、店の種類を持っていても使わない', async () => {
+      const { maps } = fakeMaps({ search: () => [typed('みどり書店', ['book_store'], null)] });
+      const found = await findStores(maps, byWord, [anchors[0]!], options);
+      expect(found.candidates).toEqual([]);
+      expect(found.stats.s1).toMatchObject({ returned: 1, noHours: 1 });
+    });
+
+    it('チェーン名があれば、いままでどおり、チェーン名で探す（言葉は使わず、種類でも除かない）', async () => {
+      const { maps, searches } = fakeMaps({
+        search: () => [typed('無印良品 駅前', undefined)],
+      });
+      const found = await findStores(
+        maps,
+        [{ id: 's1', category: 'other', chain: '無印良品', word: '収納' }],
+        [anchors[0]!],
+        options,
+      );
+      expect(searches.map((s) => s.query)).toEqual(['無印良品']);
+      expect(found.candidates.map((c) => c.store.name)).toEqual(['無印良品 駅前']);
+      // 一覧にある種類では、言葉は使わない
+      const listed = fakeMaps({ search: () => [] });
+      await findStores(
+        listed.maps,
+        [{ id: 's1', category: 'supermarket', chain: null, word: '本屋' }],
+        [anchors[0]!],
+        options,
+      );
+      expect(listed.searches.map((s) => s.query)).toEqual(['スーパー']);
+    });
+  });
+
   it('店の種類ごとに、Google の種類で絞って検索する', async () => {
     const { maps, searches } = fakeMaps({ search: () => [] });
     const categories = [

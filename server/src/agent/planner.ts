@@ -52,6 +52,7 @@ import {
   selectedErrands,
   selectedStops,
   setSpot,
+  searchWordOf,
   stopLabel,
   hhmm,
   type Draft,
@@ -169,7 +170,7 @@ export async function startPlan(
   if (intent.rejected) throw invalid('inputText', '外出の用事や買い物を入力してください');
   if (intent.date === 'other') throw invalid('inputText', '今日か明日の計画だけ作れます');
 
-  const draft = createDraft(intent, ctx.events, now);
+  const draft = createDraft(intent, ctx.events, now, inputText);
   draft.calendarFailed = ctx.calendarFailed || undefined;
   // AI が書いた仮定に、入力にも予定にも無い駅名があれば、その文を捨てる
   const written = [inputText, ...ctx.events.flatMap((e) => [e.title, e.place ?? ''])].join('\n');
@@ -325,13 +326,18 @@ export async function revisePlan(
     ),
   );
   if (intent.rejected) throw invalid('instruction', '計画の修正の内容を入力してください');
-  const revised = applyRevision(draft, intent);
+  const revised = applyRevision(draft, intent, request.instruction, plan.inputText);
   refuseStarted(draft, started, now);
   if (intent.date && intent.date !== date) {
     revised.warnings.push('対象日は変更できません。日付はそのままで作り直しました');
   }
   if (selectedErrands(draft).length + selectedStops(draft).length === 0) {
-    throw invalid('instruction', '用事か立寄りを1件以上残してください');
+    // 「今日の外出は中止」のように、すべてを取りやめる修正。計画そのものを消す操作は、API にも画面にも無いので、
+    // 「残してください」ではなく、できること（そのままにする）を案内する
+    throw invalid(
+      'instruction',
+      '外出を中止する場合、計画の修正は要りません。この計画は使わずに、そのままにしてください',
+    );
   }
   const sessions: Session[] = [
     {
@@ -621,6 +627,9 @@ async function advance(
         id: stop.id,
         category: stop.category,
         chain: stop.chain,
+        // 一覧に無い店を探す言葉（検索語にだけ使う。判断（AI②）には渡さない）
+        // 品目で探すときは、入力文から切り出す（品目の文字は、下書きに持たない）
+        word: searchWordOf(stop, inputText),
         ...(target &&
           stop.timing && {
             prefer: {
@@ -914,16 +923,23 @@ async function advance(
   }));
   draft.assumptions = draft.assumptions.filter((text) => !unknown(text));
 
+  // 完成した計画に入った立寄りの、店の名前（営業時間で、第一候補から別の候補に替わることがある）
+  const storeNames = new Map(
+    composed.items.flatMap((item) =>
+      item.itemType === 'stopover' && item.sourceId ? [[item.sourceId, item.title] as const] : [],
+    ),
+  );
+  const assumed = assumptionsOf(draft, storeNames);
   sessions.push({
     sessionType: 'compose',
     inputSummary: `用事 ${errands.length}件、立寄り ${stops.length}件、店の候補 ${candidateCount}件`,
     outputSummary: `完成：行動項目 ${composed.items.length}件、立寄り ${stops.filter((s) => s.options).length}件`,
-    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + departureNotes.length + composed.assumptions.length}件`,
+    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumed.length + departureNotes.length + composed.assumptions.length}件`,
   });
   return {
     ...outcome('completed'),
     composed,
-    assumptions: [...assumptionsOf(draft), ...departureNotes, ...composed.assumptions],
+    assumptions: [...assumed, ...departureNotes, ...composed.assumptions],
     warnings: [...warnings, ...composed.warnings],
   };
 }

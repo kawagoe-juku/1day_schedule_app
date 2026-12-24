@@ -80,6 +80,135 @@ export function areaName(place: string, googleName: string): string | undefined 
   return found === written && !/[都道府県市郡]$/.test(found) ? found : undefined;
 }
 
+/** 探す言葉に使える文字：文字・数字・長音・中点・空白だけ（記号・改行を含まない）。40 文字まで */
+const SEARCH_WORD = /^[\p{L}\p{N}ー・ ]{1,40}$/u;
+
+/** 店を探す言葉にならない、広い言葉（「買い物」で探すと、関係のない店が入る） */
+const BROAD_WORD = new Set([
+  '買い物',
+  '買物',
+  'お買い物',
+  'ショッピング',
+  '用事',
+  '寄り道',
+  'いろいろ',
+  '色々',
+  'もの',
+  '物',
+  '何か',
+  'なにか',
+]);
+
+/**
+ * 品目（AI が読み取った、買う物）を、店を探す言葉にする（「甘いもの」）。使えなければ undefined。
+ * 文字・数字だけの、40 文字までの言葉に限る（記号・改行を含むものは使わない）。
+ * 広い言葉（「買い物」「いろいろ」）は使わない
+ */
+export function itemWord(item: string): string | undefined {
+  const word = item
+    .normalize('NFKC')
+    .trim()
+    .replace(/[ \t]+/g, ' ');
+  return SEARCH_WORD.test(word) && !BROAD_WORD.has(word) ? word : undefined;
+}
+
+/**
+ * 店の言葉：（数字）＋漢字・カタカナの 1〜8 文字＋「屋／店／ショップ／ストア」
+ * （本屋、花屋、文房具店、ペットショップ、100円ショップ）
+ */
+const SHOP_WORD = /\d{0,4}[\p{Script=Han}\p{Script=Katakana}ー]{1,8}(?:屋|店|ショップ|ストア)/gu;
+/** 店の言葉の前に、続けて書かれやすい、時・位置の言葉（「明日本屋に寄る」の「明日」）。取り除く */
+const SHOP_PREFIX =
+  /^(?:今日|明日|明後日|本日|午前中|午前|午後|夕方|朝|昼|夜|駅前|近所|最寄り?|帰宅前|帰宅後|途中|帰り?)+/u;
+/** 言葉の途中にあれば、そこまでを落とす字（「ランチ後本屋」「13時本屋」）。先頭の字は落とさない（「時計店」） */
+const SHOP_BREAK = /[時分後前]/u;
+/** 店の言葉ではない終わり方・店の種類の一覧にある店（一覧にある店は、種類で探す） */
+const NOT_SHOP_ENDING = [
+  '部屋',
+  '小屋',
+  '母屋',
+  '楽屋',
+  '名古屋',
+  '閉店',
+  '開店',
+  '来店',
+  '入店',
+  '出店',
+  '本店',
+  '支店',
+  '当店',
+  '同店',
+  'チェーン店',
+  '飲食店',
+  '居酒屋',
+  'パン屋',
+  'ドラッグストア',
+  'コンビニエンスストア',
+];
+const NOT_SHOP_WORD = new Set(['専門店']);
+/**
+ * 立寄りの言い方（言葉のすぐ後ろに続くもの）：
+ * 「に／へ（も）寄る・立ち寄る・よる・行く・いく」「で買う・探す・見る・受け取る」「を見る・のぞく・探す」
+ */
+const VISIT = /^(?:(?:に|へ)も?(?:寄|立ち寄|よ|行|い)|で(?:買|探|見|受け取)|を(?:見|のぞ|探))/u;
+/**
+ * 寄らない・やめる言い方（「本屋に寄らず」「本屋には行かない」「本屋に寄るのをやめて」）。立寄りの言い方から除く
+ */
+const NOT_VISIT =
+  /^(?:(?:に|へ)[はも]?(?:(?:寄|立ち寄|よ)ら|(?:行|い)か)(?:ず|な|ん)|(?:に|へ)[はも]?(?:(?:寄|立ち寄|よ)り|(?:行|い)き)ません|で[はも]?(?:買わ|探さ|見|受け取ら)(?:ず|な)|を(?:見|のぞか|探さ)(?:ず|な)|(?:に|へ)[はも]?(?:寄る|立ち寄る|よる|行く|いく)(?:の|予定)[をは]?(?:やめ|止め|中止|キャンセル|取りやめ)|で(?:買う|探す|見る|受け取る)の[をは]?(?:やめ|止め|中止|取りやめ)|を(?:見る|のぞく|探す)の[をは]?(?:やめ|止め|中止|取りやめ))/u;
+/** 修正の文だけ：「花屋にする・花屋に変える・花屋に替える」 */
+const SWITCH = /^に(?:す|し|変|替)/u;
+/** 文の切れ目 */
+const BREAK = /^(?:[、。\n]|$)/u;
+/** 立寄りの前置き（言葉のすぐ前にあるもの。「帰りに本屋」） */
+const LEAD = /(?:帰りに|そのあと|その後|その前に|ついでに|途中で|あとで)[、 ]?$/u;
+
+/**
+ * 入力文から、店の言葉を取り出す（「そのあと本屋に寄る」→ 本屋）。重なりは 1 つにまとめる。
+ * 店の種類の一覧に無い店（other）で、品目も読み取れなかった立寄りを、書かれた言葉で探すために使う。
+ * 決まりごとによる割り切りで、安全な側に狭くしてある：
+ * - 「〜屋／〜店／〜ショップ／〜ストア」で終わる、漢字・カタカナ（先頭は数字でもよい）の言葉
+ * - 立寄りの言い方に、直接かかる言葉だけ（すぐ後ろに「に寄る」「へ行く」「で買う」「を見る」など。
+ *   または、立寄りの前置き（「帰りに」「そのあと」）のすぐ後ろで、文が切れる）。
+ *   人名・建物・地名（「土屋さんとランチ」「武家屋敷」「問屋街」「関屋駅」）は、拾わない
+ * - 「AとBに寄る」のように並べた言葉は、後ろの言葉が当てはまれば、前の言葉も拾う
+ * - 寄らない・やめる言い方（「本屋に寄らず」「本屋に寄るのをやめて」）の言葉は、拾わない
+ * - revision（修正の文）のときだけ、「花屋にする」「花屋に変える」も拾う
+ * 返す言葉は、漢字・カタカナ・数字だけ（記号・改行・英字を含まない）で、16 文字まで
+ */
+export function shopWordsIn(text: string, options: { revision?: boolean } = {}): string[] {
+  const plain = text.normalize('NFKC');
+  const found = [...plain.matchAll(SHOP_WORD)].map((match) => {
+    const end = match.index + match[0].length;
+    // 時・位置の言葉を落とし、途中の「時・分・後・前」までを落とす（先頭の字は落とさない）。残りの頭も、もう一度見る
+    let word = match[0].replace(SHOP_PREFIX, '');
+    for (;;) {
+      const at = [...word].findIndex((c, k) => k > 0 && SHOP_BREAK.test(c));
+      if (at < 0) break;
+      word = [...word].slice(at + 1).join('');
+    }
+    word = word.replace(SHOP_PREFIX, '');
+    return { word, raw: match.index, start: end - word.length, end };
+  });
+  const usable = ({ word }: { word: string }) =>
+    /^.+(?:屋|店|ショップ|ストア)$/u.test(word) &&
+    !NOT_SHOP_WORD.has(word) &&
+    !NOT_SHOP_ENDING.some((ending) => word.endsWith(ending));
+  // 後ろから見る（並べた言葉は、後ろの言葉が立寄りの言い方にかかっていれば、前の言葉も拾う）
+  const visited: boolean[] = [];
+  for (let k = found.length - 1; k >= 0; k--) {
+    const { start, end } = found[k]!;
+    const rest = plain.slice(end);
+    const next = found[k + 1];
+    visited[k] =
+      (VISIT.test(rest) && !NOT_VISIT.test(rest)) ||
+      (options.revision === true && SWITCH.test(rest)) ||
+      (BREAK.test(rest) && LEAD.test(plain.slice(0, start))) ||
+      (/^[とや・、]/u.test(rest) && next?.raw === end + 1 && visited[k + 1] === true);
+  }
+  return [...new Set(found.filter((f, k) => visited[k] && usable(f)).map((f) => f.word))];
+}
+
 /** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
 const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);

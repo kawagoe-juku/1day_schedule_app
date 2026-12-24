@@ -92,6 +92,8 @@ export function mockGoogleMaps(): GoogleMapsClient {
         name: `モック${query} ${i === 0 ? '駅前' : '本町'}店`,
         address: `モック町${i + 1}丁目`,
         location: shift(near, 0, meters),
+        // 言葉で探す立寄り（一覧に無い店）は、店の種類を持つ結果だけを使う
+        types: ['store'],
         openingPeriods: [{ open }],
       }));
     },
