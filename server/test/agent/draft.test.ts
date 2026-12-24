@@ -217,6 +217,61 @@ describe('createDraft', () => {
       expect(added).not.toHaveProperty('word');
     });
 
+    it('修正で店を替える：「本屋はやめて花屋にする」→ 花屋。決められないときは、前の言葉のまま、注意を出す', () => {
+      const make = () => createDraft(intent({ errands: [lunch], stops: [other()] }), [], NOW, TEXT);
+      const revise = (draft: ReturnType<typeof make>, text: string, extra: unknown[] = []) =>
+        applyRevision(
+          draft,
+          intent({
+            errands: [],
+            stops: [other({ id: draft.stops[0]!.id }), ...extra] as never,
+          }),
+          text,
+          TEXT,
+        );
+      const swapped = make();
+      expect(revise(swapped, '本屋はやめて花屋にする').warnings).toEqual([]);
+      expect(swapped.stops[0]).toMatchObject({ word: '花屋' });
+      // 言葉が 2 つ：どちらに替えるのかを決めない
+      const both = make();
+      expect(revise(both, '本屋と花屋に寄る').warnings).toEqual([
+        '店の変更を読み取れなかったため、「本屋」のまま計画しました',
+      ]);
+      expect(both.stops[0]).toMatchObject({ word: '本屋' });
+      const two = make();
+      expect(revise(two, '花屋と時計店に寄る').warnings).toEqual([
+        '店の変更を読み取れなかったため、「本屋」のまま計画しました',
+      ]);
+      expect(two.stops[0]).toMatchObject({ word: '本屋' });
+      // 店の言葉の無い修正・同じ言葉だけの修正：変わらず、注意も出ない
+      const same = make();
+      expect(revise(same, '先に寄る').warnings).toEqual([]);
+      expect(revise(same, 'やっぱり本屋に寄る').warnings).toEqual([]);
+      expect(same.stops[0]).toMatchObject({ word: '本屋' });
+      // 立寄りを足す修正：新しい言葉は、足した立寄りに付く（前の立寄りは、そのまま）
+      const added = make();
+      expect(revise(added, '帰りに花屋にも寄る', [other()]).warnings).toEqual([]);
+      expect(added.stops.map((s) => s.word)).toEqual(['本屋', '花屋']);
+      // 足した立寄りが 2 件：どちらの言葉かを決めない（足した立寄りには付かない）
+      const many = make();
+      expect(revise(many, '帰りに花屋にも寄る', [other(), other()]).warnings).toEqual([
+        '店の変更を読み取れなかったため、「本屋」のまま計画しました',
+      ]);
+      expect(many.stops.map((s) => s.word)).toEqual(['本屋', undefined, undefined]);
+      // いまの計画の用事の題名・場所にある言葉は、店の言葉にしない
+      const errandWord = createDraft(
+        intent({
+          errands: [errand({ title: '花屋で待ち合わせ', place: '池袋' })],
+          stops: [other()],
+        }),
+        [],
+        NOW,
+        '花屋で待ち合わせ、そのあと本屋に寄る',
+      );
+      expect(revise(errandWord, '花屋に行く前に寄る').warnings).toEqual([]);
+      expect(errandWord.stops[0]).toMatchObject({ word: '本屋' });
+    });
+
     it('修正：品目の位置（itemAt）は、品目が変わらなければ残す。品目が変わった・一覧の種類になったら消す', () => {
       const make = () =>
         createDraft(

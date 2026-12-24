@@ -303,7 +303,7 @@ export function createDraft(
         id: `s${nextId++}`,
         category: s.category,
         chain: s.chain ?? undefined,
-        ...stopSearch(s, intent, inputText, 'input'),
+        ...stopSearch(s, intent, inputText),
         perishable: s.perishable,
         ...(s.timing && { timing: s.timing }),
         ...(timingErrandId && { timingErrandId }),
@@ -548,6 +548,7 @@ export function applyRevision(
     }
   }
   const known = new Set(draft.errands.map((e) => e.id));
+  const shops = revisedWords(draft, intent, instruction);
   const stopIds = intent.stops.map((s) => {
     if (s.id && removed.has(s.id)) return '';
     // 前後の指定と、それが指す用事は、AI が返したときだけ書き換える（null は「変えない」。修正で消すことはできない）。
@@ -573,7 +574,7 @@ export function applyRevision(
     // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。
     // 品目の位置（itemAt）は、修正では付けない（修正の文は保存しないので、位置で持てない）。
     // AI が返した品目が、位置の指す品目と違うときは、消す
-    const { word } = stopSearch(s, intent, instruction, 'revision');
+    const word = shops.words.get(s);
     if (word) {
       stop.word = word;
       delete stop.itemAt;
@@ -603,12 +604,15 @@ export function applyRevision(
     ...selectedStops(draft).slice(MAX_STOPS),
   ];
   for (const item of cut) item.selected = false;
-  const warnings =
-    cut.length > 0
+  const warnings = [
+    // 修正の文に店の言葉があるのに、どの立寄りの店を替えるのかを決められなかった
+    ...shops.kept.map((word) => `店の変更を読み取れなかったため、「${word}」のまま計画しました`),
+    ...(cut.length > 0
       ? [
           `用事は${MAX_ERRANDS}件、立寄りは${MAX_STOPS}件までのため、${cut.length}件を計画から外しました`,
         ]
-      : [];
+      : []),
+  ];
   return { warnings, stopIds };
 }
 
@@ -942,12 +946,10 @@ function stopSearch(
   stop: IntentStop,
   intent: Interpretation,
   text: string,
-  source: 'input' | 'revision',
 ): Pick<DraftStop, 'word' | 'itemAt'> {
   if (!unlisted(stop)) return {};
   if (stop.items.length > 0) {
-    const itemAt =
-      source === 'input' && stop.items.length === 1 ? itemAtIn(text, stop.items[0]!) : undefined;
+    const itemAt = stop.items.length === 1 ? itemAtIn(text, stop.items[0]!) : undefined;
     return itemAt ? { itemAt } : {};
   }
   if (intent.stops.filter((s) => unlisted(s) && s.items.length === 0).length !== 1) return {};
@@ -955,10 +957,47 @@ function stopSearch(
     ...intent.errands.flatMap((e) => [e.title, e.place ?? '']),
     ...intent.stops.map((s) => s.chain ?? ''),
   ];
-  const words = shopWordsIn(text, { revision: source === 'revision' }).filter(
+  const words = shopWordsIn(text).filter((word) => !taken.some((t) => t.includes(word)));
+  return words.length === 1 ? { word: words[0] } : {};
+}
+
+/**
+ * 修正の文から取り出した店の言葉を、どの立寄りに付けるか（removeFromDraft のあとに呼ぶ）。
+ * 対象は、一覧に無い店（other・チェーン名なし）で、品目の無い立寄り。用事の題名・場所（いまの計画のものも）、
+ * チェーン名に含まれる言葉と、対象の立寄りがすでに持っている言葉は、新しい言葉に数えない。
+ * - 新しい言葉が 1 つで、探す言葉を持たない立寄り（足した立寄りなど）が 1 件：その立寄りに付ける（「帰りに花屋にも寄る」）
+ * - 修正の文の店の言葉が 1 つだけで、対象が、言葉を持つ立寄り 1 件だけ：その言葉に替える（「本屋はやめて花屋にする」）
+ * - それ以外で、新しい言葉があるとき（「本屋と花屋に寄る」、対象が 2 件以上）：決めない。
+ *   前の言葉のままにして、その言葉を kept に返す（注意の文にする）
+ */
+function revisedWords(
+  draft: Draft,
+  intent: Interpretation,
+  instruction: string,
+): { words: Map<IntentStop, string>; kept: string[] } {
+  const words = new Map<IntentStop, string>();
+  const removed = new Set(intent.removedIds);
+  const targets = intent.stops.filter(
+    (s) => unlisted(s) && s.items.length === 0 && !(s.id && removed.has(s.id)),
+  );
+  const before = (s: IntentStop) => draft.stops.find((x) => x.selected && x.id === s.id);
+  const held = targets.flatMap((s) => before(s)?.word ?? []);
+  const taken = [
+    ...[...intent.errands, ...draft.errands].flatMap((e) => [e.title, e.place ?? '']),
+    ...intent.stops.map((s) => s.chain ?? ''),
+  ];
+  const found = shopWordsIn(instruction, { revision: true }).filter(
     (word) => !taken.some((t) => t.includes(word)),
   );
-  return words.length === 1 ? { word: words[0] } : {};
+  const fresh = found.filter((word) => !held.includes(word));
+  if (fresh.length === 0) return { words, kept: [] };
+  const bare = targets.filter((s) => !before(s)?.word && !before(s)?.itemAt);
+  const [word] = fresh;
+  if (fresh.length === 1 && bare.length === 1) words.set(bare[0]!, word!);
+  else if (found.length === 1 && bare.length === 0 && targets.length === 1)
+    words.set(targets[0]!, word!);
+  else return { words, kept: held };
+  return { words, kept: [] };
 }
 
 /** API 仕様（openapi.yaml）の Clarification にする。count は、これまでの質問の回数 */

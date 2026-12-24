@@ -2801,4 +2801,51 @@ describe('一覧に無い店（other・チェーン名なし）を、書かれ�
     expect(storeQueries(searches)).toEqual(['花屋']);
     expect(revised.composed?.items.find((i) => i.itemType === 'stopover')?.title).toBe('はなや');
   });
+
+  it('修正で店を替える（「本屋はやめて花屋にする」）：選んでいた店を捨てて、新しい言葉で探し直す', async () => {
+    const { deps, searches } = setup(
+      {
+        interpret: intent({ errands: [lunch], stops: [other()] }),
+        revise: intent({ errands: [], stops: [other({ id: 's2' })] }),
+      },
+      {
+        stores: ({ near = HOME, query }) => [
+          query === '花屋'
+            ? shop('はなや', ['florist', 'store'], near)
+            : shop('みどり書店', ['book_store', 'store'], near),
+        ],
+      },
+    );
+    const first = await startPlan(deps, context(), TEXT);
+    expect(first.draft.stops[0]).toMatchObject({ id: 's2', word: '本屋' });
+    searches.length = 0;
+    const revised = await revisePlan(deps, context(), saved(first), {
+      instruction: '本屋はやめて花屋にする',
+    });
+    expect(revised.status).toBe('completed');
+    expect(storeQueries(searches)).toEqual(['花屋']);
+    expect(revised.draft.stops[0]).toMatchObject({ word: '花屋' });
+    expect(revised.composed?.items.find((i) => i.itemType === 'stopover')?.title).toBe('はなや');
+    expect(revised.assumptions).toContain('「花屋」は、近くの店を探して計画に入れました');
+    expect(revised.assumptions.join()).not.toContain('本屋');
+  });
+
+  it('修正で店の変更を読み取れない（「本屋と花屋に寄る」）ときは、前の店のまま、注意を出す', async () => {
+    const { deps } = setup(
+      {
+        interpret: intent({ errands: [lunch], stops: [other()] }),
+        revise: intent({ errands: [], stops: [other({ id: 's2' })] }),
+      },
+      { stores: ({ near = HOME }) => [shop('みどり書店', ['book_store', 'store'], near)] },
+    );
+    const first = await startPlan(deps, context(), TEXT);
+    const revised = await revisePlan(deps, context(), saved(first), {
+      instruction: '本屋と花屋に寄る',
+    });
+    expect(revised.status).toBe('completed');
+    expect(revised.draft.stops[0]).toMatchObject({ word: '本屋' });
+    expect(revised.warnings).toContain(
+      '店の変更を読み取れなかったため、「本屋」のまま計画しました',
+    );
+  });
 });
