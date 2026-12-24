@@ -923,16 +923,23 @@ async function advance(
   }));
   draft.assumptions = draft.assumptions.filter((text) => !unknown(text));
 
+  // 完成した計画に入った立寄りの、店の名前（営業時間で、第一候補から別の候補に替わることがある）
+  const storeNames = new Map(
+    composed.items.flatMap((item) =>
+      item.itemType === 'stopover' && item.sourceId ? [[item.sourceId, item.title] as const] : [],
+    ),
+  );
+  const assumed = assumptionsOf(draft, storeNames);
   sessions.push({
     sessionType: 'compose',
     inputSummary: `用事 ${errands.length}件、立寄り ${stops.length}件、店の候補 ${candidateCount}件`,
     outputSummary: `完成：行動項目 ${composed.items.length}件、立寄り ${stops.filter((s) => s.options).length}件`,
-    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumptionsOf(draft).length + departureNotes.length + composed.assumptions.length}件`,
+    judgmentResult: `注意 ${warnings.length + composed.warnings.length}件／仮定 ${assumed.length + departureNotes.length + composed.assumptions.length}件`,
   });
   return {
     ...outcome('completed'),
     composed,
-    assumptions: [...assumptionsOf(draft), ...departureNotes, ...composed.assumptions],
+    assumptions: [...assumed, ...departureNotes, ...composed.assumptions],
     warnings: [...warnings, ...composed.warnings],
   };
 }

@@ -437,8 +437,11 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
  */
 const INTERNAL_WORD =
   /\b(?:stops?|errands?|category|chain|timing|timingRef|departureTime|placeIsSpecific|startTime|endTime|items|removedIds|sameAs|perishable|assumptions|null)\b/;
-/** 出発地が「書かれていない」ことを言う文（「出発地の記載がないため、自宅から出発すると仮定しました」） */
-const NOT_GIVEN = /(?:ない|無い|なし|無し|ありません)/;
+/**
+ * 出発地が「書かれていない」ことを言う節（「出発地の記載がないため、自宅から出発すると仮定しました」）。
+ * 「出発地」と同じ節（読点・句点まで）の中の否定だけを見る（ほかの節の「出発時刻の指定はありません」は、見ない）
+ */
+const NOT_GIVEN = /出発地[^、。,.\n]{0,15}?(?:ない|無い|なし|無し|ありません)/;
 /** 出発地の指定（「横浜から成田空港へ」）を、AI が仮定に書いたときの、決まった文 */
 export const ORIGIN_NOTE = '出発地の指定には対応していません。自宅から出発する計画です';
 
@@ -463,8 +466,12 @@ export function cleanAssumptions(texts: readonly string[]): string[] {
   return [...new Set(cleaned)];
 }
 
-/** 仮定の文：AI が読み取りで書いたものと、不足を仮定で埋めた用事のもの（用事のいまの値から作る） */
-export const assumptionsOf = (draft: Draft): string[] => [
+/**
+ * 仮定の文：AI が読み取りで書いたものと、不足を仮定で埋めた用事のもの（用事のいまの値から作る）。
+ * placed は、完成した計画に入った立寄りの、店の名前（立寄りの ID → 行動項目の店の名前）。
+ * 渡したときだけ、言葉で探して入れた立寄りの文を出す（下書きの第一候補ではなく、実際に入った店の名前を使う）
+ */
+export const assumptionsOf = (draft: Draft, placed?: ReadonlyMap<string, string>): string[] => [
   // 以前の形の下書き（プログラムの文も draft.assumptions に入っている）と重ならないよう、同じ文は1つにする
   ...new Set([
     ...cleanAssumptions(draft.assumptions),
@@ -488,12 +495,12 @@ export const assumptionsOf = (draft: Draft): string[] => [
     // 店の種類の一覧に無い店を、書かれた言葉で探して入れた（種類で絞っていないので、思った店と違うことがある）。
     // 品目で探したときは、品目を出さない（どの立寄りかは、入れた店の名前で分かるようにする）
     ...selectedStops(draft).flatMap((s) => {
-      const store = s.options?.[0];
-      if (!store || s.chain || s.category !== 'other') return [];
+      const name = placed?.get(s.id);
+      if (!name || s.chain || s.category !== 'other') return [];
       if (s.word) return [`「${s.word}」は、近くの店を探して計画に入れました`];
       return s.itemAt
         ? [
-            `種類の決まらない買い物は、書かれた言葉で近くの店を探して、「${store.name}」を計画に入れました`,
+            `種類の決まらない買い物は、書かれた言葉で近くの店を探して、「${name}」を計画に入れました`,
           ]
         : [];
     }),
@@ -593,7 +600,7 @@ export function applyRevision(
     } else if (
       stop.itemAt &&
       s.items.length > 0 &&
-      !(s.items.length === 1 && itemAtIn(inputText, s.items[0]!)?.start === stop.itemAt.start)
+      !(s.items.length === 1 && sameItemAt(stop.itemAt, inputText, s.items[0]!))
     ) {
       delete stop.itemAt;
     }
@@ -926,6 +933,10 @@ function itemAtIn(inputText: string, item: string): DraftStop['itemAt'] {
   const start = item.length > 0 ? inputText.indexOf(item) : -1;
   return start >= 0 && itemWord(item) !== undefined ? { start, length: item.length } : undefined;
 }
+
+/** 位置（itemAt）の指す入力文の文字が、この品目と同じか（開始だけでなく、長さも見る） */
+const sameItemAt = (at: NonNullable<DraftStop['itemAt']>, inputText: string, item: string) =>
+  item.length === at.length && inputText.slice(at.start, at.start + at.length) === item;
 
 /**
  * 立寄りの店を探す言葉（検索語）。店の言葉（word）、無ければ、入力文から切り出した品目（itemAt）。

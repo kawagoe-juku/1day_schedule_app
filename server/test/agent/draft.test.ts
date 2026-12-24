@@ -232,6 +232,12 @@ describe('createDraft', () => {
       const swapped = make();
       expect(revise(swapped, '本屋はやめて花屋にする').warnings).toEqual([]);
       expect(swapped.stops[0]).toMatchObject({ word: '花屋' });
+      // 寄らない・やめる店は数えない：実際に寄る店に替える
+      for (const text of ['本屋に寄らず花屋に寄る', '本屋に寄るのをやめて花屋に寄る']) {
+        const negated = make();
+        expect(revise(negated, text).warnings).toEqual([]);
+        expect(negated.stops[0]).toMatchObject({ word: '花屋' });
+      }
       // 言葉が 2 つ：どちらに替えるのかを決めない
       const both = make();
       expect(revise(both, '本屋と花屋に寄る').warnings).toEqual([
@@ -272,6 +278,37 @@ describe('createDraft', () => {
       expect(errandWord.stops[0]).toMatchObject({ word: '本屋' });
     });
 
+    it('仮定の文：言葉で探して入れた立寄りには、完成した計画に入った店の名前を使う（下書きの第一候補ではない）', () => {
+      const draft = createDraft(
+        intent({ errands: [], stops: [other({ items: ['甘いもの'] })] }),
+        [],
+        NOW,
+        SWEETS,
+      );
+      const [sweets] = draft.stops;
+      const store = (name: string) => ({
+        placeId: `p-${name}`,
+        name,
+        location: { lat: 35, lng: 139 },
+      });
+      // 第一候補は A 店。計画の組み立てで、営業時間から B 店に替わった
+      Object.assign(sweets!, { options: [store('A店'), store('B店')] });
+      expect(assumptionsOf(draft, new Map([[sweets!.id, 'B店']]))).toEqual([
+        '種類の決まらない買い物は、書かれた言葉で近くの店を探して、「B店」を計画に入れました',
+      ]);
+      // 計画に入らなかった（組み立てで外れた）・計画ができる前は、出さない
+      expect(assumptionsOf(draft, new Map())).toEqual([]);
+      expect(assumptionsOf(draft)).toEqual([]);
+      // 店の言葉で探した立寄りも、計画に入ったときだけ
+      const book = createDraft(intent({ errands: [lunch], stops: [other()] }), [], NOW, TEXT);
+      const [shop] = book.stops;
+      Object.assign(shop!, { options: [store('みどり書店')] });
+      expect(assumptionsOf(book, new Map([[shop!.id, 'みどり書店']]))).toContain(
+        '「本屋」は、近くの店を探して計画に入れました',
+      );
+      expect(assumptionsOf(book, new Map()).join()).not.toContain('計画に入れました');
+    });
+
     it('修正：品目の位置（itemAt）は、品目が変わらなければ残す。品目が変わった・一覧の種類になったら消す', () => {
       const make = () =>
         createDraft(
@@ -295,6 +332,10 @@ describe('createDraft', () => {
       const changed = make();
       revise(changed, { items: ['電池'] }, '電池を買う');
       expect(changed.stops[0]).not.toHaveProperty('itemAt');
+      // 開始が同じでも、長さが違う品目（「甘いもの」→「甘い」）は、別の品目として位置を消す
+      const shorter = make();
+      revise(shorter, { items: ['甘い'] }, '甘いだけでいい');
+      expect(shorter.stops[0]).not.toHaveProperty('itemAt');
       const listed = make();
       revise(listed, { category: 'supermarket' }, 'スーパーにする');
       expect(listed.stops[0]).not.toHaveProperty('itemAt');
@@ -1333,6 +1374,15 @@ describe('cleanAssumptions（AI が書いた仮定の文を整える）', () => 
       '終了時刻は未設定のため1時間と仮定しました',
     ];
     expect(cleanAssumptions(kept)).toEqual(kept);
+  });
+
+  it('否定が、出発地とは別の節にある文は、置き換える', () => {
+    expect(
+      cleanAssumptions([
+        '出発地は横浜と仮定しました。出発時刻の指定はありません',
+        '出発地を横浜と解釈、帰りの指定はなし',
+      ]),
+    ).toEqual([ORIGIN]);
   });
 
   it('出発地が書かれていないことを言う文は、置き換えずに残す', () => {
