@@ -532,6 +532,14 @@ export function applyRevision(
   inputText = '',
 ): { warnings: string[]; stopIds: string[] } {
   const removed = new Set(intent.removedIds);
+  // 立寄りの入れ替え（1 件外して、1 件足す）：外した立寄りの前後の指定と置き場所を、足した立寄りに写す
+  // （「本屋に寄らず花屋に寄る」を、読み取りが「本屋を外して、花屋を足す」と返したとき）。
+  // 外した立寄り・足した立寄りが、ちょうど 1 件ずつのときだけ（どれと入れ替えたかを、決められるとき）
+  const dropped = draft.stops.filter((s) => s.selected && removed.has(s.id));
+  const addedStops = intent.stops.filter(
+    (s) => !(s.id && removed.has(s.id)) && !draft.stops.some((x) => x.selected && x.id === s.id),
+  );
+  const swapped = dropped.length === 1 && addedStops.length === 1 ? dropped[0] : undefined;
   removeFromDraft(draft, removed);
   // intent.errands と同じ並びで、今回新しく足した用事の ID（既存の用事・取りやめたものは空文字）。
   // 立寄りの timingRef の番号は、新しく足した用事を指すときだけ使う。修正で返ってくるのは変える用事だけなので、
@@ -588,6 +596,16 @@ export function applyRevision(
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
     if (!existing) draft.stops.push(stop);
+    // 入れ替えで足した立寄り：AI が前後を返さなかったときは、外した立寄りの前後の指定と置き場所を写す
+    // （AI が前後を返したときは、その指定を使い、置き場所は写さない）。指す用事は、残っているときだけ
+    if (!existing && swapped && s === addedStops[0] && !s.timing) {
+      const { timing, timingErrandId: aimed, anchor, when } = swapped;
+      Object.assign(stop, {
+        ...(timing && { timing }),
+        ...(timing && aimed && known.has(aimed) && { timingErrandId: aimed }),
+        ...(anchor && when && { anchor, when }),
+      });
+    }
     // 探す言葉：一覧に無い店（other・チェーン名なし）だけ。修正の文から店の言葉が決まれば替え、
     // 決まらなければ、前のまま。一覧にある種類・チェーン名ありになったら、消す。
     // 品目の位置（itemAt）は、修正では付けない（修正の文は保存しないので、位置で持てない）。

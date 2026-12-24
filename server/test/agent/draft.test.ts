@@ -1534,6 +1534,65 @@ describe('applyRevision（修正の反映）', () => {
       ...overrides,
     });
 
+    it('外して足す（1 件ずつ）：外した立寄りの前後の指定と置き場所を、足した立寄りに写す', () => {
+      const draft = placed();
+      expect(draft.stops[0]).toMatchObject({ id: 's2', timing: 'after', timingErrandId: 'e1' });
+      applyRevision(draft, intent({ errands: [], stops: [flower()], removedIds: ['s2'] }));
+      expect(draft.stops).toHaveLength(1);
+      expect(draft.stops[0]).toMatchObject({
+        id: 's3',
+        category: 'other',
+        timing: 'after',
+        timingErrandId: 'e1',
+        anchor: 'e1',
+        when: 'after',
+      });
+    });
+
+    it('外して足す：AI が前後を返したときは、その指定を使い、置き場所は写さない', () => {
+      const draft = placed();
+      applyRevision(
+        draft,
+        intent({ errands: [], stops: [flower({ timing: 'before' })], removedIds: ['s2'] }),
+      );
+      expect(draft.stops[0]).toMatchObject({ id: 's3', timing: 'before' });
+      expect(draft.stops[0]).not.toHaveProperty('anchor');
+      expect(draft.stops[0]).not.toHaveProperty('when');
+      expect(draft.stops[0]).not.toHaveProperty('timingErrandId');
+    });
+
+    it('足した立寄りが 2 件・外した立寄りが無い・2 件のときは、写さない', () => {
+      const two = placed();
+      applyRevision(
+        two,
+        intent({ errands: [], stops: [flower(), stop('drugstore')], removedIds: ['s2'] }),
+      );
+      for (const added of two.stops) {
+        expect(added).not.toHaveProperty('anchor');
+        expect(added).not.toHaveProperty('timing');
+      }
+      const none = placed();
+      applyRevision(none, intent({ errands: [], stops: [flower()] }));
+      expect(none.stops[1]).not.toHaveProperty('anchor');
+      expect(none.stops[1]).not.toHaveProperty('timing');
+      // 前からの立寄りは、そのまま
+      expect(none.stops[0]).toMatchObject({ anchor: 'e1', when: 'after', timing: 'after' });
+    });
+
+    it('外した立寄りが指していた用事も外れたときは、指す用事は写さない（向きと置き場所だけ）', () => {
+      const draft = placed();
+      applyRevision(
+        draft,
+        intent({
+          errands: [errand({ title: '打ち合わせ', place: '渋谷駅' })],
+          stops: [flower()],
+          removedIds: ['s2', 'e1'],
+        }),
+      );
+      expect(draft.stops[0]).toMatchObject({ timing: 'after', anchor: 'e1', when: 'after' });
+      expect(draft.stops[0]).not.toHaveProperty('timingErrandId');
+    });
+
     it('書き換えた立寄り：前後の指定が変わらなければ、置き場所を残す。変わったら、消す', () => {
       const same = placed();
       applyRevision(same, intent({ errands: [], stops: [flower({ id: 's2' })] }));
