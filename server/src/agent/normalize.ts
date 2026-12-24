@@ -209,6 +209,89 @@ export function shopWordsIn(text: string, options: { revision?: boolean } = {}):
   return [...new Set(found.filter((f, k) => visited[k] && usable(f)).map((f) => f.word))];
 }
 
+/** 場所の指定の言い回し（placePhrasesIn の結果）。位置は、NFKC でそろえた文（text.normalize('NFKC')）の中の位置 */
+export interface PlacePhrase {
+  /** 自宅、または、用事を指す言葉（「ランチの近く」のランチ。どの用事かは、呼び出し側が決める） */
+  target: 'home' | { word: string };
+  /** 言い回しの位置（「家の近く」の始まりと終わり） */
+  start: number;
+  end: number;
+  /** 言い回しの入っている節（「、」「。」改行で区切った 1 かたまり）の位置 */
+  clause: { start: number; end: number };
+}
+/** 近くを表す言葉。自宅には全部、用事を指す言葉には「近所」「最寄り」以外を使う */
+const NEAR_WORD = /の?(近く|そば|近所|付近|周辺|近辺|最寄り)/gu;
+const NEAR_ERRAND = new Set(['近く', 'そば', '付近', '周辺', '近辺']);
+/** 「家から近い」「自宅に一番近い」 */
+const HOME_CLOSE = /(?:家|自宅)(?:から|に)(?:一番|いちばん)?近い/gu;
+/** 自宅を表す言葉（言い回しの直前） */
+const HOME_WORD = /(我が家|自宅|うち|家)$/u;
+/**
+ * 自宅を表す言葉の直前にあってよいもの：文頭、読点・改行・空白、助詞（は・を・で・に・と・も・が・へ・から）、
+ * 「後・前・時・分・日」（「その後家の近くで」「13時自宅の近く」）、「やっぱり・やはり」。
+ * それ以外（「田中さん家」「友達のうち」「実家」「隠れ家」「空き家」「午前のうち」「そのうち」）は、自宅として読まない
+ */
+const HOME_LEAD = /(?:^|[、。\n,\s]|[はをでにともがへ]|から|[後前時分日]|やっぱり|やはり)$/u;
+/** 用事を指す言葉：漢字・カタカナ・英数字の続き */
+const PLACE_RUN = /[\p{Script=Han}\p{Script=Katakana}ーA-Za-z0-9]+$/u;
+/** 近くの駅・バス停を指す言い方（「家の最寄り駅の近く」「家の近くの駅」）。店の場所の指定として読まない */
+const NEAR_STATION = /^の?(?:駅|バス停)/u;
+const CLAUSE_END = /[、。\n,]/u;
+
+/**
+ * 文から、立寄りの場所の指定の言い回しを取り出す（「家の近くの花屋にして」→ 自宅）。書かれた順に返す。
+ * 見るのは言い回しだけ（どの立寄りの指定か・どの用事を指すか・否定かどうかは、呼び出し側（draft.ts の placeHints）が決める）。
+ * 決まりごとによる割り切りで、安全な側に狭くしてある（書いていない指定を付けるより、読めないほうが害が小さい）：
+ * - 自宅：「家／自宅／うち／我が家」＋（の）＋「近く／そば／近所／付近／周辺／近辺／最寄り」、「家／自宅」＋「から／に」＋「近い」。
+ *   自宅を表す言葉の直前が、文頭、読点・改行、助詞、「後・前・時・分・日」のときだけ（HOME_LEAD）。
+ *   他人の家・別の言葉（「実家の近く」「友人の家の近く」「田中さん家の近く」「友達のうちの近く」「そのうち」）は、読まない
+ * - 用事を指す言葉：漢字・カタカナ・英数字の続き（2 文字以上）＋（の）＋「近く／そば／付近／周辺／近辺」（「ランチの近く」「池袋の近く」）。
+ *   時・位置の言葉（「明日」「13時」）は、店の言葉と同じ決まりで落とす
+ * - 「近所の」「近くの」「最寄りの」だけ（どこの近くかが無い）、「駅前の」、近くの駅を指す言い方（「家の最寄り駅」）は、読まない
+ */
+export function placePhrasesIn(text: string): PlacePhrase[] {
+  const plain = text.normalize('NFKC');
+  const clauseOf = (at: number) => {
+    let start = at;
+    while (start > 0 && !CLAUSE_END.test(plain[start - 1]!)) start -= 1;
+    let end = at;
+    while (end < plain.length && !CLAUSE_END.test(plain[end]!)) end += 1;
+    return { start, end };
+  };
+  const phrases: PlacePhrase[] = [];
+  const add = (target: PlacePhrase['target'], start: number, end: number) => {
+    if (NEAR_STATION.test(plain.slice(end))) return;
+    phrases.push({ target, start, end, clause: clauseOf(start) });
+  };
+  for (const match of plain.matchAll(NEAR_WORD)) {
+    const before = plain.slice(0, match.index);
+    const end = match.index + match[0].length;
+    const home = HOME_WORD.exec(before)?.[1];
+    if (home) {
+      // 自宅を表す言葉が直前にある。他人の家・別の言葉なら、用事を指す言葉としても読まない
+      const start = before.length - home.length;
+      if (HOME_LEAD.test(before.slice(0, start))) add('home', start, end);
+      continue;
+    }
+    if (!NEAR_ERRAND.has(match[1]!)) continue;
+    // 用事を指す言葉：時・位置の言葉を落とし、途中の「時・分・後・前」までを落とす（店の言葉と同じ）
+    let word = (PLACE_RUN.exec(before)?.[0] ?? '').replace(SHOP_PREFIX, '');
+    for (;;) {
+      const at = [...word].findIndex((c, k) => k > 0 && SHOP_BREAK.test(c));
+      if (at < 0) break;
+      word = [...word].slice(at + 1).join('');
+    }
+    word = word.replace(SHOP_PREFIX, '');
+    if ([...word].length >= 2) add({ word }, match.index - word.length, end);
+  }
+  for (const match of plain.matchAll(HOME_CLOSE)) {
+    if (HOME_LEAD.test(plain.slice(0, match.index))) {
+      add('home', match.index, match.index + match[0].length);
+    }
+  }
+  return phrases.sort((a, b) => a.start - b.start);
+}
+
 /** 固有の場所の印を、true → false の向きにだけ直す（false なら、場所の候補を出して選んでもらう＝安全側） */
 const specificOf = (place: string | null, placeIsSpecific: boolean) =>
   placeIsSpecific && place !== null && !isVaguePlace(place);

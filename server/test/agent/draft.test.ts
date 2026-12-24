@@ -8,6 +8,7 @@ import {
   assumptionsOf,
   cleanAssumptions,
   createDraft,
+  placeHints,
   stopLabel,
   eventPlace,
   floatingErrand,
@@ -1512,6 +1513,591 @@ describe('reconcile（設定の変更での見直し）', () => {
     expect(draft.errands[0]).toMatchObject({ start: at('13:00'), place: '東京駅', spot: TOKYO });
     expect(draft.errands[0]?.end).toBeUndefined();
     expect(draft.errands[0]?.original).toBeUndefined();
+  });
+});
+
+describe('立寄りの場所の指定（near）', () => {
+  const lunch = (overrides: Record<string, unknown> = {}) =>
+    errand({ title: '友人とランチ', place: '池袋', startTime: '12:00', ...overrides });
+  const other = (overrides: Record<string, unknown> = {}) => ({
+    ...stop('other'),
+    items: [],
+    ...overrides,
+  });
+  const made = (text: string, overrides: Record<string, unknown> = {}) =>
+    createDraft(intent({ errands: [lunch()], stops: [other()], ...overrides }), [], NOW, text);
+  /** 用事 e1（池袋で友人とランチ）、立寄り s2（言葉で探す店） */
+  const planned = (shop = '花屋') => made(`12時に池袋で友人とランチ。そのあと${shop}に寄る`);
+  const NOTHING = { errands: [], stops: [] };
+  const UNBOUND =
+    '場所の指定（自宅の近く）は、どの立寄りのことか読み取れなかったため、反映していません';
+
+  describe('最初の生成（入力文から読む）', () => {
+    it('「帰りに家の近くのドラッグストアに寄る」：その立寄りに、自宅の指定が付く', () => {
+      const draft = made('10時に歯医者。帰りに家の近くのドラッグストアに寄る', {
+        errands: [errand({ title: '歯医者', place: '歯医者' })],
+        stops: [stop('drugstore')],
+      });
+      expect(draft.stops[0]).toMatchObject({ category: 'drugstore', near: 'home' });
+    });
+
+    it('立寄りの名前は、言い換え（薬局）・探す言葉（花屋）でも読む', () => {
+      const drugstore = made('12時に池袋で友人とランチ。自宅近くの薬局に寄る', {
+        stops: [stop('drugstore')],
+      });
+      expect(drugstore.stops[0]).toMatchObject({ near: 'home' });
+      const flower = made('12時に池袋で友人とランチ。そのあと家から近い花屋に寄る');
+      expect(flower.stops[0]).toMatchObject({ word: '花屋', near: 'home' });
+    });
+
+    it('用事の場所の説明（「家の近くの歯医者に10時」）は、立寄りの指定にしない', () => {
+      const draft = made('家の近くの歯医者に10時。帰りにスーパー', {
+        errands: [errand({ title: '歯医者', place: '歯医者' })],
+        stops: [stop()],
+      });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+      // 同じ節に書かれていても、間に用事の言葉があれば、結び付けない
+      const one = made('家の近くの歯医者に行ってスーパーに寄る', {
+        errands: [errand({ title: '歯医者', place: '歯医者' })],
+        stops: [stop()],
+      });
+      expect(one.stops[0]).not.toHaveProperty('near');
+    });
+
+    it('名前の無い指定（「帰りに家の近くで牛乳を買う」）は、最初の生成では読まない', () => {
+      const milk = { ...stop(), items: ['牛乳'] };
+      const one = made('10時に歯医者。帰りに家の近くで牛乳を買う', {
+        errands: [errand({ title: '歯医者', place: '歯医者' })],
+        stops: [milk],
+      });
+      expect(one.stops[0]).not.toHaveProperty('near');
+      // 品目の文字は、下書きに持たない
+      expect(JSON.stringify(one)).not.toContain('牛乳');
+      for (const text of ['家の近くにして', '帰りに家の近くで', '家の近くがいい']) {
+        expect(made(text, { stops: [milk] }).stops[0], text).not.toHaveProperty('near');
+      }
+    });
+
+    it('種類の呼び名（買い物）でも読む：「東京駅の近くで買い物」', () => {
+      const draft = made('13時に東京駅で待ち合わせ、東京駅の近くで買い物', {
+        errands: [errand()],
+        stops: [other({ items: ['電池'] })],
+      });
+      expect(draft.stops[0]).toMatchObject({ category: 'other', near: 'e1' });
+    });
+
+    // レビューで挙がった文：用事について書いた文・否定・他人の家は、立寄りの指定にしない（注意も出さない）
+    it.each([
+      '家の近くの公園で遊んでからスーパーに寄る',
+      '家の近くで髪を切ってスーパーに寄る',
+      '家の近くの歯医者に寄ってスーパーで買い物',
+      '家の近くで友人と会ってから買い物する',
+      '家の近くのカフェで13時に待ち合わせ、そのあとスーパーに寄る',
+      '13時に東京駅の近くで待ち合わせて、スーパーに寄る',
+      '13時に東京駅の近くのカフェで待ち合わせ。スーパーにも寄る',
+      '子どもを家の近くの保育園に送ってから13時に東京駅で待ち合わせ、スーパーにも寄る',
+      '家の近くまで友人が車で送ってくれるので買い物は不要',
+      '家の近くのスーパーではなくコンビニに寄る',
+      '家の近くのスーパーは高いので駅のスーパーに寄る',
+      '家の近くのスーパーには寄らない',
+      '13時に東京駅で待ち合わせ、帰りに田中さん家の近くのスーパーに寄る',
+      '友人の家の近くのスーパーに寄る',
+      '友達のうちの近くのスーパーに寄る',
+    ])('読まない（最初の生成）：「%s」', (text) => {
+      const draft = made(text, { errands: [errand()], stops: [stop()] });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+      expect(placeHints(text, draft)).toMatchObject({ set: new Map(), unbound: [] });
+    });
+
+    it.each([
+      ['13時に東京駅で待ち合わせ。帰りに家の近くのスーパーに寄る', 'home'],
+      ['実家に寄ってから家の近くのスーパー', 'home'],
+      ['そのあと家の近くにあるスーパーで買う', 'home'],
+      ['家の近くでスーパーに寄る', 'home'],
+      ['自宅に一番近いスーパーがいい', 'home'],
+      ['東京駅のスーパーに寄る', 'e1'],
+    ])('読む（最初の生成）：「%s」→ %s', (text, near) => {
+      expect(made(text, { errands: [errand()], stops: [stop()] }).stops[0]).toMatchObject({ near });
+    });
+
+    it('用事の近く：「ランチの近くの花屋」「池袋の近くで花屋に寄る」「池袋の花屋に寄る」→ その用事の ID', () => {
+      for (const text of [
+        '12時に池袋で友人とランチ。ランチの近くの花屋に寄る',
+        '12時に池袋で友人とランチ。そのあと池袋の近くで花屋に寄る',
+        '12時に池袋で友人とランチ。そのあと池袋の花屋に寄る',
+      ]) {
+        expect(made(text).stops[0], text).toMatchObject({ word: '花屋', near: 'e1' });
+      }
+      // 「近く」の無い書き方は、用事の書かれた場所と同じ言葉のときだけ（題名・別の地名では読まない）
+      for (const text of [
+        '12時に池袋で友人とランチ。そのあとランチの花屋に寄る',
+        '12時に池袋で友人とランチ。そのあと東池袋の花屋に寄る',
+        '12時に池袋で友人とランチ。そのあと新宿の花屋に寄る',
+      ]) {
+        expect(made(text).stops[0], text).not.toHaveProperty('near');
+      }
+    });
+
+    it('最初の生成では、決められない指定があっても、注意にするもの（unbound）を返さない', () => {
+      const draft = made('12時に池袋で友人とランチ。そのあと本屋に寄る');
+      expect(draft.stops[0]).toMatchObject({ word: '本屋' });
+      expect(placeHints('家の近くの花屋に寄る', draft).unbound).toEqual([]);
+      expect(placeHints('家の近くの花屋に寄る', draft, { revision: true }).unbound).toEqual([
+        '自宅の近く',
+      ]);
+    });
+  });
+
+  describe('修正（修正の文から読む）', () => {
+    const revise = (
+      draft: Draft,
+      instruction: string,
+      overrides: Record<string, unknown> = NOTHING,
+    ) => applyRevision(draft, intent(overrides), instruction);
+
+    it('「家の近くの花屋にして」：読み取りが何も返さなくても、花屋に自宅の指定が付く', () => {
+      const draft = planned();
+      expect(draft.stops[0]).toMatchObject({ id: 's2', word: '花屋' });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+      expect(revise(draft, '家の近くの花屋にして').warnings).toEqual([]);
+      expect(draft.stops[0]).toMatchObject({ id: 's2', near: 'home' });
+    });
+
+    it('読み取りが、同じ ID で書き直しても（本屋 → 花屋）、付く', () => {
+      const draft = planned('本屋');
+      revise(draft, '家の近くの花屋にして', { errands: [], stops: [other({ id: 's2' })] });
+      expect(draft.stops[0]).toMatchObject({ id: 's2', word: '花屋', near: 'home' });
+    });
+
+    it('読み取りが、外して足しても（本屋を外して、花屋を足す）、足した立寄りに付く', () => {
+      const draft = planned('本屋');
+      revise(draft, '本屋はやめて、家の近くの花屋にして', {
+        errands: [],
+        stops: [other()],
+        removedIds: ['s2'],
+      });
+      expect(draft.stops).toHaveLength(1);
+      expect(draft.stops[0]).toMatchObject({ id: 's3', word: '花屋', near: 'home' });
+    });
+
+    it('計画が本屋のまま（読み取りが花屋を返さなかった）なら、本屋には付けず、注意を出す', () => {
+      const draft = planned('本屋');
+      expect(revise(draft, '家の近くの花屋にして').warnings).toEqual([UNBOUND]);
+      expect(draft.stops[0]).toMatchObject({ word: '本屋' });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+    });
+
+    it('名前が無いとき（「家の近くにして」「家の近くの店にして」）：立寄りが 1 件なら、その立寄り', () => {
+      for (const text of ['家の近くにして', '家の近くの店にして', '家の近くのお店がいい']) {
+        const draft = planned();
+        expect(revise(draft, text).warnings, text).toEqual([]);
+        expect(draft.stops[0], text).toMatchObject({ near: 'home' });
+      }
+      // 立寄りが 2 件：この修正で書かれた立寄りが 1 件なら、それ。無ければ、付けずに注意
+      const two = () =>
+        made('12時に池袋で友人とランチ。そのあと花屋に寄って、スーパーにも寄る', {
+          stops: [other(), stop()],
+        });
+      const written = two();
+      revise(written, '家の近くにして', { errands: [], stops: [{ ...stop(), id: 's3' }] });
+      expect(written.stops.map((s) => s.near)).toEqual([undefined, 'home']);
+      const none = two();
+      expect(revise(none, '家の近くにして').warnings).toEqual([UNBOUND]);
+      expect(none.stops.some((s) => s.near)).toBe(false);
+    });
+
+    it('用事の場所の修正（「家の近くの歯医者にして」）は、立寄りの指定にしない', () => {
+      const draft = planned();
+      revise(draft, '家の近くの歯医者にして');
+      expect(draft.stops[0]).not.toHaveProperty('near');
+    });
+
+    it('「花屋は家の近くにして」（直前の名前）。同じ名前の立寄りが 2 件なら、付けずに注意', () => {
+      const draft = planned();
+      revise(draft, '花屋は家の近くにして');
+      expect(draft.stops[0]).toMatchObject({ near: 'home' });
+      const two = made('12時に池袋で友人とランチ。スーパーに 2 回寄る', {
+        stops: [stop(), stop()],
+      });
+      expect(revise(two, 'スーパーは家の近くにして').warnings).toEqual([UNBOUND]);
+      expect(two.stops.some((s) => s.near)).toBe(false);
+    });
+
+    it('「花屋は池袋の近くにして」「池袋の花屋にして」：最初か最後の用事なら、その用事の ID。真ん中の用事なら、付けない', () => {
+      for (const text of [
+        '花屋は池袋の近くにして',
+        '池袋の花屋にして',
+        'ランチの近くの花屋にして',
+      ]) {
+        const draft = planned();
+        revise(draft, text);
+        expect(draft.stops[0], text).toMatchObject({ near: 'e1' });
+      }
+      const three = () =>
+        made('10時に新宿で打ち合わせ、12時に池袋で友人とランチ、15時に渋谷で会議。花屋に寄る', {
+          errands: [
+            errand({ title: '打ち合わせ', place: '新宿', startTime: '10:00' }),
+            lunch(),
+            errand({ title: '会議', place: '渋谷', startTime: '15:00' }),
+          ],
+        });
+      const middle = three();
+      expect(middle.stops[0]).toMatchObject({ id: 's4', word: '花屋' });
+      expect(revise(middle, '花屋は池袋の近くにして').warnings).toEqual([]);
+      expect(middle.stops[0]).not.toHaveProperty('near');
+      revise(middle, '池袋の花屋にして');
+      expect(middle.stops[0]).not.toHaveProperty('near');
+      const last = three();
+      revise(last, '花屋は渋谷の近くにして');
+      expect(last.stops[0]).toMatchObject({ near: 'e3' });
+      const first = three();
+      revise(first, '新宿の花屋にして');
+      expect(first.stops[0]).toMatchObject({ near: 'e1' });
+    });
+
+    it('2 つの指定（「花屋は家の近く、スーパーは池袋の近く」）は、節ごとに別々に決める', () => {
+      const draft = made('12時に池袋で友人とランチ。そのあと花屋に寄って、スーパーにも寄る', {
+        stops: [other(), stop()],
+      });
+      revise(draft, '花屋は家の近く、スーパーは池袋の近くにして');
+      expect(draft.stops.map((s) => s.near)).toEqual(['home', 'e1']);
+    });
+
+    it('否定（「家の近くではなく」「家の近くはやめて」）で、指定が消える。新しい指定で、替わる', () => {
+      for (const text of ['花屋は家の近くではなく別の店にして', '花屋は家の近くはやめて']) {
+        const draft = planned();
+        draft.stops[0]!.near = 'home';
+        expect(revise(draft, text).warnings, text).toEqual([]);
+        expect(draft.stops[0], text).not.toHaveProperty('near');
+      }
+      const replaced = planned();
+      replaced.stops[0]!.near = 'home';
+      revise(replaced, '家の近くではなく池袋の花屋にして');
+      expect(replaced.stops[0]).toMatchObject({ near: 'e1' });
+      // 関係のない修正では、指定は残る
+      const kept = planned();
+      kept.stops[0]!.near = 'home';
+      revise(kept, '出発を10分早めて', { errands: [], stops: [other({ id: 's2' })] });
+      expect(kept.stops[0]).toMatchObject({ near: 'home' });
+    });
+
+    it('「外して足す」で足した立寄りには、外した立寄りの指定を写さない（置き場所だけが写る）', () => {
+      const draft = planned('本屋');
+      Object.assign(draft.stops[0]!, { near: 'home', anchor: 'home', when: 'after' });
+      revise(draft, '本屋に寄らず花屋に寄る', {
+        errands: [],
+        stops: [other()],
+        removedIds: ['s2'],
+      });
+      expect(draft.stops[0]).toMatchObject({
+        id: 's3',
+        word: '花屋',
+        anchor: 'home',
+        when: 'after',
+      });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+    });
+
+    const NONE = { set: new Map(), cleared: new Map(), unbound: [] };
+    const hints = (draft: Draft, text: string) => placeHints(text, draft, { revision: true });
+
+    it.each([
+      ['家の近くの花屋にして', 'home'],
+      ['家の近くにある花屋がいい', 'home'],
+      ['家から近い花屋にして', 'home'],
+      ['花屋は家の近くにして', 'home'],
+      ['花屋を自宅の近くの店にして', 'home'],
+      ['花屋は家の近く', 'home'],
+      ['花屋だけは家の近くでお願いします', 'home'],
+      ['家の近くにして', 'home'],
+      ['やっぱり家の近くがいいです', 'home'],
+      ['家の近くの店にしてください', 'home'],
+      ['場所は家の近くに変更して', 'home'],
+      ['池袋の近くで花屋に寄る', 'e1'],
+      ['池袋の花屋にして', 'e1'],
+      ['花屋は池袋の近くにして', 'e1'],
+      ['出発を10分早めて、花屋は家の近くにして', 'home'],
+    ])('読む：「%s」→ %s', (text, near) => {
+      expect(hints(planned(), text)).toEqual({ ...NONE, set: new Map([['s2', near]]) });
+    });
+
+    it('読む：「家の近くの本屋にも寄る」（足した立寄り）、「薬局は家の近くにして」（言い換え）、2 件に別々', () => {
+      const added = made('12時に池袋で友人とランチ。そのあと花屋に寄る', {
+        stops: [other(), stop('drugstore')],
+      });
+      added.stops[1]!.word = '本屋';
+      added.stops[1]!.category = 'other';
+      expect(hints(added, '家の近くの本屋にも寄る').set).toEqual(new Map([['s3', 'home']]));
+      const two = made('12時に池袋で友人とランチ。そのあと花屋に寄って、薬局にも寄る', {
+        stops: [other(), stop('drugstore')],
+      });
+      expect(hints(two, '薬局は家の近くにして').set).toEqual(new Map([['s3', 'home']]));
+      expect(hints(two, '花屋は池袋の近く、ドラッグストアは家の近く').set).toEqual(
+        new Map([
+          ['s2', 'e1'],
+          ['s3', 'home'],
+        ]),
+      );
+    });
+
+    // レビュー M-1：否定の言い方。指定を付けない
+    it.each([
+      '家の近くの花屋は閉まっているので別の店に',
+      '花屋は家の近くにして本屋はやめる',
+      '家の近くの花屋に寄るのはやめる',
+      '家の近くの花屋には寄らない',
+      '家の近くの花屋に寄らずに帰る',
+      '花屋は家の近くにしたいけど別の店でもいい',
+      '花屋は家の近くの店が不要',
+    ])('読まない（あとのほうに否定・取りやめの言葉。何もしない）：「%s」', (text) => {
+      const draft = planned();
+      draft.stops[0]!.near = 'home';
+      expect(applyRevision(draft, intent(NOTHING), text).warnings).toEqual([]);
+      // 付けない・消さない
+      expect(draft.stops[0]).toMatchObject({ near: 'home' });
+      expect(hints(planned(), text)).toEqual(NONE);
+    });
+
+    // レビュー M-1・M-4：すぐ後ろの否定。指定を消し、否定された地点を返す（その修正では、その地点を避ける）
+    it.each([
+      '花屋は家の近くでなくていい',
+      '花屋は家の近くにはしないで',
+      '花屋は家の近くにこだわらない',
+      '花屋は家の近くじゃないほうがいい',
+      '花屋は家の近く以外で',
+      '家の近くではなく',
+      '家の近くにはしないで',
+      '家の近くにしなくていい',
+      '家の近くは嫌',
+      '家の近くはやめて',
+      '家の近くの店は避けて',
+      '家の近くの花屋はやめて',
+      '家の近くの花屋じゃなくて駅前の花屋にして',
+      '家の近くの花屋ではなく別の店にして',
+    ])('すぐ後ろの否定：「%s」→ 指定を消し、否定された地点（自宅）を返す', (text) => {
+      const draft = planned();
+      draft.stops[0]!.near = 'home';
+      const revised = applyRevision(draft, intent(NOTHING), text);
+      expect(revised.warnings).toEqual([]);
+      expect(revised.avoided).toEqual(new Map([['s2', 'home']]));
+      expect(draft.stops[0]).not.toHaveProperty('near');
+    });
+
+    it('否定のあとに別の指定があれば、指定が勝つ（否定された地点は返さない）。「家の近くでなにか買う」は否定ではない', () => {
+      for (const text of [
+        '家の近くの花屋じゃなくて池袋の花屋にして',
+        '家の近くではなく池袋の花屋にして',
+      ]) {
+        expect(hints(planned(), text), text).toEqual({ ...NONE, set: new Map([['s2', 'e1']]) });
+      }
+      expect(hints(planned(), '家の近くでなにか買う')).toEqual(NONE);
+      // 否定で、どの立寄りか決められないときは、何もしない（注意も出さない）
+      const two = made('12時に池袋で友人とランチ。そのあと花屋に寄って、スーパーにも寄る', {
+        stops: [other(), stop()],
+      });
+      expect(hints(two, '家の近くではなく')).toEqual(NONE);
+      // 用事の近くの否定
+      expect(hints(planned(), '花屋は池袋の近くではなく')).toEqual({
+        ...NONE,
+        cleared: new Map([['s2', 'e1']]),
+      });
+    });
+
+    // レビュー M-2・L-1：用事について書いた文。指定を付けず、注意も出さない
+    it.each([
+      '待ち合わせ場所を家の近くにして',
+      '待ち合わせ場所は家の近くにして',
+      'ランチを家の近くにして',
+      'ランチは家の近くの店に変更',
+      '家の近くまで迎えに来てもらうので出発を10分遅らせて',
+      '15時までに家の近くに戻りたい',
+      'ランチは池袋の近くのカフェに変更',
+      'ランチの場所を新宿の近くに変更',
+      '家の近くの歯医者にも14時に行く',
+      '家の近くの歯医者にして',
+      '家の近くに花屋はある？',
+      '家の近くまで来たら連絡する',
+      '家の近くのコンビニにも寄る',
+      '花屋のあと家の近くのコンビニに寄る',
+      '家の近くで髪を切ってから花屋に寄る',
+      '家の近くの公園で遊んでから花屋に寄る',
+      '東池袋の花屋にして',
+      '田中さん家の近くの花屋にして',
+      '友達のうちの近くの花屋にして',
+      '実家の近くの花屋にして',
+    ])('読まない（注意も出さない）：「%s」', (text) => {
+      expect(hints(planned(), text)).toEqual(NONE);
+    });
+
+    it('レビュー L-2：立寄りを 2 つ並べた指定は、どちらにも付けない（注意も出さない）', () => {
+      const two = made('12時に池袋で友人とランチ。そのあと花屋に寄って、薬局にも寄る', {
+        stops: [other(), stop('drugstore')],
+      });
+      for (const text of [
+        '家の近くの花屋とドラッグストアにして',
+        '花屋も薬局も家の近くにして',
+        '花屋と薬局は家の近くにして',
+      ]) {
+        expect(hints(two, text), text).toEqual(NONE);
+      }
+    });
+
+    it('PR #29 の指摘 1：「近く」の無い書き方でも、計画に無い店の言葉なら、注意を出す（店の言葉に当たるときだけ）', () => {
+      const WARN = { ...NONE, unbound: ['「友人とランチ」の近く'] };
+      expect(hints(planned('本屋'), '池袋の花屋にして')).toEqual(WARN);
+      expect(hints(planned('本屋'), '池袋の花屋にも寄る')).toEqual(WARN);
+      // 店の言葉でないもの・用事の説明・否定は、注意を出さない
+      for (const text of [
+        '池袋のカフェで打ち合わせ',
+        '池袋の駅で待ち合わせ',
+        '池袋の花屋で待ち合わせ',
+        '池袋の花屋には寄らない',
+        '東池袋の花屋にして',
+      ]) {
+        expect(hints(planned('本屋'), text), text).toEqual(NONE);
+      }
+      // 最初の生成では、拾わない
+      expect(placeHints('池袋の花屋に寄る', planned('本屋'))).toEqual(NONE);
+    });
+
+    it('PR #29 の指摘 2：名前の直前が言葉の字なら、別の店の名前なので、照合しない（「ナチュラルローソン」と「ローソン」）', () => {
+      const draft = made('12時に池袋で友人とランチ。そのあとローソンに寄る', {
+        stops: [{ ...stop('convenience'), chain: 'ローソン' }],
+      });
+      for (const text of [
+        'ナチュラルローソンは家の近くにして',
+        'ナチュラルローソンは家の近くではなく',
+        '家の近くのナチュラルローソンにして',
+        '家の近くでナチュラルローソンに寄る',
+        '池袋のナチュラルローソンにして',
+        '家の近くのローソンストア100にして',
+      ]) {
+        expect(hints(draft, text), text).toEqual(NONE);
+      }
+      expect(hints(draft, 'ローソンは家の近くにして').set).toEqual(new Map([['s2', 'home']]));
+      expect(hints(draft, '帰りのローソンは家の近くにして').set).toEqual(new Map([['s2', 'home']]));
+    });
+
+    it('PR #29 の指摘 3：名前の無い否定は、節が否定だけのとき。用事の説明が続く節は、何もしない', () => {
+      for (const text of [
+        '家の近くではなく東京駅で待ち合わせ',
+        '家の近くではなく13時に新宿で打ち合わせ',
+        '家の近くはやめて渋谷でランチ',
+        '家の近く以外の会場に変更',
+      ]) {
+        const draft = planned();
+        draft.stops[0]!.near = 'home';
+        const revised = applyRevision(draft, intent(NOTHING), text);
+        expect(revised.avoided, text).toEqual(new Map());
+        expect(revised.warnings, text).toEqual([]);
+        expect(draft.stops[0], text).toMatchObject({ near: 'home' });
+      }
+      for (const text of [
+        '家の近くではなくていいです',
+        '家の近くじゃないほうがいい',
+        '家の近くにはしないでください',
+        '家の近くは避けて欲しい',
+        '家の近く以外で',
+        'やっぱり家の近くはやめて',
+      ]) {
+        expect(hints(planned(), text), text).toEqual({
+          ...NONE,
+          cleared: new Map([['s2', 'home']]),
+        });
+      }
+    });
+
+    it('PR #29 の指摘 4：名前のあとが、用事の場所の説明なら、読まない（立寄り・店の変更の言い方のときだけ読む）', () => {
+      const one = () => made('12時に池袋で友人とランチ。帰りにスーパーに寄る', { stops: [stop()] });
+      for (const text of [
+        '13時に家の近くのスーパーで待ち合わせ',
+        '家の近くのスーパーで友人と会う',
+        '家の近くのスーパーに13時に集合',
+        '家の近くのスーパーへ迎えに行く',
+        '家の近くのスーパーでアルバイト',
+        '家の近くのスーパーで待ち合わせて牛乳を買う',
+        '池袋のスーパーで待ち合わせ',
+      ]) {
+        expect(hints(one(), text), text).toEqual(NONE);
+        expect(placeHints(text, one()), text).toEqual(NONE);
+      }
+      // 最初の生成：待ち合わせ場所の説明が、後ろの立寄りに付かない
+      const draft = made('13時に家の近くのスーパーで待ち合わせ。帰りにスーパーに寄る', {
+        errands: [errand({ title: '待ち合わせ', place: '家の近くのスーパー' })],
+        stops: [stop()],
+      });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+      for (const text of [
+        '家の近くのスーパーに寄る',
+        '家の近くのスーパーにも立ち寄る',
+        '家の近くのスーパーへ行く',
+        '家の近くのスーパーで買う',
+        '家の近くのスーパーで牛乳を買う',
+        '家の近くのスーパーでカレーの食材を買いたい',
+        '家の近くのスーパーで受け取る',
+        '家の近くのスーパーにして',
+        '家の近くのスーパーに変更',
+        '家の近くのスーパーがいい',
+        '家の近くのスーパーでお願いします',
+        '家の近くのスーパーを追加',
+        '家の近くのスーパーだけ',
+        '家の近くのスーパー',
+      ]) {
+        expect(hints(one(), text).set, text).toEqual(new Map([['s2', 'home']]));
+      }
+    });
+
+    it.each([
+      '家の近くの花屋には寄りません',
+      '家の近くの花屋に寄りません',
+      '家の近くの花屋へ行きません',
+      '家の近くの花屋に寄るのは中止',
+      '家の近くの花屋に寄るのはキャンセル',
+      '家の近くの花屋に行くのは取りやめ',
+      '家の近くの花屋に寄る予定は取り消し',
+      '花屋は家の近くにしません',
+    ])('PR #29 の指摘 5：「%s」は、否定・取りやめ。指定を付けない', (text) => {
+      expect(hints(planned(), text)).toEqual(NONE);
+    });
+
+    it('注意を出すのは 3 つの場合だけ：計画に無い店の言葉／同じ名前が 2 件／名前なしで立寄りが 2 件以上', () => {
+      const WARN = { ...NONE, unbound: ['自宅の近く'] };
+      expect(hints(planned('本屋'), '家の近くの花屋にして')).toEqual(WARN);
+      const same = made('12時に池袋で友人とランチ。スーパーに 2 回寄る', {
+        stops: [stop(), stop()],
+      });
+      expect(hints(same, '家の近くのスーパーにして')).toEqual(WARN);
+      expect(hints(same, 'スーパーは家の近くにして')).toEqual(WARN);
+      expect(hints(same, '家の近くにして')).toEqual(WARN);
+      // 用事の近くの指定は、用事の題名で出す
+      expect(hints(same, '池袋の近くにして').unbound).toEqual(['「友人とランチ」の近く']);
+    });
+  });
+
+  it('前提の文：指定の地点に置いた立寄りにだけ、「ご指定のとおり」の文を出す', () => {
+    const draft = planned();
+    Object.assign(draft.stops[0]!, { near: 'home', anchor: 'home', when: 'after' });
+    const placed = new Map([['s2', '花屋 自宅前店']]);
+    expect(assumptionsOf(draft, placed)).toContain(
+      '「花屋」は、ご指定のとおり、自宅の近くの店にしました',
+    );
+    Object.assign(draft.stops[0]!, { near: 'e1', anchor: 'e1' });
+    expect(assumptionsOf(draft, placed)).toContain(
+      '「花屋」は、ご指定のとおり、「友人とランチ」の近くの店にしました',
+    );
+    // 指定の地点に置けなかった・指定が無い・計画に入らなかったときは、出さない
+    const said = (d: Draft, p?: Map<string, string>) =>
+      assumptionsOf(d, p).filter((text) => text.includes('ご指定のとおり'));
+    Object.assign(draft.stops[0]!, { near: 'home', anchor: 'e1' });
+    expect(said(draft, placed)).toEqual([]);
+    delete draft.stops[0]!.near;
+    expect(said(draft, placed)).toEqual([]);
+    Object.assign(draft.stops[0]!, { near: 'e1', anchor: 'e1' });
+    expect(said(draft, new Map())).toEqual([]);
+    expect(said(draft)).toEqual([]);
+    // 「寄れる店が見つからなかった」の注意が出ているとき（向きを守れないまま、指定の地点に置いた）も、出さない
+    draft.stops[0]!.nearNote = '「花屋」は、…別の場所で寄る計画です';
+    expect(said(draft, placed)).toEqual([]);
   });
 });
 
