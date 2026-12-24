@@ -181,6 +181,37 @@ describe('findStores', () => {
     expect(unused.searches).toEqual([]);
   });
 
+  it('prefer（timing なし）：向きは見ずに、その置き場所の店があれば、ポイント優先より先に、その中からだけ候補を作る', async () => {
+    const search = ({ near }: PlaceSearch) =>
+      near === HOME
+        ? [place('自宅前の店', north(HOME, 100), ['08:00', '13:00'])]
+        : [place('イオン 駅前店', north(TOKYO, 100), allDay)];
+    const points = { ...options, pointsFirst: true };
+    const names = (list: { anchor: string; store: { name: string } }[]) =>
+      list.map((c) => `${c.anchor} ${c.store.name}`);
+    // いままで（prefer なし）：ポイントの対象の店（用事の近く）だけになる
+    const plain = await findStores(fakeMaps({ search }).maps, stops, anchors, points);
+    expect(names(plain.candidates)).toEqual(['e1 イオン 駅前店']);
+    // 自宅の近くを先に探す（向きは問わない）。検索の回数は同じ
+    const { maps, searches } = fakeMaps({ search });
+    const preferred = await findStores(
+      maps,
+      [{ ...stops[0]!, prefer: { anchors: ['home'] } }],
+      anchors,
+      points,
+    );
+    expect(names(preferred.candidates)).toEqual(['home 自宅前の店']);
+    expect(searches).toHaveLength(2);
+    // その置き場所に店が無ければ、いままでどおり
+    const none = await findStores(
+      fakeMaps({ search: (s: PlaceSearch) => (s.near === HOME ? [] : search(s)) }).maps,
+      [{ ...stops[0]!, prefer: { anchors: ['home'] } }],
+      anchors,
+      points,
+    );
+    expect(names(none.candidates)).toEqual(['e1 イオン 駅前店']);
+  });
+
   it('prefer：その置き方で寄れる店があれば、ポイント優先・件数の制限より先に、その中からだけ候補を作る', async () => {
     const morning: [string, string] = ['08:00', '13:00'];
     // 用事（e1）の近く：近い3件は、用事の後（14:00）には閉まっている。4件目は開いている

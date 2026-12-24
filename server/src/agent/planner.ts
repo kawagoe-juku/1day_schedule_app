@@ -53,6 +53,7 @@ import {
   selectedStops,
   setSpot,
   searchWordOf,
+  nearLabel,
   stopLabel,
   hhmm,
   type Draft,
@@ -633,9 +634,18 @@ async function advance(
         .filter((e) => e !== first && e !== last && aimedAt(e).length > 0)
         .flatMap((e) => anchorOf(e).map((anchor) => ({ ...anchor, only: aimedAt(e) }))),
     ];
-    // 用事を指す立寄りは、その用事のすぐ前後に寄れる店を、ポイント優先・件数の制限より先に探す
+    // 場所の指定（「家の近くの花屋にして」）が使える立寄りの、指定の地点：自宅、または、いまの最初・最後の用事。
+    // 指す用事が外れた・最初でも最後でもなくなったときは、使わない（そこでは店を探していない。値は下書きに残す）
+    const placeOf = (stop: DraftStop): string | undefined =>
+      stop.near !== undefined &&
+      (stop.near === 'home' || stop.near === first?.id || stop.near === last?.id)
+        ? stop.near
+        : undefined;
+    // 用事を指す立寄りは、その用事のすぐ前後に寄れる店を、ポイント優先・件数の制限より先に探す。
+    // 場所の指定がある立寄りは、指定の地点の店を、先に探す（前後の指定があれば、その向きで寄れる店）
     const searched = stops.map((stop) => {
       const target = targets.get(stop.id);
+      const place = placeOf(stop);
       return {
         id: stop.id,
         category: stop.category,
@@ -643,7 +653,11 @@ async function advance(
         // 一覧に無い店を探す言葉（検索語にだけ使う。判断（AI②）には渡さない）
         // 品目で探すときは、入力文から切り出す（品目の文字は、下書きに持たない）
         word: searchWordOf(stop, inputText),
-        ...(target &&
+        ...(place && {
+          prefer: { anchors: [place], ...(stop.timing && { timing: stop.timing }) },
+        }),
+        ...(!place &&
+          target &&
           stop.timing && {
             prefer: {
               timing: stop.timing,
@@ -687,11 +701,22 @@ async function advance(
     };
     // 立寄りごとの候補。前後の指定が用事を指していれば、その用事のすぐ前後に置ける候補だけに絞る
     // （AI は、絞った中から店を選ぶだけ）。そこに寄れる店が無ければ、絞らずに、あとで注意を出す
+    // 場所の指定がある立寄りは、まず、指定の地点の候補だけにする（前後の指定があれば、その向きで寄れる候補だけ）。
+    // 指す用事での絞り込み・置き場所の引き継ぎより、書かれた場所の指定を優先する。前後の指定の向きは、先に守る。
+    // 指定の地点に寄れる店が無ければ、絞らずに（いままでどおりに）計画して、注意を出す
     const offered = new Map<string, typeof found.candidates>();
     const missedTargets = new Set<string>();
+    const atPlace = new Set<string>();
+    const missedPlaces = new Set<string>();
     for (const stop of stops) {
       const all = found.candidates.filter((c) => c.stopId === stop.id);
-      const target = targets.get(stop.id);
+      const place = placeOf(stop);
+      const here = place
+        ? all.filter((c) => c.anchor === place && (!stop.timing || c.when.includes(stop.timing)))
+        : [];
+      if (here.length > 0) atPlace.add(stop.id);
+      else if (place && all.length > 0) missedPlaces.add(stop.id);
+      const target = here.length > 0 ? undefined : targets.get(stop.id);
       const near =
         target && stop.timing
           ? targetOptions({
@@ -703,7 +728,7 @@ async function advance(
             })
           : [];
       if (target && near.length === 0 && all.length > 0) missedTargets.add(stop.id);
-      const pool = near.length > 0 ? near : all;
+      const pool = here.length > 0 ? here : near.length > 0 ? near : all;
       // 置き場所を引き継ぐ（修正のときだけ）：前から計画に入っていた立寄りは、前と同じ置き場所
       // （どの地点の近くか・前後）に寄れる候補があれば、その中からだけ選ばせる（店は、選び直す）。
       // 修正のたびに、判断（AI②）が別の地点（自宅の近く ⇔ 用事の近く）を選び直さないようにする。
@@ -776,6 +801,9 @@ async function advance(
           // どの用事の前後かの指定があるか（用事の ID・件名は出さない）と、判断に渡した候補の件数
           target: targets.has(stop.id),
           offered: offered.get(stop.id)?.length ?? 0,
+          // 場所の指定の種類（自宅か用事か。用事の ID・件名は出さない）と、指定の地点の候補に絞れたか
+          place: stop.near === undefined ? null : stop.near === 'home' ? 'home' : 'errand',
+          placeMet: atPlace.has(stop.id),
           // 候補から落ちた理由の内訳（件数だけ。店名・検索語は出さない）
           ...found.stats[stop.id],
           // AI が番号の代わりに店名などを書いても、ログには出さない
@@ -797,6 +825,7 @@ async function advance(
       });
       delete stop.options;
       delete stop.placementNote;
+      delete stop.nearNote;
       if (!settled) {
         // 外した立寄りは、件数の上限に数えない
         stop.selected = false;
@@ -810,7 +839,10 @@ async function advance(
       const { picked, when } = settled;
       // 置き方についての注意。下書きにも持ち、店と判断をそのまま使う作り直し（reuse）でも出す
       let note: string | undefined;
-      if (settled.unmet === 'perishable') {
+      if (settled.unmet === 'perishable' && atPlace.has(stop.id)) {
+        // 場所の指定で絞った生鮮品：帰宅の近くに置けなくても、書かれた場所の指定を優先した
+        note = `「${stopLabel(stop)}」は、ご指定のとおり${nearLabel(draft, stop.near!)}の近くで寄る計画です（生鮮品にご注意ください）`;
+      } else if (settled.unmet === 'perishable') {
         note = `「${stopLabel(stop)}」は、最後の用事の後に寄れる店が見つからなかったため、その前に寄る計画です（生鮮品にご注意ください）`;
       } else if (missedTargets.has(stop.id)) {
         // 指す用事のすぐ前後に寄れる店が無かった（このあとは、前後の向きだけを見ている）。
@@ -823,6 +855,11 @@ async function advance(
         note = `「${stopLabel(stop)}」は、ご指定のとおり${stop.timing === 'before' ? '用事の前' : '用事の後'}に寄る計画です（生鮮品にご注意ください）`;
       }
       if (note) warnings.push(note);
+      // 場所の指定の地点に、寄れる店が無かった（ほかの注意があれば、両方出す）
+      const nearNote = missedPlaces.has(stop.id)
+        ? `「${stopLabel(stop)}」は、${nearLabel(draft, stop.near!)}の近くに寄れる店が見つからなかったため、別の場所で寄る計画です`
+        : undefined;
+      if (nearNote) warnings.push(nearNote);
       const { anchor } = picked;
       const options = [
         picked,
@@ -837,6 +874,7 @@ async function advance(
         options,
         hoursUnknown: picked.hoursUnknown,
         ...(note && { placementNote: note }),
+        ...(nearNote && { nearNote }),
       });
     }
     slots = decisions.slots;
@@ -845,6 +883,7 @@ async function advance(
     // 店と判断をそのまま使う：残った立寄りの、置き方についての注意も、そのまま出す
     for (const stop of stops) {
       if (stop.options?.[0] && stop.placementNote) warnings.push(stop.placementNote);
+      if (stop.options?.[0] && stop.nearNote) warnings.push(stop.nearNote);
     }
   }
 

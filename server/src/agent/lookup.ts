@@ -126,9 +126,10 @@ export interface StoreStop {
    * 先に探す置き方（前後の指定が、用事を指している立寄り）：この置き場所（anchors）に、この向き（timing）で
    * 寄れる店があれば、その中からだけ候補を作る。ポイント優先・場所ごとの件数（3件）より先に絞るので、
    * ほかの場所にポイントの対象の店があっても、近い3件がその向きで寄れなくても、ここに寄れる店は落ちない。
-   * 1件も無ければ、いままでどおり、すべての置き場所から候補を作る
+   * 1件も無ければ、いままでどおり、すべての置き場所から候補を作る。
+   * timing を省くと、向きは見ない（場所の指定だけがある立寄り：「家の近くの花屋」）
    */
-  prefer?: { timing: 'before' | 'after'; anchors: readonly string[] };
+  prefer?: { timing?: 'before' | 'after'; anchors: readonly string[] };
 }
 
 export interface StoreCandidate {
@@ -273,7 +274,11 @@ export async function findStores(
       // 先に探す置き方（prefer）に合う店があれば、その中だけで、ポイント優先・件数の絞り込みをする
       const { prefer } = stop;
       const aimed = prefer
-        ? usable.filter((c) => prefer.anchors.includes(c.anchor) && c.when.includes(prefer.timing))
+        ? usable.filter(
+            (c) =>
+              prefer.anchors.includes(c.anchor) &&
+              (!prefer.timing || c.when.includes(prefer.timing)),
+          )
         : [];
       const found = aimed.length > 0 ? aimed : usable;
       const targets = found.filter((c) => c.store.pointProgramCode);

@@ -415,7 +415,7 @@ describe('整合性チェック', () => {
         stops: [
           { id: 's2', category: 'supermarket', candidates: 2, chosen: 'c99', ...found },
           { id: 's3', category: 'drugstore', candidates: 2, chosen: 'invalid', ...found },
-        ].map((stop) => ({ ...stop, target: false, offered: 2 })),
+        ].map((stop) => ({ ...stop, target: false, offered: 2, place: null, placeMet: false })),
       },
     ]);
     expect(logs).toEqual([
@@ -482,6 +482,8 @@ describe('整合性チェック', () => {
             candidates: 2,
             target: false,
             offered: 2,
+            place: null,
+            placeMet: false,
             chosen: expect.anything(),
             returned: 2,
             far: 0,
@@ -3344,6 +3346,231 @@ describe('修正では、前から入っていた立寄りの置き場所（ど�
         movedLater: true,
       });
       expect(revised.warnings).toContain(NOTE);
+    });
+  });
+
+  describe('場所の指定（「家の近くの花屋にして」）', () => {
+    const TEXT = '東京駅に13時に待ち合わせ。帰りに家の近くのスーパーに寄る';
+    const SAID = '「スーパー」は、ご指定のとおり、自宅の近くの店にしました';
+    const MISSED =
+      '「スーパー」は、自宅の近くに寄れる店が見つからなかったため、別の場所で寄る計画です';
+    const stores = (searches: { fields?: string }[]) =>
+      searches.filter((s) => s.fields !== 'basic').length;
+
+    it('最初の生成：AI には自宅の近くの候補だけを渡す（AI が用事の近くを選んでも、自宅の近くになる）。前提に 1 行出す', async () => {
+      const ai = choosing(['e1', 'after']);
+      const { deps, searches } = setup({
+        interpret: intent({ stops: [AFTER] }),
+        decide: ai.decide,
+      });
+      const logs: Record<string, unknown>[] = [];
+      const outcome = await startPlan({ ...deps, log: (data) => logs.push(data) }, context(), TEXT);
+      expect(outcome.status).toBe('completed');
+      expect(anchorsOf(ai.seen[0])).toEqual(['home']);
+      expect(outcome.draft.stops[0]).toMatchObject({ near: 'home', anchor: 'home', when: 'after' });
+      expect(stopover(outcome)).toBe('サンプルスーパー自宅前店');
+      expect(outcome.assumptions).toContain(SAID);
+      expect(outcome.warnings).toEqual([]);
+      expect(logs.at(-1)).toMatchObject({ stops: [{ place: 'home', placeMet: true, offered: 1 }] });
+      // 店の検索は、指定が無いときと同じ回数（自宅・用事の 2 回）
+      const plain = setup({ interpret: intent({ stops: [AFTER] }) });
+      const without = await startPlan(plain.deps, context(), INPUT);
+      expect(without.draft.stops[0]).not.toHaveProperty('near');
+      expect(without.assumptions).not.toContain(SAID);
+      expect(stores(searches)).toBe(stores(plain.searches));
+      expect(stores(searches)).toBe(2);
+    });
+
+    it('修正：前の置き場所（用事の近く）の引き継ぎより、指定を優先する。次の関係ない修正でも、自宅の近くのまま', async () => {
+      const ai = choosing(['e1', 'after']);
+      const { deps } = setup({
+        interpret: intent({ stops: [AFTER] }),
+        revise: NOTHING,
+        decide: ai.decide,
+      });
+      const first = await startPlan(deps, context(), INPUT);
+      expect(first.draft.stops[0]).toMatchObject({ anchor: 'e1', when: 'after' });
+      const revised = await revisePlan(deps, context(), saved(first), {
+        instruction: 'スーパーは家の近くにして',
+      });
+      expect(revised.status).toBe('completed');
+      expect(anchorsOf(ai.seen[1])).toEqual(['home']);
+      expect(revised.draft.stops[0]).toMatchObject({ near: 'home', anchor: 'home', when: 'after' });
+      expect(stopover(revised)).toBe('サンプルスーパー自宅前店');
+      expect(revised.assumptions).toContain(SAID);
+      const again = await revisePlan(deps, context(), saved(revised), {
+        instruction: 'そのままで',
+      });
+      expect(anchorsOf(ai.seen[2])).toEqual(['home']);
+      expect(again.draft.stops[0]).toMatchObject({ near: 'home', anchor: 'home' });
+      expect(again.assumptions).toContain(SAID);
+    });
+
+    it('用事の近くの指定（「スーパーは東京駅の近くにして」）：自宅の近くから、用事の近くに替わる', async () => {
+      const ai = choosing(['home', 'after']);
+      const { deps } = setup({
+        interpret: intent({ stops: [AFTER] }),
+        revise: NOTHING,
+        decide: ai.decide,
+      });
+      const first = await startPlan(deps, context(), INPUT);
+      expect(first.draft.stops[0]).toMatchObject({ anchor: 'home' });
+      const revised = await revisePlan(deps, context(), saved(first), {
+        instruction: 'スーパーは東京駅の近くにして',
+      });
+      expect(anchorsOf(ai.seen[1])).toEqual(['e1']);
+      expect(revised.draft.stops[0]).toMatchObject({ near: 'e1', anchor: 'e1', when: 'after' });
+      expect(revised.assumptions).toContain(
+        '「スーパー」は、ご指定のとおり、「待ち合わせ」の近くの店にしました',
+      );
+    });
+
+    it('指定の地点に店が無ければ、絞らずに計画し、注意を出す（前提の文は出さない）。項目の削除の作り直しでも、注意を出す', async () => {
+      const ai = choosing(['e1', 'after']);
+      const { deps } = setup(
+        {
+          interpret: intent({
+            stops: [AFTER, { ...AFTER, category: 'drugstore', items: [] }],
+          }),
+          decide: ai.decide,
+        },
+        {
+          stores: ({ near = HOME, query }) =>
+            near.lat === HOME.lat && query === 'スーパー' ? [] : undefined,
+        },
+      );
+      const outcome = await startPlan(deps, context(), TEXT);
+      expect(outcome.status).toBe('completed');
+      expect(outcome.draft.stops[0]).toMatchObject({
+        near: 'home',
+        anchor: 'e1',
+        nearNote: MISSED,
+      });
+      expect(outcome.warnings).toEqual([MISSED]);
+      expect(outcome.assumptions).not.toContain(SAID);
+      const removed = await removeItem(deps, context(), saved(outcome), 's3');
+      expect(removed.warnings).toEqual([MISSED]);
+    });
+
+    it('前後の指定の向きで寄れる店が、指定の地点に無ければ、向きを守り、場所はあきらめて注意を出す', async () => {
+      const ai = choosing(['home', 'before']);
+      const { deps } = setup(
+        { interpret: intent({ stops: [AFTER] }), decide: ai.decide },
+        {
+          // 自宅の近くの店は、朝だけ（用事の後には閉まっている）
+          stores: ({ near = HOME }) =>
+            near.lat === HOME.lat
+              ? [
+                  {
+                    placeId: 'p-morning',
+                    name: '朝だけの店',
+                    location: { lat: HOME.lat + 0.001, lng: HOME.lng },
+                    openingPeriods: [{ open: at('08:00'), close: at('13:00') }],
+                  },
+                ]
+              : undefined,
+        },
+      );
+      const outcome = await startPlan(deps, context(), TEXT);
+      expect(outcome.draft.stops[0]).toMatchObject({ near: 'home', anchor: 'e1', when: 'after' });
+      expect(outcome.warnings).toEqual([MISSED]);
+      expect(outcome.assumptions).not.toContain(SAID);
+    });
+
+    it('ポイント優先で、用事の近くにだけ対象の店があっても、指定の地点の店にする', async () => {
+      const ai = choosing(['e1', 'after']);
+      const { deps } = setup(
+        { interpret: intent({ stops: [AFTER] }), decide: ai.decide },
+        {
+          stores: ({ near = HOME }) => [
+            {
+              placeId: `p-${near.lat}`,
+              name: near.lat === HOME.lat ? 'サンプルスーパー自宅前店' : 'イオン 駅前店',
+              location: { lat: near.lat + 0.001, lng: near.lng },
+              openingPeriods: allDay,
+            },
+          ],
+        },
+      );
+      const ctx = context({ programs: ['waon'] });
+      ctx.user = { ...ctx.user, priorityCondition: 'points' };
+      const outcome = await startPlan(deps, ctx, TEXT);
+      expect(anchorsOf(ai.seen[0])).toEqual(['home']);
+      expect(stopover(outcome)).toBe('サンプルスーパー自宅前店');
+      expect(outcome.warnings).toEqual([]);
+      // 指定が無ければ、ポイントの対象の店（用事の近く）だけになる
+      const plain = choosing(['home', 'after']);
+      const other = setup(
+        { interpret: intent({ stops: [AFTER] }), decide: plain.decide },
+        {
+          stores: ({ near = HOME }) => [
+            {
+              placeId: `p-${near.lat}`,
+              name: near.lat === HOME.lat ? 'サンプルスーパー自宅前店' : 'イオン 駅前店',
+              location: { lat: near.lat + 0.001, lng: near.lng },
+              openingPeriods: allDay,
+            },
+          ],
+        },
+      );
+      await startPlan(other.deps, ctx, INPUT);
+      expect(anchorsOf(plain.seen[0])).toEqual(['e1']);
+    });
+
+    it('生鮮品に、最初の用事の近くの指定：指定を優先し、生鮮品の注意を出す', async () => {
+      const ai = choosing(['e3', 'after']);
+      const { deps } = setup(
+        {
+          interpret: intent(),
+          revise: intent({ errands: [dentist], stops: [] }),
+          decide: ai.decide,
+        },
+        { places: shibuya },
+      );
+      // 用事が 1 件のとき：東京駅（最後の用事）の後なので、生鮮品の決まりにも合う
+      const first = await startPlan(
+        deps,
+        context(),
+        '東京駅に13時に待ち合わせ。東京駅の近くのスーパーでカレーの食材を買う',
+      );
+      expect(first.draft.stops[0]).toMatchObject({ near: 'e1', anchor: 'e1', when: 'after' });
+      expect(first.warnings).toEqual([]);
+      // 用事を足すと、東京駅は最初の用事になる（帰宅の近くではない）。指定を優先する
+      const revised = await revisePlan(deps, context(), saved(first), {
+        instruction: '16時に渋谷駅で歯医者',
+      });
+      expect(revised.status).toBe('completed');
+      expect(anchorsOf(ai.seen[1])).toEqual(['e1']);
+      expect(revised.draft.stops[0]).toMatchObject({ near: 'e1', anchor: 'e1' });
+      expect(revised.warnings).toEqual([
+        '「スーパー」は、ご指定のとおり「待ち合わせ」の近くで寄る計画です（生鮮品にご注意ください）',
+      ]);
+    });
+
+    it('指定の用事が外れたら、指定は使わない（値は残す）', async () => {
+      const ai = choosing(['home', 'after']);
+      const { deps } = setup({
+        interpret: intent({ stops: [AFTER] }),
+        revise: intent({
+          errands: [errand({ title: '打ち合わせ', place: '渋谷駅' })],
+          stops: [],
+          removedIds: ['e1'],
+        }),
+        decide: ai.decide,
+      });
+      const first = await startPlan(
+        deps,
+        context(),
+        '東京駅に13時に待ち合わせ。帰りに東京駅の近くのスーパーに寄る',
+      );
+      expect(first.draft.stops[0]).toMatchObject({ near: 'e1', anchor: 'e1' });
+      const revised = await revisePlan(deps, context(), saved(first), {
+        instruction: '待ち合わせはやめて、13時に渋谷駅で打ち合わせ',
+      });
+      expect(revised.status).toBe('completed');
+      expect(anchorsOf(ai.seen[1])).toEqual(['home', 'e3']);
+      expect(revised.draft.stops[0]).toMatchObject({ near: 'e1', anchor: 'home' });
+      expect(revised.warnings).toEqual([]);
     });
   });
 });
