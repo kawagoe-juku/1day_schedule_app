@@ -715,19 +715,23 @@ async function advance(
     const missedTargets = new Set<string>();
     const atPlace = new Set<string>();
     const missedPlaces = new Set<string>();
-    // 場所の指定の否定（この修正で否定された地点）：その地点の候補を外して選ばせる。外すと 0 件になるなら、
+    // 場所の指定の否定（この修正で否定された地点）：その地点の候補を外して選ばせる。外すと 0 件になる・
+    // 前後の指定の向きで寄れる候補が残らないなら、
     // 外さずに注意を出す。前の置き場所が否定された地点でも、残りに同じ地点の候補が無いので、引き継ぎは掛からない
     const avoided = new Set<string>();
     const stuck = new Map<string, string>();
     for (const stop of stops) {
       const every = found.candidates.filter((c) => c.stopId === stop.id);
       const denied = keep?.avoid?.get(stop.id);
-      const away =
-        denied !== undefined && (denied === 'home' || denied === first?.id || denied === last?.id)
-          ? every.filter((c) => c.anchor !== denied)
-          : every;
-      if (away.length < every.length && away.length > 0) avoided.add(stop.id);
-      else if (away.length === 0 && every.length > 0) stuck.set(stop.id, denied!);
+      const valid =
+        denied !== undefined && (denied === 'home' || denied === first?.id || denied === last?.id);
+      const rest = valid ? every.filter((c) => c.anchor !== denied) : every;
+      // 外したあとに、前後の指定の向きで寄れる候補が残らないなら、外さない（向きを先に守る）
+      const fits = (list: typeof every) =>
+        list.length > 0 && (!stop.timing || list.some((c) => c.when.includes(stop.timing!)));
+      const away = !valid || fits(rest) || !fits(every) ? rest : [];
+      if (valid && away.length > 0 && away.length < every.length) avoided.add(stop.id);
+      else if (valid && away.length === 0 && every.length > 0) stuck.set(stop.id, denied!);
       const all = away.length > 0 ? away : every;
       const place = placeOf(stop);
       const here = place

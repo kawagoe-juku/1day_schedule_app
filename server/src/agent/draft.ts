@@ -1007,7 +1007,8 @@ const WORD_CHAR = /[\p{Script=Han}\p{Script=Katakana}ーA-Za-z0-9]/u;
  * 名前＝選ばれている立寄りの、チェーン名／探す言葉／種類の呼び名／言い換え。節＝「、」「。」改行で区切った 1 かたまり
  * - F1：言い回し＋「の／にある」＋すぐ名前（「家の近くの花屋にして」「池袋の花屋にして」「家から近いドラッグストア」）
  * - F3：言い回し＋「で」＋すぐ名前（「家の近くでスーパーに寄る」）
- *   F1・F3 は、名前のあとが、節の終わり／「に・へ・で・がいい・を追加・だけ」のときだけ（「は・と・や」が続けば、読まない）
+ *   F1・F3 は、名前のあとが、節の終わり／立寄り・店の変更の言い方（「に寄る」「で買う」「にして」「がいい」）のときだけ
+ *   （「は・と・や」、用事の場所の説明（「で待ち合わせ」）が続けば、読まない）
  * - F2：名前＋「は／を／も／だけ」＋すぐ言い回し＋指定の終わり方（「花屋は家の近くにして」）。
  *   名前の前が「（別の立寄りの名前）も／と／や」なら、読まない（「花屋も薬局も家の近くにして」）
  * - F0：名前なし。修正だけ。節が、言い回し＋指定の終わり方だけ（「家の近くにして」「家の近くの店にして」）。
@@ -1071,17 +1072,24 @@ export function placeHints(
     );
     if (hit.length === 1 && edges.has(hit[0]!.id)) found.push({ ...phrase, near: hit[0]!.id });
   }
-  // 「近く」の無い書き方（「池袋の花屋」）：用事の書かれた場所＋「の」＋立寄りの名前
+  // 「近く」の無い書き方（「池袋の花屋」）：用事の書かれた場所＋「の」＋立寄りの名前。
+  // 修正では、計画に無い店の言葉（「池袋の花屋にして」で、計画が本屋のまま）も拾い、注意の判定に渡す
+  // （拾うのは、店の言葉の決まり（shopWordsIn）に当たる言葉だけ。「池袋のカフェで打ち合わせ」は拾わない）
   for (const errand of errands) {
     const place = errand.place?.normalize('NFKC') ?? '';
     if ([...place].length < 2 || !edges.has(errand.id)) continue;
     if (errands.filter((e) => e.place?.normalize('NFKC') === place).length !== 1) continue;
     for (let at = plain.indexOf(place); at >= 0; at = plain.indexOf(place, at + 1)) {
       const end = at + place.length;
-      const named = byLength.some((name) => plain.startsWith(`の${name}`, end));
-      if (!named || (at > 0 && WORD_CHAR.test(plain[at - 1]!))) continue;
       const before = plain.slice(0, at).search(/[^、。\n,]*$/u);
       const rest = plain.slice(end).search(/[、。\n,]|$/u);
+      const next = plain[end] === 'の' ? plain.slice(end + 1, end + rest) : undefined;
+      const named =
+        next !== undefined &&
+        (byLength.some((name) => next.startsWith(name)) ||
+          (options.revision === true &&
+            shopWordsIn(next, options).some((word) => next.startsWith(word))));
+      if (!named || (at > 0 && WORD_CHAR.test(plain[at - 1]!))) continue;
       found.push({
         near: errand.id,
         start: at,
@@ -1133,9 +1141,12 @@ export function placeHints(
     const denied = denial(tail);
     if (denied === undefined || (!denied && !PLACE_END.test(tail))) continue;
     // F2：名前＋「は／を／も／だけ」＋すぐ言い回し＋指定の終わり方
-    const lead = byLength.find((name) =>
-      new RegExp(`${escapeRegExp(name)}(?:は|を|も|だけは?)$`, 'u').test(head),
-    );
+    // 名前の直前が言葉の字なら、別の店の名前の一部なので、照合しない
+    // （計画に「ローソン」だけがあるときの「ナチュラルローソンは家の近くにして」）
+    const lead = byLength.find((name) => {
+      const at = new RegExp(`${escapeRegExp(name)}(?:は|を|も|だけは?)$`, 'u').exec(head)?.index;
+      return at !== undefined && !(at > 0 && WORD_CHAR.test(head[at - 1]!));
+    });
     if (lead) {
       // 立寄りを 2 つ並べた指定（「花屋も薬局も家の近くにして」）は、読まない
       const front = head.replace(new RegExp(`${escapeRegExp(lead)}(?:は|を|も|だけは?)$`, 'u'), '');
@@ -1145,8 +1156,11 @@ export function placeHints(
       settle(oneOf(names.get(lead)!), denied, true);
       continue;
     }
-    // F0：名前なし。修正だけ。節が、言い回し＋指定の終わり方だけ
+    // F0：名前なし。修正だけ。節が、言い回し＋指定の終わり方だけ。
+    // 否定でも、節の全体が、名前なしの否定だけのとき（「家の近くではなく」「家の近くはやめてほしい」）。
+    // 否定のあとに用事の説明が続く節（「家の近くではなく東京駅で待ち合わせ」）は、何もしない
     if (!options.revision || !BARE_HEAD.test(head.trim())) continue;
+    if (denied && !DENIED_END.test(tail)) continue;
     const stop =
       touched.length === 1
         ? stops.find((s) => s.id === touched[0])
@@ -1164,8 +1178,13 @@ export function placeHints(
   return { set: of('near'), cleared: of('avoid'), unbound: [...new Set(unbound)] };
 }
 
-/** 名前のあとに続いてよいもの（F1・F3）：節の終わり／「に・へ・で・がいい・が良い・を追加・を入れ・だけ」 */
-const NAME_END = /^(?:$|に|へ|で|がいい|が良い|を追加|を入れ|だけ)/u;
+/**
+ * 名前のあとに続いてよいもの（F1・F3）：節の終わり、または、立寄り・店の変更の言い方
+ * （「に（も）寄る・行く」「にして・にする・に変更」「で買う・探す・受け取る」「で（品目）を買う」「でお願い」「がいい」「を追加」「だけ」）。
+ * 用事の場所の説明（「家の近くのスーパーで待ち合わせ」「家の近くのスーパーに13時」）は、読まない
+ */
+const NAME_END =
+  /^(?:$|(?:に|へ)も?(?:寄|立ち寄|よ[るりっ]|行|い[くきっ])|に(?:して|する|したい|します|変え|替え|変更)|で(?:[^をにでがはて]{1,12}を)?(?:買|探|受け取)|で(?:お願い|$)|がいい|が良い|を追加|を入れ|だけ)/u;
 /**
  * 指定の終わり方（F2・F0）：（「の店・のお店・のところ」）＋「にして・にする・に変えて・に替えて・に変更・がいい・が良い・
  * でお願い・で・に」＋（「ください・ほしい」など）で、節が終わる。または、言い回しで節が終わる
@@ -1177,9 +1196,17 @@ const BARE_HEAD = /^(?:やっぱり|やはり|帰りに|店は|お店は|場所�
 /** すぐ後ろの否定：「では（じゃ・で）な〜」「以外」「に（は）しな〜」「に（は）こだわらな〜」「は／を＋やめ・止め・避け・嫌・いや・なし」 */
 const DENIED_AT_ONCE =
   /^(?:の(?:お店|店|ところ))?(?:では?な[くいけ]|じゃな[くいけ]|以外|には?しな|には?こだわらな|[はを](?:やめ|止め|避け|さけ|嫌|いや|なし))/u;
+/**
+ * 名前の無い否定（F0）で、節が否定だけで終わる形：すぐ後ろの否定のあとが、ひらがなだけ
+ * （「ではなく」「じゃないほうがいい」「にはしないでください」「は避けて欲しい」）
+ */
+const DENIED_END = new RegExp(
+  `${DENIED_AT_ONCE.source}(?:[\\p{Script=Hiragana}ー]|欲し|下さ|良)*!?$`,
+  'u',
+);
 /** 同じ節のあとのほうにあれば、指定として読まない言葉（否定・取りやめ） */
 const DENIED_LATER =
-  /ない|なく|なし|ず|やめ|止め|避け|さけ|嫌|いや|不要|こだわら|別の|ほかの|他の|以外/u;
+  /ない|なく|なし|ず|ません|やめ|止め|避け|さけ|嫌|いや|不要|中止|キャンセル|取りやめ|とりやめ|取り消|こだわら|別の|ほかの|他の|以外/u;
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 

@@ -1942,6 +1942,124 @@ describe('立寄りの場所の指定（near）', () => {
       }
     });
 
+    it('PR #29 の指摘 1：「近く」の無い書き方でも、計画に無い店の言葉なら、注意を出す（店の言葉に当たるときだけ）', () => {
+      const WARN = { ...NONE, unbound: ['「友人とランチ」の近く'] };
+      expect(hints(planned('本屋'), '池袋の花屋にして')).toEqual(WARN);
+      expect(hints(planned('本屋'), '池袋の花屋にも寄る')).toEqual(WARN);
+      // 店の言葉でないもの・用事の説明・否定は、注意を出さない
+      for (const text of [
+        '池袋のカフェで打ち合わせ',
+        '池袋の駅で待ち合わせ',
+        '池袋の花屋で待ち合わせ',
+        '池袋の花屋には寄らない',
+        '東池袋の花屋にして',
+      ]) {
+        expect(hints(planned('本屋'), text), text).toEqual(NONE);
+      }
+      // 最初の生成では、拾わない
+      expect(placeHints('池袋の花屋に寄る', planned('本屋'))).toEqual(NONE);
+    });
+
+    it('PR #29 の指摘 2：名前の直前が言葉の字なら、別の店の名前なので、照合しない（「ナチュラルローソン」と「ローソン」）', () => {
+      const draft = made('12時に池袋で友人とランチ。そのあとローソンに寄る', {
+        stops: [{ ...stop('convenience'), chain: 'ローソン' }],
+      });
+      for (const text of [
+        'ナチュラルローソンは家の近くにして',
+        'ナチュラルローソンは家の近くではなく',
+        '家の近くのナチュラルローソンにして',
+        '家の近くでナチュラルローソンに寄る',
+        '池袋のナチュラルローソンにして',
+        '家の近くのローソンストア100にして',
+      ]) {
+        expect(hints(draft, text), text).toEqual(NONE);
+      }
+      expect(hints(draft, 'ローソンは家の近くにして').set).toEqual(new Map([['s2', 'home']]));
+      expect(hints(draft, '帰りのローソンは家の近くにして').set).toEqual(new Map([['s2', 'home']]));
+    });
+
+    it('PR #29 の指摘 3：名前の無い否定は、節が否定だけのとき。用事の説明が続く節は、何もしない', () => {
+      for (const text of [
+        '家の近くではなく東京駅で待ち合わせ',
+        '家の近くではなく13時に新宿で打ち合わせ',
+        '家の近くはやめて渋谷でランチ',
+        '家の近く以外の会場に変更',
+      ]) {
+        const draft = planned();
+        draft.stops[0]!.near = 'home';
+        const revised = applyRevision(draft, intent(NOTHING), text);
+        expect(revised.avoided, text).toEqual(new Map());
+        expect(revised.warnings, text).toEqual([]);
+        expect(draft.stops[0], text).toMatchObject({ near: 'home' });
+      }
+      for (const text of [
+        '家の近くではなくていいです',
+        '家の近くじゃないほうがいい',
+        '家の近くにはしないでください',
+        '家の近くは避けて欲しい',
+        '家の近く以外で',
+        'やっぱり家の近くはやめて',
+      ]) {
+        expect(hints(planned(), text), text).toEqual({
+          ...NONE,
+          cleared: new Map([['s2', 'home']]),
+        });
+      }
+    });
+
+    it('PR #29 の指摘 4：名前のあとが、用事の場所の説明なら、読まない（立寄り・店の変更の言い方のときだけ読む）', () => {
+      const one = () => made('12時に池袋で友人とランチ。帰りにスーパーに寄る', { stops: [stop()] });
+      for (const text of [
+        '13時に家の近くのスーパーで待ち合わせ',
+        '家の近くのスーパーで友人と会う',
+        '家の近くのスーパーに13時に集合',
+        '家の近くのスーパーへ迎えに行く',
+        '家の近くのスーパーでアルバイト',
+        '家の近くのスーパーで待ち合わせて牛乳を買う',
+        '池袋のスーパーで待ち合わせ',
+      ]) {
+        expect(hints(one(), text), text).toEqual(NONE);
+        expect(placeHints(text, one()), text).toEqual(NONE);
+      }
+      // 最初の生成：待ち合わせ場所の説明が、後ろの立寄りに付かない
+      const draft = made('13時に家の近くのスーパーで待ち合わせ。帰りにスーパーに寄る', {
+        errands: [errand({ title: '待ち合わせ', place: '家の近くのスーパー' })],
+        stops: [stop()],
+      });
+      expect(draft.stops[0]).not.toHaveProperty('near');
+      for (const text of [
+        '家の近くのスーパーに寄る',
+        '家の近くのスーパーにも立ち寄る',
+        '家の近くのスーパーへ行く',
+        '家の近くのスーパーで買う',
+        '家の近くのスーパーで牛乳を買う',
+        '家の近くのスーパーでカレーの食材を買いたい',
+        '家の近くのスーパーで受け取る',
+        '家の近くのスーパーにして',
+        '家の近くのスーパーに変更',
+        '家の近くのスーパーがいい',
+        '家の近くのスーパーでお願いします',
+        '家の近くのスーパーを追加',
+        '家の近くのスーパーだけ',
+        '家の近くのスーパー',
+      ]) {
+        expect(hints(one(), text).set, text).toEqual(new Map([['s2', 'home']]));
+      }
+    });
+
+    it.each([
+      '家の近くの花屋には寄りません',
+      '家の近くの花屋に寄りません',
+      '家の近くの花屋へ行きません',
+      '家の近くの花屋に寄るのは中止',
+      '家の近くの花屋に寄るのはキャンセル',
+      '家の近くの花屋に行くのは取りやめ',
+      '家の近くの花屋に寄る予定は取り消し',
+      '花屋は家の近くにしません',
+    ])('PR #29 の指摘 5：「%s」は、否定・取りやめ。指定を付けない', (text) => {
+      expect(hints(planned(), text)).toEqual(NONE);
+    });
+
     it('注意を出すのは 3 つの場合だけ：計画に無い店の言葉／同じ名前が 2 件／名前なしで立寄りが 2 件以上', () => {
       const WARN = { ...NONE, unbound: ['自宅の近く'] };
       expect(hints(planned('本屋'), '家の近くの花屋にして')).toEqual(WARN);

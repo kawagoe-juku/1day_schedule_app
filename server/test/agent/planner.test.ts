@@ -3635,6 +3635,45 @@ describe('修正では、前から入っていた立寄りの置き場所（ど�
       expect(revised.assumptions).not.toContain(SAID);
     });
 
+    it('PR #29 の指摘 6：否定された地点を外すと、前後の指定の向きで寄れる店が残らないときは、外さずに、注意を出す', async () => {
+      // 自宅の近くの店は終日。用事の近くの店は朝だけ（「後」には寄れない）
+      const ai = choosing(['home', 'after'], ['e1', 'before']);
+      const { deps } = setup(
+        { interpret: intent({ stops: [AFTER] }), revise: NOTHING, decide: ai.decide },
+        {
+          stores: ({ near = HOME }) =>
+            near.lat === HOME.lat
+              ? undefined
+              : [
+                  {
+                    placeId: 'p-morning',
+                    name: '朝だけの店 駅前',
+                    location: { lat: near.lat + 0.001, lng: near.lng },
+                    openingPeriods: [{ open: at('08:00'), close: at('13:30') }],
+                  },
+                ],
+        },
+      );
+      const first = await startPlan(deps, context(), TEXT);
+      expect(first.draft.stops[0]).toMatchObject({
+        timing: 'after',
+        anchor: 'home',
+        when: 'after',
+      });
+      const revised = await revisePlan(deps, context(), saved(first), {
+        instruction: 'スーパーは家の近くではなく',
+      });
+      expect(revised.status).toBe('completed');
+      // 「帰りに」を守る：自宅の近くの候補を残す
+      expect(anchorsOf(ai.seen[1])).toContain('home');
+      expect(revised.draft.stops[0]).toMatchObject({ anchor: 'home', when: 'after' });
+      expect(revised.draft.stops[0]).not.toHaveProperty('near');
+      expect(stopover(revised)).toBe('サンプルスーパー自宅前店');
+      expect(revised.warnings).toEqual([
+        '「スーパー」は、自宅の近く以外に寄れる店が見つからなかったため、自宅の近くで寄る計画です',
+      ]);
+    });
+
     it('レビュー L-3：どの地点にも、指定の向きで寄れる店が無いときは、注意だけを出し、「ご指定のとおり」は出さない', async () => {
       const ai = choosing(['home', 'before']);
       const { deps } = setup(
