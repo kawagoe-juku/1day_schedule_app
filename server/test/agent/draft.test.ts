@@ -1312,8 +1312,37 @@ describe('cleanAssumptions（AI が書いた仮定の文を整える）', () => 
     ).toEqual([]);
   });
 
-  it('「未設定」を含む文は、捨てる', () => {
-    expect(cleanAssumptions(['「駅」がどの駅か不明のため、場所は未設定にしました'])).toEqual([]);
+  it('内部の項目名は、項目名の書き方（小文字）のときだけ当てる。店名の英字は残す', () => {
+    const kept = [
+      '「Bus Stop」というカフェと解釈しました',
+      'Chain店のため、近くの店舗と解釈しました',
+    ];
+    expect(cleanAssumptions(kept)).toEqual(kept);
+    expect(cleanAssumptions(['stops に入れました', 'ｓｔｏｐｓに入れました'])).toEqual([]);
+  });
+
+  it('「場所」と「未設定」を含む文は、捨てる。場所のことでない「未設定」の文は、残す', () => {
+    expect(
+      cleanAssumptions([
+        '「駅」がどの駅か不明のため、場所は未設定にしました',
+        '場所は未設定にしました',
+      ]),
+    ).toEqual([]);
+    const kept = [
+      '移動手段が未設定のため、電車と仮定しました',
+      '終了時刻は未設定のため1時間と仮定しました',
+    ];
+    expect(cleanAssumptions(kept)).toEqual(kept);
+  });
+
+  it('出発地が書かれていないことを言う文は、置き換えずに残す', () => {
+    const kept = [
+      '出発地の記載がないため、自宅から出発すると仮定しました',
+      '出発地の指定がないため、自宅からと仮定しました',
+      '出発地が書かれていないため、自宅から出発すると解釈しました',
+      '出発地の指定なし。自宅から出発と仮定',
+    ];
+    expect(cleanAssumptions(kept)).toEqual(kept);
   });
 
   it('「出発地」を含む文は、決まった文に置き換える（同じ文は 1 つ）', () => {

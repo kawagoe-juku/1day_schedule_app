@@ -431,25 +431,34 @@ export function applyPatch(draft: Draft, errandId: string, patch: ErrandPatch): 
   errand.assumed = errand.assumed.filter((m) => !cleared.includes(m));
 }
 
-/** 読み取りの出力の、内部の項目名（利用者に見せる文に出てはいけない語） */
+/**
+ * 読み取りの出力の、内部の項目名（利用者に見せる文に出てはいけない語）。
+ * 項目名の書き方（小文字で始まる）のときだけ当てる（店名の「Bus Stop」「Chain店」は、当てない）
+ */
 const INTERNAL_WORD =
-  /\b(?:stops?|errands?|category|chain|timing|timingRef|departureTime|placeIsSpecific|startTime|endTime|items|removedIds|sameAs|perishable|assumptions|null)\b/i;
+  /\b(?:stops?|errands?|category|chain|timing|timingRef|departureTime|placeIsSpecific|startTime|endTime|items|removedIds|sameAs|perishable|assumptions|null)\b/;
+/** 出発地が「書かれていない」ことを言う文（「出発地の記載がないため、自宅から出発すると仮定しました」） */
+const NOT_GIVEN = /(?:ない|無い|なし|無し|ありません)/;
 /** 出発地の指定（「横浜から成田空港へ」）を、AI が仮定に書いたときの、決まった文 */
 export const ORIGIN_NOTE = '出発地の指定には対応していません。自宅から出発する計画です';
 
 /**
  * AI が読み取りで書いた仮定の文を、画面に出す前に整える（AI への指示は変えない）：
  * - 内部の項目名（stops、errands など）を含む文は捨てる（「stops に入れました」）
- * - 「未設定」を含む文は捨てる（「場所は未設定にしました」。計画ができた時点で、場所へ行く用事の場所は
- *   すべて決まっている（決まらない用事は外れる）ので、事実と合わない）
- * - 「出発地」を含む文は、決まった文に置き換える（出発は、いつも自宅。AI がこの語を書いたときだけ働く）
+ * - 「場所」と「未設定」を含む文は捨てる（「場所は未設定にしました」。計画ができた時点で、場所へ行く用事の場所は
+ *   すべて決まっている（決まらない用事は外れる）ので、事実と合わない）。場所のことでない文
+ *   （「移動手段が未設定のため、電車と仮定しました」）は、残す
+ * - 「出発地」を含む文は、決まった文に置き換える（出発は、いつも自宅。AI がこの語を書いたときだけ働く）。
+ *   出発地が書かれていないことを言う文（「記載がない」「指定がない」「書かれていない」「なし」）は、
+ *   利用者が出発地を指定していないので、置き換えずに残す
  * ほかの文は、そのまま残す。同じ文は 1 つにまとめる
  */
 export function cleanAssumptions(texts: readonly string[]): string[] {
   const cleaned = texts.flatMap((text) => {
     const plain = text.normalize('NFKC');
-    if (INTERNAL_WORD.test(plain) || plain.includes('未設定')) return [];
-    return [plain.includes('出発地') ? ORIGIN_NOTE : text];
+    if (INTERNAL_WORD.test(plain)) return [];
+    if (plain.includes('未設定') && plain.includes('場所')) return [];
+    return [plain.includes('出発地') && !NOT_GIVEN.test(plain) ? ORIGIN_NOTE : text];
   });
   return [...new Set(cleaned)];
 }
