@@ -1512,7 +1512,7 @@ describe('revisePlan（修正）', () => {
   });
 
   it('何も残らない修正・計画と関係のない指示は 400', async () => {
-    // 「今日の外出は中止」：計画を消す操作は無いので、そのままにするよう案内する
+    // 「今日の外出は中止」：修正ではできないので、画面の「計画を削除」を案内する
     await expect(
       revise({ errands: [], stops: [], removedIds: ['e1', 's2'] }),
     ).rejects.toMatchObject({
@@ -1521,7 +1521,7 @@ describe('revisePlan（修正）', () => {
         {
           field: 'instruction',
           message:
-            '外出を中止する場合、計画の修正は要りません。この計画は使わずに、そのままにしてください',
+            '用事・立寄りがすべて無くなる修正はできません。外出を中止する場合は、「計画を削除」を押してください',
         },
       ],
     });
@@ -1671,10 +1671,16 @@ describe('removeItem（項目の削除）', () => {
 
   it('出発・移動・帰宅の項目と、何も残らなくなる削除は 409（NOT_DELETABLE）', async () => {
     const { deps, plan } = await completed({ interpret: intent({ stops: [] }) });
-    for (const sourceId of [null, 'e1']) {
+    for (const [sourceId, message] of [
+      [null, '出発・移動・帰宅の項目は削除できません'],
+      [
+        'e1',
+        '最後の用事・立寄りは削除できません。外出を中止する場合は、「計画を削除」を押してください',
+      ],
+    ] as const) {
       await expect(removeItem(deps, context(), plan, sourceId)).rejects.toMatchObject({
         statusCode: 409,
-        details: [{ field: 'NOT_DELETABLE' }],
+        details: [{ field: 'NOT_DELETABLE', message }],
       });
     }
   });

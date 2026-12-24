@@ -273,6 +273,12 @@ export interface Revision {
 }
 type Completed = Pick<Plan, 'draft' | 'clarificationCount' | 'inputText'>;
 
+/** 用事・立寄りが 0 件になるときの文。「計画を削除」は、行動計画結果画面のボタンの名前 */
+export const NO_ITEMS_REVISION =
+  '用事・立寄りがすべて無くなる修正はできません。外出を中止する場合は、「計画を削除」を押してください';
+export const LAST_ITEM_DELETION =
+  '最後の用事・立寄りは削除できません。外出を中止する場合は、「計画を削除」を押してください';
+
 /** 修正：修正指示を読み取り（AI①）、下書きに反映して作り直す。計画が完成しなければ、何も変えない */
 export async function revisePlan(
   deps: PlannerDeps,
@@ -332,12 +338,9 @@ export async function revisePlan(
     revised.warnings.push('対象日は変更できません。日付はそのままで作り直しました');
   }
   if (selectedErrands(draft).length + selectedStops(draft).length === 0) {
-    // 「今日の外出は中止」のように、すべてを取りやめる修正。計画そのものを消す操作は、API にも画面にも無いので、
-    // 「残してください」ではなく、できること（そのままにする）を案内する
-    throw invalid(
-      'instruction',
-      '外出を中止する場合、計画の修正は要りません。この計画は使わずに、そのままにしてください',
-    );
+    // 「今日の外出は中止」「全部やめる」のように、すべてを取りやめる修正。修正ではできないので、
+    // 画面の「計画を削除」（DELETE /agent/plans/{planId}）を案内する
+    throw invalid('instruction', NO_ITEMS_REVISION);
   }
   const sessions: Session[] = [
     {
@@ -395,7 +398,7 @@ export async function removeItem(
   removeFromDraft(draft, new Set([sourceId]));
   refuseStarted(draft, started, now);
   if (selectedErrands(draft).length + selectedStops(draft).length === 0) {
-    throw refuse('用事も立寄りも残らなくなる項目は削除できません');
+    throw refuse(LAST_ITEM_DELETION);
   }
   // 用事が変わらなければ（立寄りの削除で、設定の変更で落ちた予定も無い）、店を選び直さない
   const mode = JSON.stringify(draft.errands) === before ? 'reuse' : 'assume';
