@@ -476,6 +476,18 @@ export const assumptionsOf = (draft: Draft): string[] => [
         ? [`「${e.title}」の場所は「${e.spot.name}」の中心付近として計画しました`]
         : [],
     ),
+    // 店の種類の一覧に無い店を、書かれた言葉で探して入れた（種類で絞っていないので、思った店と違うことがある）。
+    // 品目で探したときは、品目を出さない（どの立寄りかは、入れた店の名前で分かるようにする）
+    ...selectedStops(draft).flatMap((s) => {
+      const store = s.options?.[0];
+      if (!store || s.chain || s.category !== 'other') return [];
+      if (s.word) return [`「${s.word}」は、近くの店を探して計画に入れました`];
+      return s.itemAt
+        ? [
+            `種類の決まらない買い物は、書かれた言葉で近くの店を探して、「${store.name}」を計画に入れました`,
+          ]
+        : [];
+    }),
   ]),
 ];
 

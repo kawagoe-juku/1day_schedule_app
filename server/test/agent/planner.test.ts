@@ -2647,6 +2647,8 @@ describe('一覧に無い店（other・チェーン名なし）を、書かれ�
       .map((i) => (i.itemType === 'stopover' ? `立寄り:${i.title}` : i.title));
     expect(kinds).toEqual(['自宅を出発', 'ランチ', '立寄り:みどり書店', '帰宅']);
     expect(outcome.warnings).toEqual([]);
+    // 言葉で探して入れたことを、仮定として知らせる
+    expect(outcome.assumptions).toContain('「本屋」は、近くの店を探して計画に入れました');
     // 判断（AI②）に渡すデータに、取り出した言葉は入れない
     const sent = calls.find((c) => c.operation === 'decide')?.data as { stops: unknown[] };
     expect(JSON.stringify(sent.stops)).not.toContain('本屋');
@@ -2671,6 +2673,8 @@ describe('一覧に無い店（other・チェーン名なし）を、書かれ�
         '寄れる店が見つからなかったため、「本屋」への立寄りを外しました',
       ]);
       expect(outcome.composed?.items.some((i) => i.itemType === 'stopover')).toBe(false);
+      // 外した立寄りには、「計画に入れました」の文を出さない
+      expect(outcome.assumptions.join()).not.toContain('計画に入れました');
     }
   });
 
@@ -2685,6 +2689,11 @@ describe('一覧に無い店（other・チェーン名なし）を、書かれ�
     expect(outcome.composed?.items.find((i) => i.itemType === 'stopover')?.title).toBe(
       '洋菓子みどり',
     );
+    // 仮定の文には、品目を出さない（どの立寄りかは、入れた店の名前で分かる）
+    expect(outcome.assumptions).toContain(
+      '種類の決まらない買い物は、書かれた言葉で近くの店を探して、「洋菓子みどり」を計画に入れました',
+    );
+    expect(JSON.stringify([outcome.assumptions, outcome.warnings])).not.toContain('甘いもの');
     // 品目の文字は、下書き（保存するもの）に入れない。入力文の中の位置だけを持つ
     expect(JSON.stringify(outcome.draft)).not.toContain('甘いもの');
     expect(outcome.draft.stops[0]).toMatchObject({ itemAt: { start: 2, length: 4 } });
