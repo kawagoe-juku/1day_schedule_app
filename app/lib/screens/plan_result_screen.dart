@@ -147,6 +147,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
     final router = GoRouter.of(context);
     final plans = _plans;
     final purchaseItems = ref.read(purchaseItemsProvider);
+    final container = ProviderScope.containerOf(context, listen: false);
     final failure = await _requestPlanDeletion(plans, planId);
     if (failure != null) {
       if (!mounted) return;
@@ -161,7 +162,11 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
     purchaseItems.remove(planId);
     await PlanStore.forget(planId);
     // ホームへの移動と知らせは、この画面が残っているときだけ
-    if (!mounted) return;
+    if (!mounted) {
+      // 送信中に画面を離れ、同じ計画を開き直していたら、その画面に消した計画が残る。取り直させる
+      container.invalidate(planProvider(planId));
+      return;
+    }
     // 計画は取り直さない（「計画が見つかりません」を出さずに、先にホームへ移る）
     router.go(AppRoutes.home);
     messenger.showSnackBar(const SnackBar(content: Text('計画を削除しました')));
@@ -169,9 +174,12 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
 
   /// 計画の削除を送る。消えたら null、消えていなければ失敗を返す。
   ///
-  /// 応答が「対象がない」（404・403）のときは、すでに消えているのか、削除が届いていないのか
-  /// （古いサーバ・途中の経路が返した 404・403）が分からない。計画を 1 回取り直して、
-  /// それも「対象がない」なら消えたものとして扱い、計画が返ってきたら失敗にする。
+  /// 応答が 404 のときは、すでに消えているのか、削除が届いていないのか（削除のルートが無い
+  /// 古いサーバ）が分からない。計画を 1 回取り直して、それもサーバの 404 なら消えたものとして扱い、
+  /// 計画が返ってきたら失敗にする。
+  ///
+  /// 「消えた」と見なすのは、サーバが返した 404（[_isServerNotFound]）だけ。途中の経路
+  /// （ALB の固定応答・CloudFront）の 404・403 は、サーバに届いていないので、失敗にする。
   static Future<ApiException?> _requestPlanDeletion(
     PlansClient plans,
     int planId,
@@ -198,6 +206,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
     } on Object catch (error) {
       final failure = ApiException.from(error);
       if (failure.kind != ApiErrorKind.notFound) return failure;
+      if (!_isServerNotFound(failure)) return _notReached;
     }
     try {
       await limited(
@@ -209,9 +218,23 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
       );
     } on Object catch (error) {
       final failure = ApiException.from(error);
-      return failure.kind == ApiErrorKind.notFound ? null : failure;
+      if (failure.kind != ApiErrorKind.notFound) return failure;
+      return _isServerNotFound(failure) ? null : _notReached;
     }
   }
+
+  /// サーバが返した 404 か。サーバのエラーには、必ず `requestId` が付く。
+  /// 途中の経路（ALB の固定応答など）の 404・403 には付かない。
+  static bool _isServerNotFound(ApiException failure) =>
+      failure.kind == ApiErrorKind.notFound &&
+      failure.statusCode == 404 &&
+      failure.requestId != null;
+
+  /// サーバに届かなかった「対象がない」（途中の経路の 404・403）。消えたかどうかは分からない
+  static const _notReached = ApiException(
+    kind: ApiErrorKind.server,
+    message: ApiException.unexpectedMessage,
+  );
 
   /// 修正・削除を送り、応答の計画に差し替える。失敗したら、計画はそのままにしてエラーを出す。
   Future<void> _send(
