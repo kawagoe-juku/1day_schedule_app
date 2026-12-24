@@ -1516,6 +1516,42 @@ describe('reconcile（設定の変更での見直し）', () => {
 });
 
 describe('applyRevision（修正の反映）', () => {
+  describe('立寄りの置き場所（anchor・when）の引き継ぎ', () => {
+    /** 完成した計画の下書き：用事 e1、立寄り s2（用事 e1 の後に、用事の近くで寄る） */
+    const placed = (overrides: Record<string, unknown> = {}) => {
+      const draft = draftOf(intent({ stops: [{ ...stop(), timing: 'after' }] }));
+      Object.assign(draft.stops[0]!, {
+        timingErrandId: 'e1',
+        anchor: 'e1',
+        when: 'after',
+        ...overrides,
+      });
+      return draft;
+    };
+    const flower = (overrides: Record<string, unknown> = {}) => ({
+      ...stop('other'),
+      items: [],
+      ...overrides,
+    });
+
+    it('書き換えた立寄り：前後の指定が変わらなければ、置き場所を残す。変わったら、消す', () => {
+      const same = placed();
+      applyRevision(same, intent({ errands: [], stops: [flower({ id: 's2' })] }));
+      expect(same.stops[0]).toMatchObject({ category: 'other', anchor: 'e1', when: 'after' });
+      // AI が同じ前後を返しても、変わっていない
+      applyRevision(same, intent({ errands: [], stops: [flower({ id: 's2', timing: 'after' })] }));
+      expect(same.stops[0]).toMatchObject({ anchor: 'e1', when: 'after' });
+      const turned = placed();
+      applyRevision(
+        turned,
+        intent({ errands: [], stops: [flower({ id: 's2', timing: 'before' })] }),
+      );
+      expect(turned.stops[0]).toMatchObject({ timing: 'before' });
+      expect(turned.stops[0]).not.toHaveProperty('anchor');
+      expect(turned.stops[0]).not.toHaveProperty('when');
+    });
+  });
+
   it('移動手段が null で返ってきたら、いまの手段のままにする', () => {
     const draft = draftOf(intent({ mode: 'car', stops: [] }));
     applyRevision(draft, intent({ mode: null, errands: [], stops: [] }));

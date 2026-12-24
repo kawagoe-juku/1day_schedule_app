@@ -57,6 +57,7 @@ import {
   hhmm,
   type Draft,
   type DraftErrand,
+  type DraftStop,
   type SelectionAnswer,
 } from './draft.js';
 import {
@@ -332,6 +333,9 @@ export async function revisePlan(
     ),
   );
   if (intent.rejected) throw invalid('instruction', '計画の修正の内容を入力してください');
+  // 修正の前の、場所へ行く用事の最初と最後（立寄りの置き場所を引き継げるかを、あとで確かめる）
+  const visitsBefore = selectedErrands(draft).filter((e) => e.at === 'place' && e.spot);
+  const keep = { firstId: visitsBefore[0]?.id, lastId: visitsBefore.at(-1)?.id };
   const revised = applyRevision(draft, intent, request.instruction, plan.inputText);
   refuseStarted(draft, started, now);
   if (intent.date && intent.date !== date) {
@@ -358,6 +362,7 @@ export async function revisePlan(
     text,
     sessions,
     'assume',
+    keep,
   );
   if (outcome.status !== 'completed') {
     throw invalid('instruction', outcome.warnings.at(-1) ?? '計画を作れませんでした');
@@ -448,6 +453,11 @@ async function advance(
   inputText: string,
   sessions: Session[],
   mode: 'ask' | 'assume' | 'reuse' = 'ask',
+  /**
+   * 修正（revise）のときだけ渡す：修正の前の、場所へ行く用事の最初と最後の ID。
+   * 渡すと、前から計画に入っていた立寄りを、前と同じ置き場所の候補に絞る（下の「置き場所を引き継ぐ」）
+   */
+  keep?: { firstId?: string; lastId?: string },
 ): Promise<Outcome> {
   const now = deps.now();
   const home = ctx.home;
@@ -651,6 +661,28 @@ async function advance(
       programs: ctx.programs,
       pointsFirst: priority === 'points',
     });
+    /**
+     * 前の置き場所（anchor・when）を引き継いでよい立寄りか。
+     * - 修正である（keep がある）。前の置き場所がある（この修正で前後の指定が変わった立寄りは、
+     *   applyRevision が置き場所を消している）
+     * - 前の置き方が、いまの前後の指定と合っている（前に指定どおりに置けなかった立寄りは、選び直す）
+     * - 前の地点が、いまも同じ役割の地点である：自宅、または、修正の前も後も最初（最後）の用事。
+     *   用事が外れた・順番が変わったら、引き継がない
+     * - 前後の指定が無い生鮮品は、前の置き場所が帰宅の近く（自宅か最後の用事の、後）のときだけ
+     *   （生鮮品の決まりを先に守る）
+     */
+    const keepsPlace = (stop: DraftStop): boolean => {
+      const { anchor, when } = stop;
+      if (!keep || !anchor || !when) return false;
+      if (stop.timing && stop.timing !== when) return false;
+      const edge = anchor === first?.id || anchor === last?.id;
+      const same =
+        (anchor === first?.id) === (anchor === keep.firstId) &&
+        (anchor === last?.id) === (anchor === keep.lastId);
+      if (anchor !== 'home' && !(edge && same)) return false;
+      const late = (anchor === 'home' || anchor === last?.id) && when === 'after';
+      return !(stop.perishable && !stop.timing && last !== undefined && !late);
+    };
     // 立寄りごとの候補。前後の指定が用事を指していれば、その用事のすぐ前後に置ける候補だけに絞る
     // （AI は、絞った中から店を選ぶだけ）。そこに寄れる店が無ければ、絞らずに、あとで注意を出す
     const offered = new Map<string, typeof found.candidates>();
@@ -669,7 +701,15 @@ async function advance(
             })
           : [];
       if (target && near.length === 0 && all.length > 0) missedTargets.add(stop.id);
-      offered.set(stop.id, near.length > 0 ? near : all);
+      const pool = near.length > 0 ? near : all;
+      // 置き場所を引き継ぐ（修正のときだけ）：前から計画に入っていた立寄りは、前と同じ置き場所
+      // （どの地点の近くか・前後）に寄れる候補があれば、その中からだけ選ばせる（店は、選び直す）。
+      // 修正のたびに、判断（AI②）が別の地点（自宅の近く ⇔ 用事の近く）を選び直さないようにする。
+      // 同じ置き場所に候補が無ければ、絞らない（いままでどおり）
+      const same = keepsPlace(stop)
+        ? pool.filter((c) => c.anchor === stop.anchor && c.when.includes(stop.when!))
+        : [];
+      offered.set(stop.id, same.length > 0 ? same : pool);
     }
     const shown = stops.flatMap((stop) => offered.get(stop.id) ?? []);
 

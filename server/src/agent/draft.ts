@@ -582,6 +582,8 @@ export function applyRevision(
     const turned =
       existing?.timing !== undefined && s.timing !== null && s.timing !== existing.timing;
     if (existing && turned && !timingErrandId) delete existing.timingErrandId;
+    // この修正で前後の指定（向き・指す用事）が変わるか。変わったら、前の置き場所は引き継がない
+    const placed = existing && [existing.timing, existing.timingErrandId].join();
     const stop: DraftStop = existing
       ? Object.assign(existing, values)
       : { id: `s${draft.nextId++}`, ...values, selected: true };
@@ -606,6 +608,10 @@ export function applyRevision(
     }
     // 前後の指定が無い立寄りに、指す用事だけを持たせない
     if (!stop.timing) delete stop.timingErrandId;
+    if (existing && placed !== [stop.timing, stop.timingErrandId].join()) {
+      delete stop.anchor;
+      delete stop.when;
+    }
     return stop.id;
   });
   draft.mode = intent.mode ?? draft.mode;
