@@ -845,6 +845,39 @@ describe('DELETE /agent/plans/{planId}（計画の削除）', () => {
     expect(response.statusCode).toBe(204);
   });
 
+  it('修正の途中で計画が消されたら、修正は 409（CONCURRENT_UPDATE）。計画は生き返らず、生成回数も増えない', async () => {
+    // 修正の読み取り（AI）の最中に、同じ利用者が計画を削除した、という順番にする
+    const { ai } = fakeAi({
+      revise: intent({ errands: [errand({ startTime: '14:00', endTime: '15:00' })], stops: [] }),
+    });
+    let planId = 0;
+    let deletion: number | undefined;
+    const { post, call, get, repos } = await setup(
+      {},
+      {
+        ai: {
+          async callTool(request) {
+            if (request.operation === 'revise') {
+              deletion = (await call('DELETE', `${planId}`)).statusCode;
+            }
+            return ai.callTool(request);
+          },
+        },
+      },
+    );
+    const first = (await post()).json();
+    planId = first.id;
+    const response = await call('POST', `${planId}/revise`, { instruction: '14時からにする' });
+    expect(deletion).toBe(204);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.details[0].field).toBe('CONCURRENT_UPDATE');
+    expect(await plansOf()).toHaveLength(0);
+    expect(await repos.planItems.listByPlan(planId)).toHaveLength(0);
+    expect(await repos.slotEvaluations.listByPlan(planId)).toHaveLength(0);
+    expect((await get(planId)).statusCode).toBe(404);
+    expect(await repos.generationQuotas.getUsedCount(U1, TODAY)).toBe(1);
+  });
+
   it('最後の用事の削除・0 件になる修正は断り、「計画を削除」を案内する。そのあと計画を消せる', async () => {
     const { post, call } = await setup({
       interpret: intent({ stops: [] }),

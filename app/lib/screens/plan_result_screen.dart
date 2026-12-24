@@ -62,6 +62,9 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
   ApiException? _failure;
   VoidCallback? _retry;
 
+  /// [_failure] の文の前に添える言葉（計画の削除の失敗のとき。再試行が何をやり直すのかを示す）
+  String _failureLead = '';
+
   PlansClient get _plans => ref.read(apiProvider).plans;
 
   @override
@@ -122,7 +125,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
   }
 
   /// 計画そのものを削除する。確認のあと送り、成功したらホームへ戻る。
-  /// すでに消えている計画（404）も、成功と同じに扱う。失敗したら、計画はそのままにしてエラーを出す。
+  /// すでに消えている計画（取り直しても無い）も、成功と同じに扱う。失敗したら、計画はそのままにしてエラーを出す。
   Future<void> _confirmDeletePlan(Plan plan) async {
     final ok = await confirmDialog(context, 'この計画を削除しますか？ 削除すると元に戻せません');
     if (!ok || !mounted) return;
@@ -135,43 +138,79 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
       _busy = true;
       _reviseError = null;
       _failure = null;
+      _failureLead = '計画を削除できませんでした。';
       _retry = () => _deletePlan(planId);
     });
-    // ホームへ移ったあとに知らせを出すので、先に取っておく
+    // 応答の前に画面を離れても続けられるよう、必要なものを先に取っておく
+    // （画面が無くなったあとは、ref も context も使えない）
     final messenger = ScaffoldMessenger.of(context);
     final router = GoRouter.of(context);
-    try {
-      final token = CancelToken();
-      await _plans
-          .deletePlan(planId: planId, cancelToken: token)
-          .timeout(
-            planRequestTimeout,
-            onTimeout: () {
-              token.cancel();
-              throw const ApiException(
-                kind: ApiErrorKind.timeout,
-                message: ApiException.timeoutMessage,
-              );
-            },
-          );
-    } on Object catch (error) {
-      final failure = ApiException.from(error);
-      if (failure.kind != ApiErrorKind.notFound) {
-        if (!mounted) return;
-        setState(() {
-          _busy = false;
-          // ログイン切れは、共通の仕組みがログイン画面へ送る
-          if (failure.kind != ApiErrorKind.unauthorized) _failure = failure;
-        });
-        return;
-      }
+    final plans = _plans;
+    final purchaseItems = ref.read(purchaseItemsProvider);
+    final failure = await _requestPlanDeletion(plans, planId);
+    if (failure != null) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        // ログイン切れは、共通の仕組みがログイン画面へ送る
+        if (failure.kind != ApiErrorKind.unauthorized) _failure = failure;
+      });
+      return;
     }
-    // ブラウザに残した覚え書き（買う品目・確認の途中の計画 ID）も消す
-    ref.read(purchaseItemsProvider).remove(planId);
+    // ブラウザに残した覚え書き（買う品目・確認の途中の計画 ID）も消す。画面を離れていても消す
+    purchaseItems.remove(planId);
     await PlanStore.forget(planId);
+    // ホームへの移動と知らせは、この画面が残っているときだけ
+    if (!mounted) return;
     // 計画は取り直さない（「計画が見つかりません」を出さずに、先にホームへ移る）
     router.go(AppRoutes.home);
     messenger.showSnackBar(const SnackBar(content: Text('計画を削除しました')));
+  }
+
+  /// 計画の削除を送る。消えたら null、消えていなければ失敗を返す。
+  ///
+  /// 応答が「対象がない」（404・403）のときは、すでに消えているのか、削除が届いていないのか
+  /// （古いサーバ・途中の経路が返した 404・403）が分からない。計画を 1 回取り直して、
+  /// それも「対象がない」なら消えたものとして扱い、計画が返ってきたら失敗にする。
+  static Future<ApiException?> _requestPlanDeletion(
+    PlansClient plans,
+    int planId,
+  ) async {
+    Future<T> limited<T>(Future<T> Function(CancelToken token) call) {
+      final token = CancelToken();
+      return call(token).timeout(
+        planRequestTimeout,
+        onTimeout: () {
+          token.cancel();
+          throw const ApiException(
+            kind: ApiErrorKind.timeout,
+            message: ApiException.timeoutMessage,
+          );
+        },
+      );
+    }
+
+    try {
+      await limited(
+        (token) => plans.deletePlan(planId: planId, cancelToken: token),
+      );
+      return null;
+    } on Object catch (error) {
+      final failure = ApiException.from(error);
+      if (failure.kind != ApiErrorKind.notFound) return failure;
+    }
+    try {
+      await limited(
+        (token) => plans.getPlan(planId: planId, cancelToken: token),
+      );
+      return const ApiException(
+        kind: ApiErrorKind.server,
+        message: '計画が残っています。時間をおいて、もう一度お試しください',
+      );
+    } on Object catch (error) {
+      final failure = ApiException.from(error);
+      return failure.kind == ApiErrorKind.notFound ? null : failure;
+    }
   }
 
   /// 修正・削除を送り、応答の計画に差し替える。失敗したら、計画はそのままにしてエラーを出す。
@@ -186,6 +225,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
       _busy = true;
       _reviseError = null;
       _failure = null;
+      _failureLead = '';
       _retry = () => _send(planId, call, done: done, clearInput: clearInput);
     });
     try {
@@ -461,7 +501,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
           footer: failure == null || _busy
               ? null
               : LoadErrorView(
-                  message: failure.message,
+                  message: '$_failureLead${failure.message}',
                   onRetry: () => _retry?.call(),
                 ),
           child: TextField(

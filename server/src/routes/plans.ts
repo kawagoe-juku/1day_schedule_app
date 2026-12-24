@@ -1,5 +1,5 @@
 /**
- * 行動計画の API（/agent/plans）：生成・取得・確認への回答・修正・項目の削除と、準備のみの2本。
+ * 行動計画の API（/agent/plans）：生成・取得・確認への回答・修正・項目の削除・計画の削除と、準備のみの2本。
  * ここでは、入力の検証・回数の制限・期限・応答の形を扱う。生成の中身は agent/planner.ts。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
