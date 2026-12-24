@@ -23,7 +23,7 @@ import '../widgets/plan_timeline.dart';
 /// 地図とタイムラインの見せ方
 enum PlanView { map, balanced, list }
 
-/// 2.2.3 行動計画結果画面。地図・タイムラインを出し、自然文での修正と項目の削除ができる。
+/// 2.2.3 行動計画結果画面。地図・タイムラインを出し、自然文での修正、項目の削除、計画の削除ができる。
 class PlanResultScreen extends ConsumerStatefulWidget {
   const PlanResultScreen({super.key, required this.planId});
 
@@ -61,6 +61,9 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
   /// 通信・サーバの失敗（修正欄の下に出し、[_retry] でやり直せる）
   ApiException? _failure;
   VoidCallback? _retry;
+
+  /// [_failure] の文の前に添える言葉（計画の削除の失敗のとき。再試行が何をやり直すのかを示す）
+  String _failureLead = '';
 
   PlansClient get _plans => ref.read(apiProvider).plans;
 
@@ -121,6 +124,118 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
     );
   }
 
+  /// 計画そのものを削除する。確認のあと送り、成功したらホームへ戻る。
+  /// すでに消えている計画（取り直しても無い）も、成功と同じに扱う。失敗したら、計画はそのままにしてエラーを出す。
+  Future<void> _confirmDeletePlan(Plan plan) async {
+    final ok = await confirmDialog(context, 'この計画を削除しますか？ 削除すると元に戻せません');
+    if (!ok || !mounted) return;
+    await _deletePlan(plan.id);
+  }
+
+  Future<void> _deletePlan(int planId) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _reviseError = null;
+      _failure = null;
+      _failureLead = '計画を削除できませんでした。';
+      _retry = () => _deletePlan(planId);
+    });
+    // 応答の前に画面を離れても続けられるよう、必要なものを先に取っておく
+    // （画面が無くなったあとは、ref も context も使えない）
+    final messenger = ScaffoldMessenger.of(context);
+    final router = GoRouter.of(context);
+    final plans = _plans;
+    final purchaseItems = ref.read(purchaseItemsProvider);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final failure = await _requestPlanDeletion(plans, planId);
+    if (failure != null) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        // ログイン切れは、共通の仕組みがログイン画面へ送る
+        if (failure.kind != ApiErrorKind.unauthorized) _failure = failure;
+      });
+      return;
+    }
+    // ブラウザに残した覚え書き（買う品目・確認の途中の計画 ID）も消す。画面を離れていても消す
+    purchaseItems.remove(planId);
+    await PlanStore.forget(planId);
+    // ホームへの移動と知らせは、この画面が残っているときだけ
+    if (!mounted) {
+      // 送信中に画面を離れ、同じ計画を開き直していたら、その画面に消した計画が残る。取り直させる
+      container.invalidate(planProvider(planId));
+      return;
+    }
+    // 計画は取り直さない（「計画が見つかりません」を出さずに、先にホームへ移る）
+    router.go(AppRoutes.home);
+    messenger.showSnackBar(const SnackBar(content: Text('計画を削除しました')));
+  }
+
+  /// 計画の削除を送る。消えたら null、消えていなければ失敗を返す。
+  ///
+  /// 応答が 404 のときは、すでに消えているのか、削除が届いていないのか（削除のルートが無い
+  /// 古いサーバ）が分からない。計画を 1 回取り直して、それもサーバの 404 なら消えたものとして扱い、
+  /// 計画が返ってきたら失敗にする。
+  ///
+  /// 「消えた」と見なすのは、サーバが返した 404（[_isServerNotFound]）だけ。途中の経路
+  /// （ALB の固定応答・CloudFront）の 404・403 は、サーバに届いていないので、失敗にする。
+  static Future<ApiException?> _requestPlanDeletion(
+    PlansClient plans,
+    int planId,
+  ) async {
+    Future<T> limited<T>(Future<T> Function(CancelToken token) call) {
+      final token = CancelToken();
+      return call(token).timeout(
+        planRequestTimeout,
+        onTimeout: () {
+          token.cancel();
+          throw const ApiException(
+            kind: ApiErrorKind.timeout,
+            message: ApiException.timeoutMessage,
+          );
+        },
+      );
+    }
+
+    try {
+      await limited(
+        (token) => plans.deletePlan(planId: planId, cancelToken: token),
+      );
+      return null;
+    } on Object catch (error) {
+      final failure = ApiException.from(error);
+      if (failure.kind != ApiErrorKind.notFound) return failure;
+      if (!_isServerNotFound(failure)) return _notReached;
+    }
+    try {
+      await limited(
+        (token) => plans.getPlan(planId: planId, cancelToken: token),
+      );
+      return const ApiException(
+        kind: ApiErrorKind.server,
+        message: '計画が残っています。時間をおいて、もう一度お試しください',
+      );
+    } on Object catch (error) {
+      final failure = ApiException.from(error);
+      if (failure.kind != ApiErrorKind.notFound) return failure;
+      return _isServerNotFound(failure) ? null : _notReached;
+    }
+  }
+
+  /// サーバが返した 404 か。サーバのエラーには、必ず `requestId` が付く。
+  /// 途中の経路（ALB の固定応答など）の 404・403 には付かない。
+  static bool _isServerNotFound(ApiException failure) =>
+      failure.kind == ApiErrorKind.notFound &&
+      failure.statusCode == 404 &&
+      failure.requestId != null;
+
+  /// サーバに届かなかった「対象がない」（途中の経路の 404・403）。消えたかどうかは分からない
+  static const _notReached = ApiException(
+    kind: ApiErrorKind.server,
+    message: ApiException.unexpectedMessage,
+  );
+
   /// 修正・削除を送り、応答の計画に差し替える。失敗したら、計画はそのままにしてエラーを出す。
   Future<void> _send(
     int planId,
@@ -133,6 +248,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
       _busy = true;
       _reviseError = null;
       _failure = null;
+      _failureLead = '';
       _retry = () => _send(planId, call, done: done, clearInput: clearInput);
     });
     try {
@@ -408,7 +524,7 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
           footer: failure == null || _busy
               ? null
               : LoadErrorView(
-                  message: failure.message,
+                  message: '$_failureLead${failure.message}',
                   onRetry: () => _retry?.call(),
                 ),
           child: TextField(
@@ -430,6 +546,17 @@ class _PlanResultScreenState extends ConsumerState<PlanResultScreen> {
         const SizedBox(height: 8),
         // 延期／再計画は準備のみ（押せない状態で出す）
         const OutlinedButton(onPressed: null, child: Text('延期／再計画（準備中）')),
+        const SizedBox(height: 8),
+        // 計画の削除は、対象日を過ぎた計画でもできる
+        OutlinedButton(
+          key: const Key('plan-delete'),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: AppColors.danger,
+            side: const BorderSide(color: AppColors.danger),
+          ),
+          onPressed: _busy ? null : () => _confirmDeletePlan(plan),
+          child: const Text('計画を削除'),
+        ),
         const SizedBox(height: 8),
         Text(
           '本日の生成回数 ${quota.used}/${quota.limit}'

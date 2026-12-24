@@ -67,6 +67,14 @@ abstract final class PlanStore {
     }
   }
 
+  /// 計画 1 件分の覚え書きを消す（計画を削除したとき）。
+  /// 買う品目と、確認の途中の計画 ID（同じ計画のときだけ）。
+  static Future<void> forget(int planId) async {
+    final prefs = await _prefs();
+    await prefs.remove('$_itemsPrefix$planId');
+    if (prefs.getInt(_pendingKey) == planId) await prefs.remove(_pendingKey);
+  }
+
   static Future<void> clear() async {
     final prefs = await _prefs();
     for (final key in prefs.getKeys().toList()) {

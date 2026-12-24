@@ -10,6 +10,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../api/fake_http_adapter.dart';
 import '../helpers.dart';
 import '../plans/plan_fixtures.dart';
 
@@ -552,6 +553,321 @@ void main() {
       expect(_sent(env), hasLength(2));
       expect(bodyOf(_sent(env)[1]), bodyOf(_sent(env)[0]));
       expect(find.byKey(const Key('timeline-5')), findsNothing);
+    });
+  });
+
+  group('計画の削除', () {
+    bool isPlanDelete(RequestOptions r) =>
+        r.method == 'DELETE' && r.uri.path == _path;
+
+    testWidgets('確認で「いいえ」なら送らない', (tester) async {
+      final env = await _pump(tester);
+
+      await _tap(tester, 'plan-delete');
+      expect(find.text('この計画を削除しますか？ 削除すると元に戻せません'), findsOneWidget);
+      await tester.tap(find.text('いいえ'));
+      await tester.pumpAndSettle();
+      expect(_sent(env), isEmpty);
+      expectScreen('行動計画');
+      expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+    });
+
+    testWidgets('「はい」で DELETE を呼び、ホームへ移って知らせを出す。覚え書きを消し、計画を取り直さない', (
+      tester,
+    ) async {
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.stored['plan.purchaseItems.12'] =
+          '[{"sourceId":"s1","items":["パン"]}]';
+      env.stored['plan.purchaseItems.13'] = '[]';
+      env.stored['home.pendingPlanId'] = 12;
+      env.planHandler = (r) => isPlanDelete(r)
+          ? ResponseBody.fromString('', 204)
+          : planResponse(r, _plan());
+      await pumpApp(tester, env: env, initialLocation: '/plans/12');
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      final request = _sent(env).single;
+      expect((request.method, request.uri.path), ('DELETE', _path));
+      expectScreen('ホーム');
+      expect(find.text('計画を削除しました'), findsOneWidget);
+      expect(await PlanStore.purchaseItems(12), isNull);
+      expect(await PlanStore.purchaseItems(13), isNotNull);
+      expect(await PlanStore.pendingPlanId(), isNull);
+      // 消した計画を取り直さない（「計画が見つかりません」を出さない）
+      expect(env.planRequests.last.method, 'DELETE');
+    });
+
+    testWidgets('すでに消えている計画（削除が 404 で、取り直しても 404）は、成功と同じに扱う', (tester) async {
+      var deleted = false;
+      final env = await _pump(
+        tester,
+        handler: (r) {
+          if (isPlanDelete(r)) deleted = true;
+          return deleted ? errorResponse(404, 'NOT_FOUND', '対象が見つかりません') : null;
+        },
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      // 削除のあと、計画を 1 回取り直して確かめる
+      expect(
+        [for (final r in env.planRequests.skip(1)) r.method],
+        ['DELETE', 'GET'],
+      );
+      expectScreen('ホーム');
+      expect(find.text('計画を削除しました'), findsOneWidget);
+    });
+
+    testWidgets('削除がサーバの 404 でも、計画が残っていれば、失敗として出す（「削除しました」と出さない）', (
+      tester,
+    ) async {
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.stored['plan.purchaseItems.12'] =
+          '[{"sourceId":"s1","items":["パン"]}]';
+      // 削除のルートが無い古いサーバ（計画は残っている）
+      env.planHandler = (r) => isPlanDelete(r)
+          ? errorResponse(404, 'NOT_FOUND', '対象が見つかりません')
+          : planResponse(r, _plan());
+      await pumpApp(tester, env: env, initialLocation: '/plans/12');
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('行動計画');
+      expect(find.text('計画を削除しました'), findsNothing);
+      expect(
+        find.text('計画を削除できませんでした。計画が残っています。時間をおいて、もう一度お試しください'),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+      expect(await PlanStore.purchaseItems(12), isNotNull);
+    });
+
+    // 途中の経路（ALB の固定応答・CloudFront）の応答。サーバのエラーと違い、requestId が無い
+    final routeResponses = <String, ResponseBody Function()>{
+      'ALB の固定応答の 404': () => FakeHttpAdapter.jsonResponse(404, {
+        'error': {'code': 'NOT_FOUND', 'message': 'Not found'},
+      }),
+      '本文の無い 404': () => ResponseBody.fromString('', 404),
+      '本文の無い 403': () => ResponseBody.fromString('', 403),
+    };
+    for (final MapEntry(key: name, value: response) in routeResponses.entries) {
+      testWidgets('削除も取り直しも、サーバに届かない応答（$name）なら、失敗として出す。覚え書きは残す', (
+        tester,
+      ) async {
+        var sent = false;
+        final env = TestEnvironment()..addUser(signedIn: true);
+        env.stored['plan.purchaseItems.12'] =
+            '[{"sourceId":"s1","items":["パン"]}]';
+        env.planHandler = (r) {
+          if (isPlanDelete(r)) sent = true;
+          return sent ? response() : planResponse(r, _plan());
+        };
+        await pumpApp(tester, env: env, initialLocation: '/plans/12');
+
+        await _tap(tester, 'plan-delete');
+        await tester.tap(find.text('はい'));
+        await tester.pumpAndSettle();
+        expectScreen('行動計画');
+        expect(find.text('計画を削除しました'), findsNothing);
+        expect(find.textContaining('計画を削除できませんでした。'), findsOneWidget);
+        expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+        expect(await PlanStore.purchaseItems(12), isNotNull);
+      });
+    }
+
+    testWidgets('削除はサーバの 404、取り直しが経路の 404 なら、失敗として出す', (tester) async {
+      var sent = false;
+      await _pump(
+        tester,
+        handler: (r) {
+          if (isPlanDelete(r)) {
+            sent = true;
+            return errorResponse(404, 'NOT_FOUND', '対象が見つかりません');
+          }
+          return sent ? routeResponses.values.first() : null;
+        },
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('行動計画');
+      expect(find.text('計画を削除しました'), findsNothing);
+      expect(find.textContaining('計画を削除できませんでした。'), findsOneWidget);
+    });
+
+    testWidgets('削除が 404 で、取り直しが失敗したときも、失敗として出す', (tester) async {
+      var deleted = false;
+      await _pump(
+        tester,
+        handler: (r) {
+          if (isPlanDelete(r)) {
+            deleted = true;
+            return errorResponse(404, 'NOT_FOUND', '対象が見つかりません');
+          }
+          return deleted
+              ? errorResponse(500, 'INTERNAL_ERROR', 'サーバでエラーが発生しました')
+              : null;
+        },
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('行動計画');
+      expect(find.text('計画を削除しました'), findsNothing);
+      expect(find.textContaining('計画を削除できませんでした。'), findsOneWidget);
+    });
+
+    testWidgets('送信中に画面を離れても、覚え書きは消す。ホームへの移動と知らせは出さない', (tester) async {
+      final response = Completer<ResponseBody>();
+      final env = TestEnvironment()..addUser(signedIn: true);
+      env.stored['plan.purchaseItems.12'] =
+          '[{"sourceId":"s1","items":["パン"]}]';
+      env.planHandler = (r) =>
+          isPlanDelete(r) ? response.future : planResponse(r, _plan());
+      await pumpApp(tester, env: env, initialLocation: '/plans/12');
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pump();
+      // 応答の前に、設定の画面へ移る
+      containerOf(tester).read(routerProvider).go(AppRoutes.settings);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('plan-delete')), findsNothing);
+
+      response.complete(ResponseBody.fromString('', 204));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(await PlanStore.purchaseItems(12), isNull);
+      expect(find.byKey(const Key('plan-delete')), findsNothing);
+      expect(find.text('計画を削除しました'), findsNothing);
+    });
+
+    testWidgets('送信中に画面を離れて同じ計画を開き直していたら、削除のあとに取り直す（消した計画を残さない）', (
+      tester,
+    ) async {
+      final response = Completer<ResponseBody>();
+      var deleted = false;
+      final env = await _pump(
+        tester,
+        handler: (r) {
+          if (isPlanDelete(r)) return response.future;
+          return deleted ? errorResponse(404, 'NOT_FOUND', '対象が見つかりません') : null;
+        },
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pump();
+      // 応答の前に別の画面へ移り、同じ計画を開き直す（まだある計画が出る）
+      final router = containerOf(tester).read(routerProvider);
+      router.go(AppRoutes.settings);
+      await tester.pumpAndSettle();
+      router.go('/plans/12');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+
+      deleted = true;
+      response.complete(ResponseBody.fromString('', 204));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(env.planRequests.last.method, 'GET');
+      expect(find.byKey(const Key('timeline-3')), findsNothing);
+      expect(find.text('計画が見つかりません'), findsOneWidget);
+    });
+
+    testWidgets('削除のあと、同じ URL に戻ると「計画が見つかりません」が出る（古い計画は出さない）', (tester) async {
+      var deleted = false;
+      await _pump(
+        tester,
+        handler: (r) {
+          if (isPlanDelete(r)) {
+            deleted = true;
+            return ResponseBody.fromString('', 204);
+          }
+          return deleted ? errorResponse(404, 'NOT_FOUND', '対象が見つかりません') : null;
+        },
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('ホーム');
+
+      containerOf(tester).read(routerProvider).go('/plans/12');
+      await tester.pumpAndSettle();
+      expect(find.text('計画が見つかりません'), findsOneWidget);
+      expect(find.byKey(const Key('timeline-3')), findsNothing);
+      expect(find.byKey(const Key('plan-delete')), findsNothing);
+    });
+
+    testWidgets('失敗したら、計画はそのまま。エラーを出し、再試行で送り直せる', (tester) async {
+      var failing = true;
+      final env = await _pump(
+        tester,
+        handler: (r) => !isPlanDelete(r)
+            ? null
+            : failing
+            ? errorResponse(500, 'INTERNAL_ERROR', 'サーバでエラーが発生しました')
+            : ResponseBody.fromString('', 204),
+      );
+
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expectScreen('行動計画');
+      expect(find.byKey(const Key('timeline-3')), findsOneWidget);
+      expect(find.text(LoadErrorView.retryLabel), findsOneWidget);
+      // 再試行が何をやり直すのかが分かるよう、削除の失敗であることを添える
+      expect(find.text('計画を削除できませんでした。サーバでエラーが発生しました'), findsOneWidget);
+      expect(find.text('計画を削除しました'), findsNothing);
+
+      failing = false;
+      await tester.ensureVisible(find.text(LoadErrorView.retryLabel));
+      await tester.tap(find.text(LoadErrorView.retryLabel));
+      await tester.pumpAndSettle();
+      expect(_sent(env), hasLength(2));
+      expectScreen('ホーム');
+      expect(find.text('計画を削除しました'), findsOneWidget);
+    });
+
+    testWidgets('対象日を過ぎた計画でも、削除は押せる', (tester) async {
+      final env = await _pump(
+        tester,
+        handler: (r) => r.method == 'POST'
+            ? errorResponse(409, 'CONFLICT', '現在の状態では実行できません', {
+                'PLAN_EXPIRED': '対象日を過ぎた計画です。新しく作り直してください',
+              })
+            : isPlanDelete(r)
+            ? ResponseBody.fromString('', 204)
+            : null,
+      );
+
+      await _revise(tester, '14時に変更');
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('revise-submit')))
+            .onPressed,
+        isNull,
+      );
+      await _tap(tester, 'plan-delete');
+      await tester.tap(find.text('はい'));
+      await tester.pumpAndSettle();
+      expect(_sent(env).last.method, 'DELETE');
+      expectScreen('ホーム');
+    });
+
+    testWidgets('見つからない・確認の途中・作れなかった計画の表示には、ボタンを出さない', (tester) async {
+      await _pump(
+        tester,
+        plan: planJson(status: 'error', items: const []),
+      );
+      expect(find.byKey(const Key('plan-delete')), findsNothing);
     });
   });
 

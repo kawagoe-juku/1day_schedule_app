@@ -1,5 +1,5 @@
 /**
- * 行動計画の API（/agent/plans）：生成・取得・確認への回答・修正・項目の削除と、準備のみの2本。
+ * 行動計画の API（/agent/plans）：生成・取得・確認への回答・修正・項目の削除・計画の削除と、準備のみの2本。
  * ここでは、入力の検証・回数の制限・期限・応答の形を扱う。生成の中身は agent/planner.ts。
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -27,7 +27,7 @@ import type { Db } from '../db/client.js';
 import { repositories } from '../db/repositories/index.js';
 import type { PlanItem } from '../db/repositories/plan-item-repository.js';
 import type { Plan } from '../db/repositories/plan-repository.js';
-import { AppError, featureDisabled, unauthorized } from '../errors.js';
+import { AppError, featureDisabled, notFound, unauthorized } from '../errors.js';
 import { toLoggableError } from '../logging.js';
 import { createRateLimiter, RateLimitedError } from '../rate-limit.js';
 import { parseInput } from '../validation.js';
@@ -308,6 +308,21 @@ export async function planRoutes(app: FastifyInstance, opts: PlanRouteOptions): 
       repos.generationQuotas.getUsedCount(request.user.sub, jstDate(time)),
     ]);
     return toPlan(plan, items, used, time);
+  });
+
+  /**
+   * 計画の削除（物理削除）。本人の計画だけを消す（無い計画・他の利用者の計画は 404）。状態と対象日は問わない。
+   * 行動項目・スロット評価・AI との対話の記録・出発の記録は、外部キーの連鎖で一緒に消える。生成回数は戻さない。
+   * 外部 API を呼ばないので、1分の制限は掛けない。DB だけを使う（AI・Google の設定が無くても動く）
+   */
+  app.delete('/agent/plans/:planId', async (request, reply) => {
+    if (!request.user) throw unauthorized();
+    const { planId } = parseInput(PlanId, request.params);
+    if (!opts.db) throw new Error('計画の API に必要な設定（DATABASE_URL）がありません');
+    const deleted = await repositories(opts.db).plans.delete(request.user.sub, planId);
+    if (!deleted) throw notFound();
+    request.log.info({ planId }, 'plan deleted');
+    return reply.code(204).send();
   });
 
   app.post('/agent/plans/:planId/clarify', async (request) => {

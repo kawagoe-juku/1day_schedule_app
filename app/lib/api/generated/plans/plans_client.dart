@@ -112,6 +112,53 @@ class PlansClient {
     return models.Plan.fromJson(response.data as Map<String, Object?>);
   }
 
+  /// 行動計画を削除する（物理削除）
+  ///
+  /// 本人の計画を削除する。計画の状態（どの状態でも）と対象日は問わない。
+  /// 行動項目・スロット評価・AI との対話の記録・出発の記録も、一緒に消える。
+  /// 生成回数は戻らない。無い計画・他の利用者の計画は `404`（2回目の削除も `404`）。
+  Future<void> deletePlan({
+    Map<String, Object?> extra = const {
+      "openapi.servers": [
+        {"url": "/", "description": "同一オリジン（CloudFront経由）"},
+      ],
+      "openapi.security": [
+        {"bearerAuth": []},
+      ],
+      "openapi.securitySchemes": {
+        "bearerAuth": {
+          "type": "http",
+          "scheme": "bearer",
+          "bearerFormat": "JWT",
+          "description": "Cognito User Poolが発行したJWT（アクセストークン）",
+        },
+      },
+    },
+    CancelToken? cancelToken,
+    Options? options,
+    required int planId,
+  }) async {
+    if (const {
+      '',
+      '.',
+      '..',
+    }.contains(Uri.encodeComponent(planId.toString()))) {
+      throw ArgumentError('Invalid path segment.');
+    }
+    final _options = (options ?? Options()).copyWith(
+      method: "DELETE",
+      responseType: ResponseType.json,
+      extra: {...?options?.extra, ...extra},
+      headers: {...?options?.headers, 'Accept': "application/json"},
+      validateStatus: (status) => status != null && (status == 204),
+    );
+    await _transport.request<dynamic>(
+      "/agent/plans/" + Uri.encodeComponent(planId.toString()),
+      options: _options,
+      cancelToken: cancelToken,
+    );
+  }
+
   /// 確認質問に回答して生成を続ける
   ///
   /// `status=clarifying` の計画にのみ有効。回答には、確認の番号（`clarification.token`）を付ける（合わなければ `409`）。
@@ -176,6 +223,7 @@ class PlansClient {
   /// 完成した計画（status=completed）だけを修正できる。確認はせず、足りない項目は仮定で埋める。
   /// 成功したら生成回数を1回数える。失敗したとき（400・409・429・502）は、計画を変えない。
   /// 対象日は変えられない（指示にあっても無視し、`warnings` に入れる）。
+  /// 用事・立寄りがすべて無くなる修正は `400`（外出を中止する場合は、計画の削除（`deletePlan`）を案内する）。
   /// サーバ処理は13秒で打ち切り（画面側のタイムアウト15秒より短くする）、`502 EXTERNAL_SERVICE_ERROR` を返す。打ち切った場合は生成回数に数えない。
   Future<models.Plan> revisePlan({
     Map<String, Object?> extra = const {
@@ -232,7 +280,8 @@ class PlansClient {
   ///
   /// 完成した計画（status=completed）の、用事・立寄り・食事の項目を削除して、計画を作り直す
   /// （項目の ID は振り直される）。出発・移動・帰宅の項目と、用事も立寄りも残らなくなる削除は
-  /// `409`（`NOT_DELETABLE`）。生成回数には数えない。失敗したときは、計画を変えない。
+  /// `409`（`NOT_DELETABLE`。最後の用事・立寄りのときは、計画の削除（`deletePlan`）を案内する）。
+  /// 生成回数には数えない。失敗したときは、計画を変えない。
   Future<models.Plan> deletePlanItem({
     Map<String, Object?> extra = const {
       "openapi.servers": [

@@ -745,6 +745,162 @@ describe('DELETE /agent/plans/{planId}/items/{itemId}', () => {
   });
 });
 
+describe('DELETE /agent/plans/{planId}（計画の削除）', () => {
+  const rowsOf = async (planId: number) => {
+    const count = async (table: string) =>
+      Number(
+        (
+          await conn.db.execute(
+            sql`select count(*)::int as n from ${sql.identifier(table)} where plan_id = ${planId}`,
+          )
+        ).rows[0]?.n,
+      );
+    return {
+      items: await count('plan_item'),
+      slots: await count('slot_evaluation'),
+      sessions: await count('agent_session'),
+      departures: await count('departure_log'),
+    };
+  };
+
+  it('計画を消すと 204。行動項目・スロット評価・対話の記録・出発の記録も消える。生成回数は戻らない', async () => {
+    const { post, get, call, calls, repos } = await setup();
+    const first = (await post()).json();
+    const other = (await post()).json();
+    await repos.departureLogs.insert({
+      userId: U1,
+      planId: first.id,
+      plannedDepartureTime: new Date('2026-11-25T01:00:00Z'),
+      actualDepartureTime: new Date('2026-11-25T01:05:00Z'),
+      preparationTimeMinutes: 30,
+    });
+    expect(await rowsOf(first.id)).toMatchObject({ items: 7, departures: 1 });
+    calls.length = 0;
+    const response = await call('DELETE', `${first.id}`);
+    expect(response.statusCode).toBe(204);
+    expect(response.body).toBe('');
+    expect(await rowsOf(first.id)).toEqual({ items: 0, slots: 0, sessions: 0, departures: 0 });
+    expect((await plansOf()).map((r) => r.id)).toEqual([other.id]);
+    // ほかの計画は、そのまま
+    expect((await get(other.id)).json().items).toEqual(other.items);
+    // AI・外部 API を呼ばない。生成回数は戻らない
+    expect(calls).toEqual([]);
+    expect(await repos.generationQuotas.getUsedCount(U1, TODAY)).toBe(2);
+    // 消した計画は、取得・修正・2回目の削除とも 404
+    expect((await get(first.id)).statusCode).toBe(404);
+    expect(
+      (await call('POST', `${first.id}/revise`, { instruction: '買い物はやめる' })).statusCode,
+    ).toBe(404);
+    expect((await call('DELETE', `${first.id}`)).statusCode).toBe(404);
+  });
+
+  it('他の利用者の計画は消せない（404。計画は残る）。無い計画は 404、ID の形式が違えば 400、未認証は 401', async () => {
+    const { post, get, call } = await setup();
+    const first = (await post()).json();
+    await seedUser(U2);
+    expect((await call('DELETE', `${first.id}`, undefined, U2)).statusCode).toBe(404);
+    expect(await plansOf()).toHaveLength(1);
+    expect((await get(first.id)).json().items).toEqual(first.items);
+    expect((await call('DELETE', '999999999')).statusCode).toBe(404);
+    expect((await call('DELETE', 'abc')).statusCode).toBe(400);
+    const anonymous = await app!.inject({ method: 'DELETE', url: `/agent/plans/${first.id}` });
+    expect(anonymous.statusCode).toBe(401);
+    expect(await plansOf()).toHaveLength(1);
+  });
+
+  it('確認中・エラー・対象日を過ぎた計画も消せる', async () => {
+    const { post, call } = await setup({ interpret: NEEDS_QUESTION });
+    const clarifying = (await post()).json();
+    expect(clarifying.status).toBe('clarifying');
+    expect((await call('DELETE', `${clarifying.id}`)).statusCode).toBe(204);
+    const [failed] = await conn.db
+      .insert(planTable)
+      .values({ userId: U1, inputText: INPUT, targetDate: TODAY, status: 'error' })
+      .returning();
+    const [expired] = await conn.db
+      .insert(planTable)
+      .values({ userId: U1, inputText: INPUT, targetDate: '2026-11-20', status: 'completed' })
+      .returning();
+    expect((await call('DELETE', `${failed!.id}`)).statusCode).toBe(204);
+    expect((await call('DELETE', `${expired!.id}`)).statusCode).toBe(204);
+    expect(await plansOf()).toHaveLength(0);
+  });
+
+  it('1分の制限に数えない。AI・Google の設定が無くても消せる', async () => {
+    const { post, call } = await setup();
+    const first = (await post()).json();
+    for (let i = 0; i < 12; i++) expect((await call('DELETE', '999999999')).statusCode).toBe(404);
+    await app!.close();
+    app = await buildApp({
+      config,
+      verifier: fakeVerifier,
+      plans: { db: conn.db, now: () => NOW },
+      logger: false,
+    });
+    const response = await app.inject({
+      method: 'DELETE',
+      url: `/agent/plans/${first.id}`,
+      headers: auth(),
+    });
+    expect(response.statusCode).toBe(204);
+  });
+
+  it('修正の途中で計画が消されたら、修正は 409（CONCURRENT_UPDATE）。計画は生き返らず、生成回数も増えない', async () => {
+    // 修正の読み取り（AI）の最中に、同じ利用者が計画を削除した、という順番にする
+    const { ai } = fakeAi({
+      revise: intent({ errands: [errand({ startTime: '14:00', endTime: '15:00' })], stops: [] }),
+    });
+    let planId = 0;
+    let deletion: number | undefined;
+    const { post, call, get, repos } = await setup(
+      {},
+      {
+        ai: {
+          async callTool(request) {
+            if (request.operation === 'revise') {
+              deletion = (await call('DELETE', `${planId}`)).statusCode;
+            }
+            return ai.callTool(request);
+          },
+        },
+      },
+    );
+    const first = (await post()).json();
+    planId = first.id;
+    const response = await call('POST', `${planId}/revise`, { instruction: '14時からにする' });
+    expect(deletion).toBe(204);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error.details[0].field).toBe('CONCURRENT_UPDATE');
+    expect(await plansOf()).toHaveLength(0);
+    expect(await repos.planItems.listByPlan(planId)).toHaveLength(0);
+    expect(await repos.slotEvaluations.listByPlan(planId)).toHaveLength(0);
+    expect((await get(planId)).statusCode).toBe(404);
+    expect(await repos.generationQuotas.getUsedCount(U1, TODAY)).toBe(1);
+  });
+
+  it('最後の用事の削除・0 件になる修正は断り、「計画を削除」を案内する。そのあと計画を消せる', async () => {
+    const { post, call } = await setup({
+      interpret: intent({ stops: [] }),
+      revise: intent({ errands: [], stops: [], removedIds: ['e1'] }),
+    });
+    const first = (await post()).json();
+    const errandId = (first.items as { id: number; itemType: string }[]).find(
+      (i) => i.itemType === 'errand',
+    )?.id;
+    const removal = await call('DELETE', `${first.id}/items/${errandId}`);
+    expect(removal.statusCode).toBe(409);
+    expect(removal.json().error.details[0].message).toBe(
+      '最後の用事・立寄りは削除できません。外出を中止する場合は、「計画を削除」を押してください',
+    );
+    const revision = await call('POST', `${first.id}/revise`, { instruction: '今日の外出は中止' });
+    expect(revision.statusCode).toBe(400);
+    expect(revision.json().error.details[0].message).toBe(
+      '用事・立寄りがすべて無くなる修正はできません。外出を中止する場合は、「計画を削除」を押してください',
+    );
+    expect((await call('DELETE', `${first.id}`)).statusCode).toBe(204);
+  });
+});
+
 describe('1分の制限（生成・回答・修正・削除の合算）', () => {
   it('合わせて 10 回を超えたら、どの入口も 429', async () => {
     const { post, clarify, call } = await setup();
